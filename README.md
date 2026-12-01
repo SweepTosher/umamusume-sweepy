@@ -1,6 +1,6 @@
 # The actual original umamusume headless bot
 
-Doesn't work on ramonu since it's banned from buying skills. Will work on CM version which I'll release uhh sometime this weekend when I have time to port it to global.
+Doesn't work on ramonu since it's banned from buying skills. Will work on CM version which I'll release uhh sometime this weekend when I have time to port it to global. (GM coming this weekend too prob the model's done I just need time to port it over)
 
 Android and PC Uma bot that's about 70% to mathematical perfection. High UF with whale decks decent UGS for f2ps.
 

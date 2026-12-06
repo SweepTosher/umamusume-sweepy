@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from sweepy.config import scenario_label
 from sweepy.stripper import unwrap_data
 
 
@@ -193,22 +194,61 @@ class Catalog:
         items = data.get("item_list") or data.get("user_item_array") or []
 
         career_src = data.get("single_mode_chara_light") or data.get("single_mode_chara")
+        gm_preview: dict[str, Any] | None = None
         if isinstance(career_data, dict):
             inner = unwrap_data(career_data)
             if isinstance(inner.get("chara_info"), dict):
                 career_src = inner["chara_info"]
+            venus = inner.get("venus_data_set")
+            if isinstance(venus, dict):
+                v_map: dict[int, int] = {}
+                for row in venus.get("venus_chara_info_array") or []:
+                    if isinstance(row, dict):
+                        gcid = _as_int(row.get("chara_id"), 0)
+                        if gcid in (9040, 9041, 9042):
+                            v_map[gcid] = _as_int(row.get("venus_level"), 0)
+                act_g = 0
+                for eff in venus.get("venus_spirit_active_effect_info_array") or []:
+                    if isinstance(eff, dict):
+                        gid = _as_int(eff.get("chara_id"), 0)
+                        if gid in (9040, 9041, 9042):
+                            act_g = gid
+                            break
+                pyramid: list[dict[str, int]] = []
+                for sp in venus.get("spirit_info_array") or []:
+                    if isinstance(sp, dict):
+                        snum = _as_int(sp.get("spirit_num"), 0)
+                        if 1 <= snum <= 15:
+                            pyramid.append({
+                                "num": snum,
+                                "spirit_id": _as_int(sp.get("spirit_id"), 0),
+                                "effect_group_id": _as_int(sp.get("effect_group_id"), 0),
+                            })
+                pyramid.sort(key=lambda item: item["num"])
+                rhist = [r for r in (venus.get("venus_race_history_array") or []) if isinstance(r, dict)]
+                gm_preview = {
+                    "venus_levels": [v_map.get(9040, 0), v_map.get(9041, 0), v_map.get(9042, 0)],
+                    "active_goddess": act_g,
+                    "pyramid": pyramid,
+                    "gm_race_wins": sum(1 for r in rhist if _as_int(r.get("result_rank"), 99) == 1),
+                    "gm_race_total": len(rhist),
+                }
 
         career_out: dict[str, Any] | None = None
         if isinstance(career_src, dict) and int(career_src.get("card_id") or career_src.get("single_mode_chara_id") or 0) > 0:
             cid = str(career_src.get("card_id") or "")
+            scen_id = int(career_src.get("scenario_id") or 0)
             career_out = {
                 "active": True,
                 "single_mode_chara_id": int(career_src.get("single_mode_chara_id") or 0),
                 "card_id": cid,
                 "name": self.chara_name(cid),
                 "turn": int(career_src.get("turn") or 0),
-                "scenario_id": int(career_src.get("scenario_id") or 0),
+                "scenario_id": scen_id,
+                "scenario_label": scenario_label(scen_id) if scen_id > 0 else "",
             }
+            if gm_preview is not None:
+                career_out["gm"] = gm_preview
 
         return {
             "trainer_name": str(user_info.get("name") or ""),

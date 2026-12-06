@@ -30,13 +30,62 @@ const state = {
     cmConfig: null,
     veterans: [],
     mateQuery: "",
+    scenarios: [],
+    selectedScenario: 5,
+    selectedMode: "scoremaxxer",
+    userPickedScenario: false,
+    modeSeq: 0,
+    portraitManifest: null,
+    portraitMetrics: new Map(),
+    portraitSlug: "",
+    historyCount: 0,
+    hasBanner: false,
+    runBaseElapsed: 0,
+    runSyncAt: 0,
+    runIsActive: false,
+    elapsedTimer: null,
 };
 
 const TOTAL_TURNS = 78;
 const CONNECTION_LOST = "Connection lost. Reconnecting...";
-const STATUS_NO_CAREER = "No Grand Live career. Start one in-game.";
+const STATUS_NO_CAREER = "No active career. Start one in-game.";
 const STATUS_FINISHED = "Career finished. Start a new one in-game.";
 const CAREER_STATUS_MESSAGES = [STATUS_NO_CAREER, STATUS_FINISHED];
+const DEFAULT_SCENARIOS = [
+    {
+        scenario_id: 3,
+        roman: "I",
+        label: "Grand Live",
+        short_label: "GL",
+        models: [
+            { id: "scoremaxxer", index: "01", label: "Scoremaxxer", description: "Highest final rank score", unlocked: true },
+            { id: "parent_farmer", index: "02", label: "Parent Farmer", description: "Sparks, affinity & white factors", unlocked: false },
+            { id: "ace_factory", index: "03", label: "Ace Factory", description: "Champions Meeting specialist", unlocked: false },
+        ],
+    },
+    {
+        scenario_id: 5,
+        roman: "II",
+        label: "Grand Masters",
+        short_label: "GM",
+        models: [
+            { id: "scoremaxxer", index: "01", label: "Scoremaxxer", description: "Highest final rank score", unlocked: true },
+            { id: "parent_farmer", index: "02", label: "Parent Farmer", description: "Sparks, affinity & white factors", unlocked: false },
+            { id: "ace_factory", index: "03", label: "Ace Factory", description: "Champions Meeting specialist", unlocked: false },
+        ],
+    },
+];
+const GODDESS_META = {
+    9040: { name: "Darley Arabian", cls: "is-darley" },
+    9041: { name: "Godolphin Barb", cls: "is-godolphin" },
+    9042: { name: "Byerley Turk", cls: "is-byerley" },
+};
+const PYRAMID_ROWS = [
+    [15],
+    [13, 14],
+    [9, 10, 11, 12],
+    [1, 2, 3, 4, 5, 6, 7, 8],
+];
 const STEAM_TOKEN_KEY = "sweepy_steam_token";
 const BRAIN_KEY_KEY = "sweepy_brain_key";
 const DEVICE_STATE_KEY = "sweepy_device_state";
@@ -44,7 +93,7 @@ const DEVICE_STATE_KEY = "sweepy_device_state";
 function readSteamToken() {
     try {
         return localStorage.getItem(STEAM_TOKEN_KEY) || "";
-    } catch {
+    } catch (_e) {
         return "";
     }
 }
@@ -56,14 +105,14 @@ function saveSteamToken(token) {
         } else {
             localStorage.removeItem(STEAM_TOKEN_KEY);
         }
-    } catch {
+    } catch (_e) {
     }
 }
 
 function readBrainKey() {
     try {
         return localStorage.getItem(BRAIN_KEY_KEY) || "";
-    } catch {
+    } catch (_e) {
         return "";
     }
 }
@@ -75,7 +124,7 @@ function saveBrainKey(key) {
         } else {
             localStorage.removeItem(BRAIN_KEY_KEY);
         }
-    } catch {
+    } catch (_e) {
     }
 }
 
@@ -83,7 +132,7 @@ function readDeviceState() {
     try {
         const raw = localStorage.getItem(DEVICE_STATE_KEY);
         return raw ? JSON.parse(raw) : null;
-    } catch {
+    } catch (_e) {
         return null;
     }
 }
@@ -95,7 +144,7 @@ function saveDeviceState(device) {
         } else {
             localStorage.removeItem(DEVICE_STATE_KEY);
         }
-    } catch {
+    } catch (_e) {
     }
 }
 
@@ -126,6 +175,10 @@ function $(id) {
     return document.getElementById(id);
 }
 
+function pick(value, fallback) {
+    return value !== undefined && value !== null ? value : fallback;
+}
+
 function make(tag, className, text) {
     const node = document.createElement(tag);
     if (className) {
@@ -143,19 +196,33 @@ async function api(path, method = "GET", body = null, timeoutMs = 40000) {
         options.headers["Content-Type"] = "application/json";
         options.body = JSON.stringify(body);
     }
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), timeoutMs);
-    options.signal = controller.signal;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let timeout = null;
+    if (controller) {
+        timeout = setTimeout(() => controller.abort(), timeoutMs);
+        options.signal = controller.signal;
+    }
     let response;
     try {
-        response = await fetch(path, options);
+        if (controller) {
+            response = await fetch(path, options);
+        } else {
+            response = await Promise.race([
+                fetch(path, options),
+                new Promise((_, reject) => {
+                    timeout = setTimeout(() => reject(new Error(`${path} timed out`)), timeoutMs);
+                }),
+            ]);
+        }
     } catch (error) {
-        if (error.name === "AbortError") {
+        if (error && error.name === "AbortError") {
             throw new Error(`${path} timed out`);
         }
         throw error;
     } finally {
-        clearTimeout(timeout);
+        if (timeout !== null) {
+            clearTimeout(timeout);
+        }
     }
     const raw = await response.text();
     let payload = null;
@@ -274,9 +341,13 @@ function markConnected() {
 
 function hideLoading() {
     const node = $("loading-screen");
-    if (node) {
-        node.classList.add("hidden");
+    if (!node || node.classList.contains("hidden") || node.classList.contains("is-leaving")) {
+        return;
     }
+    node.classList.add("is-leaving");
+    setTimeout(() => {
+        node.classList.add("hidden");
+    }, 320);
 }
 
 function setToggle(id, on) {
@@ -286,8 +357,12 @@ function setToggle(id, on) {
     }
     node.dataset.on = String(on);
     node.setAttribute("aria-checked", String(on));
-    node.classList.toggle("btn-brass", on);
-    node.classList.toggle("btn-quiet", !on);
+    if (node.classList.contains("toggle")) {
+        node.classList.remove("btn-brass", "btn-quiet");
+    } else {
+        node.classList.toggle("btn-brass", on);
+        node.classList.toggle("btn-quiet", !on);
+    }
     const stateNode = node.querySelector(".toggle-state");
     if (stateNode) {
         stateNode.textContent = on ? "On" : "Off";
@@ -301,7 +376,7 @@ function pill(label, value, tone) {
     return node;
 }
 
-const APT_GRADES = ["—", "G", "F", "E", "D", "C", "B", "A", "S"];
+const APT_GRADES = ["~", "G", "F", "E", "D", "C", "B", "A", "S"];
 const STYLE_SHORT = ["Auto", "Front", "Pace", "Late", "End", "Runaway"];
 const TURN_SHORT = { 1: "Right", 2: "Left", 4: "Straight" };
 const INOUT_SHORT = { 1: "Inner", 2: "Outer" };
@@ -475,28 +550,26 @@ function toggleCmMode() {
 }
 
 function renderCmPanel(session) {
-    const cmEnabled = Boolean(session && session.cm_enabled);
-    const cmBtn = $("cm-mode-btn");
-    if (cmBtn) {
-        cmBtn.style.display = cmEnabled ? "" : "none";
-    }
     const panel = $("cm-panel");
-    if (!cmEnabled) {
-        paintCmModeToggle(false);
+    const aceActive = Boolean(
+        session &&
+        session.cm_enabled &&
+        state.selectedMode === "ace_factory" &&
+        isSelectionUnlocked()
+    );
+    if (!aceActive) {
         if (panel) {
             panel.style.display = "none";
+            panel.inert = true;
         }
         return;
     }
     const cfg = getCmConfig(session);
-    paintCmModeToggle(cfg.cm_mode);
     if (!panel) {
         return;
     }
-    panel.style.display = cfg.cm_mode ? "" : "none";
-    if (!cfg.cm_mode) {
-        return;
-    }
+    panel.inert = false;
+    panel.style.display = "";
 
     const catalog = state.cmCatalog || ((session || {}).cm_catalog) || {};
     const presets = catalog.presets || [];
@@ -708,7 +781,7 @@ function renderCmPanel(session) {
             sel.innerHTML = "";
             const blank = document.createElement("option");
             blank.value = "";
-            blank.textContent = needTwoMates ? "— Select veteran teammate —" : "Auto-supplied / None";
+            blank.textContent = needTwoMates ? "~ Select veteran teammate ~" : "Auto-supplied / None";
             sel.append(blank);
             const listForSlot = [...filtered];
             if (curTid && byTid.has(curTid) && !listForSlot.some((v) => Number(v.trained_chara_id) === curTid)) {
@@ -752,9 +825,613 @@ function renderCmPanel(session) {
     }
 }
 
-function activeGrandLiveCareer(session) {
+function getScenarios(session) {
+    const src = session && Array.isArray(session.scenarios) && session.scenarios.length
+        ? session.scenarios
+        : state.scenarios.length
+            ? state.scenarios
+            : DEFAULT_SCENARIOS;
+    return src;
+}
+
+function getScenarioMeta(scenarioId, session) {
+    const list = getScenarios(session);
+    return list.find((item) => Number(pick(item.scenario_id, item.id)) === Number(scenarioId)) || list[list.length - 1];
+}
+
+function getModelMeta(scenarioId, modeId, session) {
+    const scen = getScenarioMeta(scenarioId, session);
+    const models = (scen && scen.models) || [];
+    return models.find((m) => m.id === modeId) || models[0] || null;
+}
+
+function isSelectionUnlocked(session) {
+    const model = getModelMeta(state.selectedScenario, state.selectedMode, session || state.session);
+    return Boolean(model && model.unlocked === true);
+}
+
+function activeCareerInfo(session) {
     const career = ((session && session.account) || {}).career;
-    return Boolean(career && career.active && Number(career.scenario_id) === 3);
+    if (!career || career.active !== true) {
+        return null;
+    }
+    return career;
+}
+
+function isSupportedScenario(scenarioId, session) {
+    return getScenarios(session).some((item) => Number(pick(item.scenario_id, item.id)) === Number(scenarioId));
+}
+
+function activeCareerMatchesSelection(session) {
+    const career = activeCareerInfo(session);
+    if (!career) {
+        return false;
+    }
+    return Number(career.scenario_id) === Number(state.selectedScenario) && isSelectionUnlocked(session);
+}
+
+function buildLockIcon() {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("class", "lock-icon");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("aria-hidden", "true");
+
+    const shackle = document.createElementNS(ns, "path");
+    shackle.setAttribute("d", "M8.2 10.6 C7.9 6.6, 9.2 4.1, 12.1 4.0 C15.0 3.9, 16.2 6.5, 15.8 10.4");
+    shackle.setAttribute("stroke", "currentColor");
+    shackle.setAttribute("stroke-width", "1.45");
+    shackle.setAttribute("stroke-linecap", "round");
+    svg.append(shackle);
+
+    const body = document.createElementNS(ns, "path");
+    body.setAttribute("d", "M5.4 10.8 C9.2 9.7, 14.8 9.8, 18.6 10.6 C19.4 13.8, 19.2 17.6, 17.8 20.4 C14.4 21.8, 9.8 21.7, 6.2 20.5 C4.8 17.6, 4.6 14.0, 5.4 10.8 Z");
+    body.setAttribute("fill", "currentColor");
+    body.setAttribute("fill-opacity", ".14");
+    body.setAttribute("stroke", "currentColor");
+    body.setAttribute("stroke-width", "1.3");
+    body.setAttribute("stroke-linejoin", "round");
+    svg.append(body);
+
+    const keyhole = document.createElementNS(ns, "path");
+    keyhole.setAttribute("d", "M12.0 13.4 C12.9 13.4, 13.4 14.2, 13.1 15.0 C12.9 15.5, 12.5 15.7, 12.6 16.5 C12.7 17.2, 12.6 17.9, 11.9 18.0 C11.2 17.9, 11.3 17.2, 11.4 16.5 C11.5 15.7, 11.1 15.5, 10.9 15.0 C10.6 14.2, 11.1 13.4, 12.0 13.4 Z");
+    keyhole.setAttribute("fill", "currentColor");
+    svg.append(keyhole);
+
+    return svg;
+}
+
+function slugifyPortraitName(rawName) {
+    const clean = String(rawName || "")
+        .replace(/^\[[^\]]+\]\s*/, "")
+        .replace(/\s*\([^)]+\)\s*$/, "")
+        .trim();
+    return clean
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "");
+}
+
+function extractPortraitVariant(rawName) {
+    const match = /\(([^)]+)\)\s*$/.exec(String(rawName || "").trim());
+    return match ? match[1].trim() : "";
+}
+
+function titleCaseWords(text) {
+    return String(text || "")
+        .toLowerCase()
+        .replace(/\b([a-z])/g, (_, ch) => ch.toUpperCase());
+}
+
+function computePortraitMetrics(img) {
+    const key = img.currentSrc || img.src || "";
+    if (key && state.portraitMetrics.has(key)) {
+        return state.portraitMetrics.get(key);
+    }
+    const natW = Math.max(1, img.naturalWidth || 317);
+    const natH = Math.max(1, img.naturalHeight || 600);
+    const fallback = {
+        x0: 0,
+        y0: 0,
+        x1: 1,
+        y1: 1,
+        xCore: 0.5,
+        coreW: 0.72,
+        upperW: 0.9,
+        natW,
+        natH,
+    };
+    try {
+        const scale = Math.min(1, 320 / natH);
+        const sw = Math.max(16, Math.round(natW * scale));
+        const sh = Math.max(16, Math.round(natH * scale));
+        const off = document.createElement("canvas");
+        off.width = sw;
+        off.height = sh;
+        const ctx = off.getContext("2d");
+        if (!ctx) {
+            return fallback;
+        }
+        ctx.drawImage(img, 0, 0, sw, sh);
+        const data = ctx.getImageData(0, 0, sw, sh).data;
+        let bx0 = sw;
+        let by0 = sh;
+        let bx1 = 0;
+        let by1 = 0;
+        for (let y = 0; y < sh; y += 1) {
+            const rowBase = y * sw * 4;
+            for (let x = 0; x < sw; x += 1) {
+                if (data[rowBase + x * 4 + 3] > 20) {
+                    if (x < bx0) { bx0 = x; }
+                    if (x > bx1) { bx1 = x; }
+                    if (y < by0) { by0 = y; }
+                    if (y > by1) { by1 = y; }
+                }
+            }
+        }
+        if (bx1 <= bx0 || by1 <= by0) {
+            return fallback;
+        }
+        const bw = bx1 - bx0 + 1;
+        const bh = by1 - by0 + 1;
+        const hy0 = Math.max(by0, Math.floor(by0 + bh * 0.05));
+        const hy1 = Math.min(by1, Math.ceil(by0 + bh * 0.34));
+        const uy1 = Math.min(by1, Math.ceil(by0 + bh * 0.5));
+        const cols = new Array(bw).fill(0);
+        let ux0 = sw;
+        let ux1 = 0;
+        for (let y = hy0; y <= uy1; y += 1) {
+            const rowBase = y * sw * 4;
+            for (let x = bx0; x <= bx1; x += 1) {
+                if (data[rowBase + x * 4 + 3] > 28) {
+                    if (y <= hy1) {
+                        cols[x - bx0] += 1;
+                    }
+                    if (x < ux0) { ux0 = x; }
+                    if (x > ux1) { ux1 = x; }
+                }
+            }
+        }
+        const win = Math.max(1, Math.round(bw * 0.46));
+        let cur = 0;
+        for (let i = 0; i < win; i += 1) {
+            cur += cols[i];
+        }
+        let bestSum = cur;
+        let bestStart = 0;
+        for (let i = 1; i <= bw - win; i += 1) {
+            cur += cols[i + win - 1] - cols[i - 1];
+            if (cur > bestSum) {
+                bestSum = cur;
+                bestStart = i;
+            }
+        }
+        let wSum = 0;
+        let xMoment = 0;
+        for (let k = 0; k < win; k += 1) {
+            const w = cols[bestStart + k];
+            wSum += w;
+            xMoment += (bx0 + bestStart + k) * w;
+        }
+        const xCorePx = wSum > 0 ? xMoment / wSum : (bx0 + bx1) * 0.5;
+        const out = {
+            x0: bx0 / sw,
+            y0: by0 / sh,
+            x1: (bx1 + 1) / sw,
+            y1: (by1 + 1) / sh,
+            xCore: xCorePx / sw,
+            coreW: Math.max(0.32, win / sw),
+            upperW: Math.max(0.32, (ux1 - ux0 + 1) / sw),
+            natW,
+            natH,
+        };
+        if (key) {
+            state.portraitMetrics.set(key, out);
+        }
+        return out;
+    } catch (_e) {
+        return fallback;
+    }
+}
+
+function targetShowcaseRem() {
+    if (window.innerWidth <= 960) {
+        return 13.8;
+    }
+    const rows = Math.max(0, Number(state.historyCount || 0));
+    const bannerDrop = state.hasBanner ? 2.1 : 0;
+    const base = rows === 0 ? 17.8 : Math.max(14.4, 17.5 - Math.min(rows, 5) * 0.65);
+    return Math.max(13.6, base - bannerDrop);
+}
+
+function fitPortraitToStage() {
+    const showcase = $("folio-showcase");
+    const stage = $("trainee-art-stage");
+    const vp = $("trainee-art-viewport");
+    const img = $("career-art-img");
+    if (!showcase || !stage || !vp || !img) {
+        return;
+    }
+
+    const desktop = window.innerWidth > 960;
+    const hRem = targetShowcaseRem();
+    if (desktop) {
+        showcase.style.setProperty("--showcase-h", `${hRem.toFixed(2)}rem`);
+    } else {
+        showcase.style.removeProperty("--showcase-h");
+        showcase.style.removeProperty("--folio-col");
+    }
+
+    if (img.hidden || !img.complete || img.naturalWidth < 2 || img.naturalHeight < 2) {
+        vp.classList.remove("is-vignetted");
+        return;
+    }
+
+    const m = computePortraitMetrics(img);
+    const natW = img.naturalWidth;
+    const natH = img.naturalHeight;
+    const bwPx = Math.max(1, (m.x1 - m.x0) * natW);
+    const bhPx = Math.max(1, (m.y1 - m.y0) * natH);
+    const upperPx = Math.max(1, m.upperW * natW);
+    const corePx = Math.max(1, m.coreW * natW);
+    const figAspect = bhPx / bwPx;
+
+    const displayFrac = figAspect <= 1.45
+        ? 0.94
+        : Math.max(0.46, Math.min(0.84, 1.30 - 0.25 * figAspect));
+
+    if (desktop) {
+        const subRatio = upperPx / Math.max(bhPx * displayFrac, 1);
+        const colRem = Math.max(10.8, Math.min(16.6, hRem * subRatio * 1.06 + 1.05));
+        showcase.style.setProperty("--folio-col", `${colRem.toFixed(2)}rem`);
+    }
+
+    const rect = vp.getBoundingClientRect();
+    const vw = rect.width;
+    const vh = rect.height;
+    if (vw < 8 || vh < 8) {
+        return;
+    }
+
+    const scaleFull = Math.min(vw / bwPx, vh / bhPx);
+    const scaleFillH = vh / Math.max(bhPx * displayFrac, 1);
+    const scaleFillW = (vw * 0.95) / Math.max(upperPx, bwPx * 0.65);
+    const maxSafeCore = (vw * 1.08) / corePx;
+    const scale = Math.max(scaleFull, Math.min(Math.max(scaleFillH, scaleFillW * 0.96), maxSafeCore));
+
+    const drawW = natW * scale;
+    const drawH = natH * scale;
+    const opH = (m.y1 - m.y0) * drawH;
+    const opW = (m.x1 - m.x0) * drawW;
+
+    let left;
+    let top;
+    if (opH <= vh + 5) {
+        top = vh - m.y1 * drawH - 1;
+        left = vw * 0.5 - ((m.x0 + m.x1) * 0.5) * drawW;
+        vp.classList.remove("is-vignetted");
+    } else {
+        top = Math.round(vh * 0.03) - m.y0 * drawH;
+        left = vw * 0.5 - m.xCore * drawW;
+        if (opW <= vw) {
+            left = vw * 0.5 - ((m.x0 + m.x1) * 0.5) * drawW;
+        }
+        vp.classList.add("is-vignetted");
+    }
+
+    img.style.width = `${((drawW / vw) * 100).toFixed(3)}%`;
+    img.style.height = `${((drawH / vh) * 100).toFixed(3)}%`;
+    img.style.left = `${((left / vw) * 100).toFixed(3)}%`;
+    img.style.top = `${((top / vh) * 100).toFixed(3)}%`;
+}
+
+function monogramForName(name) {
+    const parts = String(name || "").trim().split(/\s+/).filter(Boolean);
+    if (!parts.length) {
+        return "改三";
+    }
+    if (parts.length === 1) {
+        return parts[0].slice(0, 2).toUpperCase();
+    }
+    return `${parts[0][0] || ""}${parts[parts.length - 1][0] || ""}`.toUpperCase();
+}
+
+function setFolioText(id, value) {
+    const node = $(id);
+    if (node) {
+        node.textContent = String(pick(value, ""));
+    }
+}
+
+function formatElapsedSec(totalSec) {
+    const secs = Math.max(0, Math.floor(Number(totalSec) || 0));
+    const hrs = Math.floor(secs / 3600);
+    const mins = Math.floor((secs % 3600) / 60);
+    const rem = secs % 60;
+    const pad2 = (n) => (n < 10 ? `0${n}` : `${n}`);
+    if (hrs > 0) {
+        return `${hrs}:${pad2(mins)}:${pad2(rem)}`;
+    }
+    return `${pad2(mins)}:${pad2(rem)}`;
+}
+
+function paintElapsedClock() {
+    const runner = (state.session && state.session.runner) || {};
+    let secs = Number(pick(state.runBaseElapsed, runner.elapsed_sec));
+    if (!Number.isFinite(secs) || secs < 0) {
+        secs = 0;
+    }
+    if (state.runIsActive && state.runSyncAt > 0) {
+        secs += Math.max(0, (Date.now() - state.runSyncAt) * 0.001);
+    }
+    const activeOrRan = state.runIsActive || secs > 0 || runner.finished === true || runner.stopped === true;
+    setFolioText("folio-elapsed-val", activeOrRan ? formatElapsedSec(secs) : "~");
+}
+
+function syncElapsedClock(runner) {
+    const running = Boolean(runner && runner.running === true);
+    state.runIsActive = running;
+    state.runBaseElapsed = Math.max(0, Number(pick(runner && runner.elapsed_sec, 0)));
+    state.runSyncAt = Date.now();
+    paintElapsedClock();
+    if (running && !state.elapsedTimer) {
+        state.elapsedTimer = setInterval(paintElapsedClock, 1000);
+    } else if (!running && state.elapsedTimer) {
+        clearInterval(state.elapsedTimer);
+        state.elapsedTimer = null;
+    }
+    const failNode = $("folio-failed-val");
+    if (failNode) {
+        const failed = Math.max(0, Math.floor(Number(pick(runner && runner.trainings_failed, 0))));
+        failNode.textContent = String(failed);
+        failNode.classList.toggle("is-warn", failed > 0);
+    }
+}
+
+function syncScenarioArt(scenarioId) {
+    const viewScen = Number(pick(scenarioId, state.selectedScenario)) || 5;
+    const session = state.session || {};
+    const runner = session.runner || {};
+    const account = session.account || {};
+    const career = activeCareerInfo(session);
+    const scenMeta = getScenarioMeta(viewScen, session);
+    const modMeta = getModelMeta(viewScen, state.selectedMode, session);
+    const scenLabel = scenMeta ? scenMeta.label : (viewScen === 3 ? "Grand Live" : "Grand Masters");
+
+    const careerInView = Boolean(
+        career &&
+        (Number(career.scenario_id) === viewScen ||
+            (runner.running === true && Number(runner.scenario_id) === viewScen))
+    );
+
+    const standbyName = viewScen === 3 ? "Light Hello" : "Darley Arabian";
+    const standbyRole = career ? "Inactive Chapter" : "Awaiting Career";
+
+    const rawSubject = careerInView ? (career.name || standbyName) : standbyName;
+    const slug = slugifyPortraitName(rawSubject);
+    const portraits = state.portraitManifest || {};
+    const entry = slug ? (portraits[slug] || null) : null;
+
+    let displayName;
+    if (entry && entry.name) {
+        displayName = entry.name;
+    } else if (rawSubject === String(rawSubject).toUpperCase()) {
+        displayName = titleCaseWords(rawSubject);
+    } else {
+        displayName = String(rawSubject);
+    }
+
+    const variant = careerInView ? extractPortraitVariant(career.name) : "";
+    const runnerTurn = Number(pick(runner.turn, 0));
+    const turn = careerInView ? Math.max(runnerTurn, Number(career.turn || 0)) : 0;
+
+    setFolioText("folio-kicker", "Active Trainee");
+    setFolioText("folio-chara-name", displayName);
+    if (careerInView) {
+        const prefix = variant ? `${variant} · ` : "";
+        setFolioText("folio-chara-sub", `${prefix}${scenLabel} · Turn ${turn} / ${TOTAL_TURNS}`);
+    } else {
+        setFolioText("folio-chara-sub", `${scenLabel} · ${standbyRole}`);
+    }
+
+    setFolioText("folio-trainer-val", (account && account.trainer_name) || "~");
+    setFolioText("folio-model-val", (modMeta && modMeta.label) || "Scoremaxxer");
+    syncElapsedClock(runner);
+
+    const img = $("career-art-img");
+    const monogram = $("career-art-monogram");
+    if (!img) {
+        return;
+    }
+
+    const resolvedSrc = entry && entry.file ? entry.file : (slug && !state.portraitManifest ? `/chara/${slug}.png` : "");
+    if (!resolvedSrc) {
+        state.portraitSlug = "";
+        img.hidden = true;
+        img.removeAttribute("src");
+        if (monogram) {
+            monogram.textContent = monogramForName(displayName);
+            monogram.hidden = false;
+        }
+        fitPortraitToStage();
+        return;
+    }
+
+    if (monogram) {
+        monogram.hidden = true;
+    }
+    img.alt = displayName;
+    if (img.dataset.slug !== slug || img.getAttribute("src") !== resolvedSrc) {
+        img.dataset.slug = slug;
+        state.portraitSlug = slug;
+        img.hidden = false;
+        img.src = resolvedSrc;
+    } else {
+        img.hidden = false;
+    }
+    if (img.complete && img.naturalWidth > 1) {
+        fitPortraitToStage();
+    }
+}
+
+function renderGrimoireNav(session) {
+    const scenarios = getScenarios(session);
+    state.scenarios = scenarios;
+    const running = Boolean(session && session.runner && session.runner.running === true);
+
+    const chapHost = $("scenario-tabs");
+    if (chapHost) {
+        chapHost.innerHTML = "";
+        const ordered = [...scenarios].sort((a, b) => Number(pick(b.scenario_id, b.id)) - Number(pick(a.scenario_id, a.id)));
+        for (const scen of ordered) {
+            const sid = Number(pick(scen.scenario_id, scen.id));
+            const active = sid === Number(state.selectedScenario);
+            const btn = make("button", `chapter-tab ${active ? "is-active" : ""}`.trim());
+            btn.type = "button";
+            btn.setAttribute("role", "tab");
+            btn.setAttribute("aria-selected", String(active));
+            btn.dataset.scenarioId = String(sid);
+            btn.disabled = running && !active;
+            btn.append(make("span", "chapter-roman", scen.roman || (sid === 5 ? "II" : "I")));
+            btn.append(make("span", "chapter-title", scen.label || `Scenario ${sid}`));
+            if (!btn.disabled) {
+                btn.addEventListener("click", () => selectScenario(sid));
+            }
+            chapHost.append(btn);
+        }
+    }
+
+    const currentScen = getScenarioMeta(state.selectedScenario, session);
+    const models = (currentScen && currentScen.models) || [];
+    const folioHost = $("model-tabs");
+    if (folioHost) {
+        folioHost.innerHTML = "";
+        for (const model of models) {
+            const unlocked = model.unlocked === true;
+            const active = unlocked && model.id === state.selectedMode;
+            const classes = ["folio-tab"];
+            if (active) {
+                classes.push("is-active");
+            }
+            if (!unlocked) {
+                classes.push("is-sealed");
+            }
+            const btn = make("button", classes.join(" "));
+            btn.type = "button";
+            btn.setAttribute("role", "tab");
+            btn.setAttribute("aria-selected", String(active));
+            btn.dataset.modeId = model.id;
+            btn.append(make("span", "folio-name", model.label || model.id));
+
+            if (!unlocked) {
+                btn.disabled = true;
+                btn.setAttribute("aria-disabled", "true");
+                btn.tabIndex = -1;
+                btn.title = "Coming soon";
+                btn.append(buildLockIcon());
+            } else {
+                btn.disabled = running && !active;
+                if (!btn.disabled) {
+                    btn.addEventListener("click", () => selectModel(model.id));
+                }
+            }
+            folioHost.append(btn);
+        }
+    }
+    syncScenarioArt(state.selectedScenario);
+}
+
+async function persistModeSelection(scenarioId, modeId) {
+    const seq = ++state.modeSeq;
+    try {
+        const res = await api("/api/settings/mode", "POST", {
+            scenario_id: Number(scenarioId),
+            mode: String(modeId),
+        });
+        if (seq !== state.modeSeq) {
+            return;
+        }
+        if (res && res.selection && state.session) {
+            state.session.selection = res.selection;
+        }
+    } catch (error) {
+        if (seq === state.modeSeq) {
+            setStatus(`Mode selection failed: ${error.message}`, "error");
+        }
+    }
+}
+
+function selectScenario(scenarioId) {
+    if (state.session && state.session.runner && state.session.runner.running === true) {
+        return;
+    }
+    const sid = Number(scenarioId);
+    if (!isSupportedScenario(sid, state.session)) {
+        return;
+    }
+    state.userPickedScenario = true;
+    state.selectedScenario = sid;
+    const mod = getModelMeta(sid, state.selectedMode, state.session);
+    if (!mod || mod.unlocked !== true) {
+        state.selectedMode = "scoremaxxer";
+    }
+    renderGrimoireNav(state.session);
+    renderCmPanel(state.session);
+    renderRunner((state.session || {}).runner);
+    updateCareerStatusLine(state.session);
+    persistModeSelection(state.selectedScenario, state.selectedMode);
+}
+
+function selectModel(modeId) {
+    if (state.session && state.session.runner && state.session.runner.running === true) {
+        return;
+    }
+    const mod = getModelMeta(state.selectedScenario, modeId, state.session);
+    if (!mod || mod.unlocked !== true) {
+        return;
+    }
+    state.selectedMode = mod.id;
+    renderGrimoireNav(state.session);
+    renderCmPanel(state.session);
+    renderRunner((state.session || {}).runner);
+    persistModeSelection(state.selectedScenario, state.selectedMode);
+}
+
+function updateCareerStatusLine(session) {
+    if (!session || !session.logged_in) {
+        return;
+    }
+    const career = activeCareerInfo(session);
+    const runner = session.runner || {};
+    if (!career) {
+        if (runner.finished === true) {
+            setStatus(STATUS_FINISHED, "ok");
+        } else {
+            setStatus(STATUS_NO_CAREER, "");
+        }
+        return;
+    }
+    const activeScen = Number(career.scenario_id || 0);
+    if (!isSupportedScenario(activeScen, session)) {
+        setStatus(`Career scenario ${activeScen} is not supported.`, "error");
+        return;
+    }
+    if (activeScen !== Number(state.selectedScenario)) {
+        const meta = getScenarioMeta(activeScen, session);
+        const chapName = meta ? `${meta.roman} · ${meta.label}` : `Scenario ${activeScen}`;
+        setStatus(`Active career is in ${chapName} — switch to that chapter to resume.`, "error");
+        return;
+    }
+    const statusNode = $("exec-status-line");
+    const statusText = statusNode ? statusNode.textContent || "" : "";
+    if (
+        CAREER_STATUS_MESSAGES.includes(statusText) ||
+        statusText.startsWith("Career scenario ") ||
+        statusText.startsWith("Active career is in ")
+    ) {
+        setStatus("", "");
+    }
 }
 
 function showKeyMask() {
@@ -811,7 +1488,8 @@ function renderCareer(session) {
     const career = (session.account || {}).career || {};
     const nameNode = $("career-name");
     if (nameNode) {
-        nameNode.textContent = career.active ? String(career.name || "GRAND LIVE CAREER").toUpperCase() : "NO ACTIVE CAREER";
+        const fallbackName = career.scenario_label ? `${career.scenario_label} CAREER` : "ACTIVE CAREER";
+        nameNode.textContent = career.active ? String(career.name || fallbackName).toUpperCase() : "NO ACTIVE CAREER";
         nameNode.classList.toggle("is-placeholder", career.active !== true);
     }
 }
@@ -829,8 +1507,8 @@ function renderAccountStrip(session) {
     strip.style.display = "flex";
     const account = session.account || {};
     const tp = account.tp || {};
-    strip.append(pill("TP", `${tp.current ?? 0} / ${tp.max ?? 0}`, "pill-tp"));
-    strip.append(pill("CLOCKS", `${account.clocks ?? 0}`, "pill-clk"));
+    strip.append(pill("TP", `${pick(tp.current, 0)} / ${pick(tp.max, 0)}`, "pill-tp"));
+    strip.append(pill("CLOCKS", `${pick(account.clocks, 0)}`, "pill-clk"));
 }
 
 function downloadJsonFile(payload, filename) {
@@ -910,23 +1588,30 @@ function renderRunner(runner) {
     }
     const clocks = $("hud-clocks-used");
     if (clocks) {
-        clocks.textContent = String(runner.clocks_used ?? 0);
+        clocks.textContent = String(pick(runner.clocks_used, 0));
     }
-    const hasData = Number(runner.turn ?? 0) > 0;
-    const shown = (value) => (hasData ? String(value) : "—");
+    const career = activeCareerInfo(state.session);
+    const runnerTurn = Number(pick(runner.turn, 0));
+    const idleCareerTurn =
+        runnerTurn === 0 && career && Number(career.scenario_id) === Number(state.selectedScenario)
+            ? Number(career.turn || 0)
+            : 0;
+    const hasData = runnerTurn > 0;
+    const shown = (value) => (hasData ? String(value) : "~");
     const turn = $("hud-turn-val");
     if (turn) {
-        turn.textContent = hasData ? `${runner.turn ?? 0} / ${TOTAL_TURNS}` : `— / ${TOTAL_TURNS}`;
+        const displayTurn = runnerTurn > 0 ? runnerTurn : idleCareerTurn;
+        turn.textContent = displayTurn > 0 ? `${displayTurn} / ${TOTAL_TURNS}` : `~ / ${TOTAL_TURNS}`;
     }
     const stats = runner.stats || {};
     const hpText = $("hud-hp-text");
     if (hpText) {
-        hpText.textContent = hasData ? `${stats.hp ?? 0} / ${stats.max_hp ?? 100}` : "— / —";
+        hpText.textContent = hasData ? `${pick(stats.hp, 0)} / ${pick(stats.max_hp, 100)}` : "~ / ~";
     }
     const hpFill = $("hud-hp-fill");
     if (hpFill) {
-        const max = Number(stats.max_hp ?? 100) || 100;
-        const pct = Math.max(0, Math.min(100, (Number(stats.hp ?? 0) / max) * 100));
+        const max = Number(pick(stats.max_hp, 100)) || 100;
+        const pct = Math.max(0, Math.min(100, (Number(pick(stats.hp, 0)) / max) * 100));
         hpFill.style.width = hasData ? `${pct}%` : "0%";
     }
     const moodBadge = $("hud-mood-badge");
@@ -935,11 +1620,11 @@ function renderRunner(runner) {
             moodBadge.classList.remove(cls);
         }
         if (hasData) {
-            const mood = Math.max(1, Math.min(5, Number(stats.mood ?? 3)));
+            const mood = Math.max(1, Math.min(5, Number(pick(stats.mood, 3))));
             moodBadge.textContent = MOOD_LABELS[mood - 1];
             moodBadge.classList.add(MOOD_CLASSES[mood - 1]);
         } else {
-            moodBadge.textContent = "—";
+            moodBadge.textContent = "~";
         }
     }
     const lastAction = $("hud-last-action");
@@ -950,43 +1635,275 @@ function renderRunner(runner) {
     for (const [key, field] of Object.entries(mapping)) {
         const node = $(`stat-val-${key}`);
         if (node) {
-            node.textContent = shown(stats[field] ?? 0);
+            node.textContent = shown(pick(stats[field], 0));
         }
     }
     const tokens = runner.tokens || {};
     for (const key of ["da", "pa", "vo", "vi", "me"]) {
         const node = $(`tok-val-${key}`);
         if (node) {
-            node.textContent = shown(tokens[key] ?? 0);
+            node.textContent = shown(pick(tokens[key], 0));
         }
     }
-    renderGrandLive(runner);
+    renderOverview(runner, state.session);
+    syncScenarioArt(state.selectedScenario);
     renderHistory(runner.history || []);
     renderResult(runner.result);
     renderError(runner.error);
     const runBtn = $("run-career-btn");
     const stopBtn = $("stop-career-btn");
     if (runBtn) {
-        runBtn.disabled = runner.running === true || !state.session || !state.session.logged_in || !activeGrandLiveCareer(state.session) || isCmSupportBlocked(state.session);
+        runBtn.disabled =
+            runner.running === true ||
+            !state.session ||
+            !state.session.logged_in ||
+            !activeCareerMatchesSelection(state.session) ||
+            isCmSupportBlocked(state.session);
     }
     if (stopBtn) {
         stopBtn.disabled = runner.running !== true;
     }
 }
 
-function renderGrandLive(runner) {
-    const turn = Math.max(0, Math.min(TOTAL_TURNS, Number(runner.turn ?? 0)));
-    const tokens = runner.tokens || {};
-    const keys = ["da", "pa", "vo", "vi", "me"];
-    const values = keys.map((key) => Number(tokens[key] ?? 0));
-    const scale = Math.max(1, ...values);
-    for (const [i, key] of keys.entries()) {
-        const fill = $(`tok-fill-${key}`);
-        if (!fill) {
-            continue;
-        }
-        fill.style.width = `${Math.min(100, (values[i] / scale) * 100)}%`;
+function spiritGoddessClass(slot) {
+    if (!slot || typeof slot !== "object") {
+        return "";
     }
+    const eff = Number(slot.effect_group_id || 0);
+    const sid = Number(slot.spirit_id || 0);
+    const check = (val) => {
+        if (val === 9040 || val === 1 || (val >= 100 && val < 200) || (val >= 1000 && val < 2000)) {
+            return "is-darley";
+        }
+        if (val === 9041 || val === 2 || (val >= 200 && val < 300) || (val >= 2000 && val < 3000)) {
+            return "is-godolphin";
+        }
+        if (val === 9042 || val === 3 || (val >= 300 && val < 400) || (val >= 3000 && val < 4000)) {
+            return "is-byerley";
+        }
+        return "";
+    };
+    return check(eff) || check(sid) || (sid > 0 ? ["is-darley", "is-godolphin", "is-byerley"][(sid - 1) % 3] : "");
+}
+
+const CRYSTAL_SILHOUETTES = [
+    "M14.2 3.2 C17.6 7.4, 21.6 10.6, 24.4 14.2 C21.0 17.8, 17.2 21.4, 13.8 24.8 C10.0 21.2, 6.4 17.6, 3.6 13.8 C6.8 10.4, 10.6 6.8, 14.2 3.2 Z",
+    "M13.8 3.0 C17.4 6.8, 21.4 10.4, 24.6 13.6 C21.2 17.6, 17.4 21.2, 14.2 25.0 C10.4 21.4, 6.6 17.8, 3.4 14.2 C6.8 10.6, 10.4 6.6, 13.8 3.0 Z",
+    "M14.4 3.4 C17.8 7.0, 21.2 10.8, 24.5 14.4 C20.8 18.0, 17.2 21.2, 13.6 24.6 C10.0 21.0, 6.4 17.4, 3.5 13.6 C6.9 10.2, 10.8 6.8, 14.4 3.4 Z",
+    "M13.6 3.2 C17.2 7.2, 21.4 10.2, 24.4 13.8 C21.0 17.4, 17.6 21.6, 14.2 24.8 C10.6 21.4, 6.6 17.6, 3.6 14.0 C7.0 10.4, 10.2 6.8, 13.6 3.2 Z",
+];
+
+const CRYSTAL_PALETTES = {
+    "": { fill: "#110C0F", edge: "#6E5A4C", edgeAlpha: ".72", facet: "#D4AE6A", facetAlpha: ".22", glint: "#F4ECE8", glintAlpha: ".14" },
+    "is-darley": { fill: "#C4363A", edge: "#D4AE6A", edgeAlpha: ".90", facet: "#6E1A1D", facetAlpha: ".46", glint: "#F4ECE8", glintAlpha: ".56" },
+    "is-godolphin": { fill: "#4B86BA", edge: "#F4ECE8", edgeAlpha: ".88", facet: "#183654", facetAlpha: ".46", glint: "#F4ECE8", glintAlpha: ".60" },
+    "is-byerley": { fill: "#D4AE6A", edge: "#F4ECE8", edgeAlpha: ".92", facet: "#6E5220", facetAlpha: ".42", glint: "#F4ECE8", glintAlpha: ".64" },
+};
+
+function buildHandCrystalSvg(slotNum, isApex, gCls) {
+    const ns = "http://www.w3.org/2000/svg";
+    const pal = CRYSTAL_PALETTES[gCls || ""] || CRYSTAL_PALETTES[""];
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("class", isApex ? "gm-crystal-svg is-apex" : "gm-crystal-svg");
+    svg.setAttribute("viewBox", isApex ? "0 0 42 42" : "0 0 28 28");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("aria-hidden", "true");
+
+    if (isApex) {
+        const aureole = document.createElementNS(ns, "path");
+        aureole.setAttribute("d", "M21.2 2.4 C26.4 9.2, 32.8 15.4, 39.6 20.8 C32.6 26.2, 26.4 32.4, 20.8 39.6 C15.4 32.6, 9.2 26.4, 2.4 21.2 C9.4 15.6, 15.6 9.4, 21.2 2.4 Z");
+        aureole.setAttribute("stroke", "#D4AE6A");
+        aureole.setAttribute("stroke-opacity", gCls ? ".74" : ".44");
+        aureole.setAttribute("stroke-width", "1.15");
+        aureole.setAttribute("stroke-linecap", "round");
+        svg.append(aureole);
+
+        const aureoleInner = document.createElementNS(ns, "path");
+        aureoleInner.setAttribute("d", "M21.0 6.2 C25.0 11.4, 30.2 16.6, 35.8 21.0 C30.4 25.2, 25.2 30.4, 21.0 35.8 C16.8 30.4, 11.6 25.2, 6.2 21.0 C11.8 16.6, 16.8 11.4, 21.0 6.2 Z");
+        aureoleInner.setAttribute("stroke", "#F4ECE8");
+        aureoleInner.setAttribute("stroke-opacity", gCls ? ".36" : ".18");
+        aureoleInner.setAttribute("stroke-width", ".85");
+        svg.append(aureoleInner);
+
+        const rays = document.createElementNS(ns, "path");
+        rays.setAttribute("d", "M21 0.6 C21.2 1.8, 21.2 2.6, 21 3.8 M21 38.2 C21.2 39.4, 21.2 40.2, 21 41.4 M0.6 21 C1.8 21.2, 2.6 21.2, 3.8 21 M38.2 21 C39.4 21.2, 40.2 21.2, 41.4 21");
+        rays.setAttribute("stroke", "#D4AE6A");
+        rays.setAttribute("stroke-opacity", gCls ? ".62" : ".32");
+        rays.setAttribute("stroke-width", "1.05");
+        rays.setAttribute("stroke-linecap", "round");
+        svg.append(rays);
+
+        const stone = document.createElementNS(ns, "path");
+        stone.setAttribute("d", "M21.2 9.4 C24.6 13.8, 28.4 17.4, 32.6 21.0 C28.2 24.6, 24.4 28.4, 20.8 32.6 C17.4 28.2, 13.6 24.4, 9.4 20.8 C13.8 17.4, 17.4 13.6, 21.2 9.4 Z");
+        stone.setAttribute("fill", pal.fill);
+        stone.setAttribute("stroke", pal.edge);
+        stone.setAttribute("stroke-opacity", pal.edgeAlpha);
+        stone.setAttribute("stroke-width", "1.3");
+        svg.append(stone);
+
+        const rib = document.createElementNS(ns, "path");
+        rib.setAttribute("d", "M21.1 11.4 C20.6 17.2, 21.2 23.6, 20.8 30.2 M11.6 20.9 C17.6 20.4, 24.2 21.0, 30.2 21.0");
+        rib.setAttribute("stroke", pal.facet);
+        rib.setAttribute("stroke-opacity", pal.facetAlpha);
+        rib.setAttribute("stroke-width", ".9");
+        rib.setAttribute("stroke-linecap", "round");
+        svg.append(rib);
+
+        const glint = document.createElementNS(ns, "path");
+        glint.setAttribute("d", "M19.8 13.6 C17.8 15.8, 15.6 17.8, 13.6 19.6 C16.0 18.6, 18.2 16.8, 19.8 13.6 Z");
+        glint.setAttribute("fill", pal.glint);
+        glint.setAttribute("fill-opacity", pal.glintAlpha);
+        svg.append(glint);
+
+        return svg;
+    }
+
+    const bodyPath = CRYSTAL_SILHOUETTES[Math.abs(Number(slotNum || 0)) % CRYSTAL_SILHOUETTES.length];
+    const body = document.createElementNS(ns, "path");
+    body.setAttribute("d", bodyPath);
+    body.setAttribute("fill", pal.fill);
+    body.setAttribute("stroke", pal.edge);
+    body.setAttribute("stroke-opacity", pal.edgeAlpha);
+    body.setAttribute("stroke-width", gCls ? "1.35" : "1.1");
+    body.setAttribute("stroke-linejoin", "round");
+    svg.append(body);
+
+    const crease = document.createElementNS(ns, "path");
+    crease.setAttribute("d", "M14.1 6.4 C13.5 11.2, 14.4 16.4, 13.8 21.6 M6.8 14.0 C11.4 13.4, 16.8 14.4, 21.2 13.8");
+    crease.setAttribute("stroke", pal.facet);
+    crease.setAttribute("stroke-opacity", pal.facetAlpha);
+    crease.setAttribute("stroke-width", ".85");
+    crease.setAttribute("stroke-linecap", "round");
+    svg.append(crease);
+
+    const glint = document.createElementNS(ns, "path");
+    glint.setAttribute("d", "M13.2 7.2 C11.4 9.4, 9.4 11.4, 7.6 13.0 C10.0 12.0, 11.8 10.2, 13.2 7.2 Z");
+    glint.setAttribute("fill", pal.glint);
+    glint.setAttribute("fill-opacity", pal.glintAlpha);
+    svg.append(glint);
+
+    return svg;
+}
+
+function renderGrandMastersOverview(gmData) {
+    const gm = gmData || {};
+    const levels = Array.isArray(gm.venus_levels) ? gm.venus_levels : [0, 0, 0];
+    for (let i = 0; i < 3; i += 1) {
+        const lvl = Math.max(0, Math.min(5, Number(levels[i] || 0)));
+        const fill = $(`gm-fill-${i}`);
+        if (fill) {
+            fill.style.width = `${(lvl / 5) * 100}%`;
+        }
+        const lvlNode = $(`gm-lvl-${i}`);
+        if (lvlNode) {
+            lvlNode.textContent = `Lv ${lvl}`;
+        }
+    }
+
+    const activeG = Number(gm.active_goddess || 0);
+    const gMeta = GODDESS_META[activeG];
+    const wisdomBadge = $("gm-wisdom-badge");
+    if (wisdomBadge) {
+        wisdomBadge.className = `gm-wisdom-badge ${gMeta ? gMeta.cls : ""}`.trim();
+        wisdomBadge.innerHTML = "";
+        if (gMeta) {
+            const swatch = make("span", `gm-wisdom-swatch ${gMeta.cls}`);
+            swatch.setAttribute("aria-hidden", "true");
+            swatch.append(buildHandCrystalSvg(activeG, false, gMeta.cls));
+            wisdomBadge.append(swatch, document.createTextNode(gMeta.name));
+        } else {
+            wisdomBadge.textContent = "None";
+        }
+    }
+
+    const racesNode = $("gm-races-val");
+    if (racesNode) {
+        racesNode.textContent = `${Number(gm.gm_race_wins || 0)} / ${Number(gm.gm_race_total || 0)}`;
+    }
+
+    const pyHost = $("gm-pyramid-grid");
+    if (pyHost) {
+        pyHost.className = "gm-pyramid";
+        pyHost.innerHTML = "";
+
+        const byNum = new Map();
+        for (const item of gm.pyramid || []) {
+            if (item && item.num) {
+                byNum.set(Number(item.num), item);
+            }
+        }
+        PYRAMID_ROWS.forEach((rowNums, rowIdx) => {
+            const tier = make("div", `gm-tier gm-tier-${rowIdx}`);
+            const len = rowNums.length;
+            rowNums.forEach((num, idx) => {
+                const slot = byNum.get(num);
+                const gCls = spiritGoddessClass(slot);
+                const classes = ["gm-tile"];
+                if (num === 15) {
+                    classes.push("is-apex");
+                }
+                if (gCls) {
+                    classes.push(gCls);
+                }
+                const tile = make("span", classes.join(" "));
+                tile.dataset.slotNum = String(num);
+                if (rowIdx >= 2 && len > 1) {
+                    const norm = ((idx / (len - 1)) * 2) - 1;
+                    const archRem = (1 - norm * norm) * (rowIdx === 3 ? 0.24 : 0.12);
+                    tile.style.transform = `translateY(${archRem.toFixed(3)}rem)`;
+                }
+                tile.append(buildHandCrystalSvg(num, num === 15, gCls));
+                tier.append(tile);
+            });
+            pyHost.append(tier);
+        });
+    }
+}
+
+function renderOverview(runner, session) {
+    const viewScen = runner && runner.running === true
+        ? Number(runner.scenario_id || state.selectedScenario)
+        : Number(state.selectedScenario);
+    const glBody = $("gl-overview-body");
+    const gmBody = $("gm-overview-body");
+    const titleNode = $("gl-title");
+    if (glBody) {
+        glBody.hidden = viewScen !== 3;
+    }
+    if (gmBody) {
+        gmBody.hidden = viewScen !== 5;
+    }
+    if (titleNode) {
+        titleNode.textContent = viewScen === 5 ? "Grand Masters" : "Grand Live";
+    }
+
+    const career = activeCareerInfo(session);
+    const runnerTurn = Number((runner && runner.turn) || 0);
+    const fallbackTurn = career && Number(career.scenario_id) === viewScen ? Number(career.turn || 0) : 0;
+    const turn = Math.max(0, Math.min(TOTAL_TURNS, runnerTurn > 0 ? runnerTurn : fallbackTurn));
+
+    if (viewScen === 3) {
+        const tokens = (runner && runner.tokens) || {};
+        const keys = ["da", "pa", "vo", "vi", "me"];
+        const values = keys.map((key) => Number(pick(tokens[key], 0)));
+        const scale = Math.max(1, ...values);
+        for (const [i, key] of keys.entries()) {
+            const fill = $(`tok-fill-${key}`);
+            if (!fill) {
+                continue;
+            }
+            fill.style.width = `${Math.min(100, (values[i] / scale) * 100)}%`;
+        }
+    } else {
+        const useRunnerGm = runner && Number(runner.scenario_id) === 5 && runnerTurn > 0 && runner.gm;
+        const gmData = useRunnerGm
+            ? runner.gm
+            : (career && Number(career.scenario_id) === 5 && career.gm)
+                ? career.gm
+                : null;
+        renderGrandMastersOverview(gmData);
+    }
+
     const turnText = $("gl-turn");
     if (turnText) {
         turnText.textContent = `${turn} / ${TOTAL_TURNS}`;
@@ -999,20 +1916,25 @@ function renderGrandLive(runner) {
 
 function renderHistory(history) {
     const body = $("turn-log-tbody");
+    const wrap = $("turn-log-wrap");
     if (!body) {
         return;
     }
+    state.historyCount = Array.isArray(history) ? history.length : 0;
+    if (wrap) {
+        wrap.classList.toggle("is-empty", state.historyCount === 0);
+    }
+    fitPortraitToStage();
     const signature = history.map((entry) => `${entry.turn}|${entry.kind}|${entry.action}`).join("\n");
     if (signature === state.historySig) {
         return;
     }
     state.historySig = signature;
-    const wrap = $("turn-log-wrap");
     const pinned = !wrap || wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 40;
     body.innerHTML = "";
     if (!history.length) {
         const row = make("tr", "log-empty-row");
-        const cell = make("td", null, "NO TURNS YET");
+        const cell = make("td", null, "No turns recorded yet.");
         cell.colSpan = 3;
         row.append(cell);
         body.append(row);
@@ -1024,15 +1946,25 @@ function renderHistory(history) {
     ]);
     for (const entry of history) {
         const row = document.createElement("tr");
-        row.append(make("td", "col-turn", entry.turn ?? ""));
-        row.append(make("td", "col-kind", entry.kind ?? ""));
-        const action = lessonLabels.get(entry.kind) ?? entry.action ?? "";
+        row.append(make("td", "col-turn", pick(entry.turn, "")));
+        row.append(make("td", "col-kind", pick(entry.kind, "")));
+        const action = pick(lessonLabels.get(entry.kind), pick(entry.action, ""));
         row.append(make("td", "col-action", action));
         body.append(row);
     }
     if (wrap && pinned) {
         wrap.scrollTop = wrap.scrollHeight;
     }
+}
+
+function updateBannerPresence() {
+    const rb = $("hud-result-banner");
+    const eb = $("hud-error-banner");
+    state.hasBanner = Boolean(
+        (rb && rb.style.display !== "none" && rb.textContent) ||
+        (eb && eb.style.display !== "none" && eb.textContent)
+    );
+    fitPortraitToStage();
 }
 
 function renderResult(result) {
@@ -1043,16 +1975,18 @@ function renderResult(result) {
     if (!result) {
         banner.style.display = "none";
         banner.textContent = "";
+        updateBannerPresence();
         return;
     }
     banner.style.display = "flex";
     if (result.reason === "career_complete") {
-        banner.textContent = `FINISHED · CAREER COMPLETE · TURN ${result.turn ?? "?"}`;
+        banner.textContent = `FINISHED · CAREER COMPLETE · TURN ${pick(result.turn, "?")}`;
     } else if (result.rank != null || result.rank_score != null) {
-        banner.textContent = `FINISHED · SCORE ${result.rank_score ?? "?"} · RANK ${result.rank ?? "?"}`;
+        banner.textContent = `FINISHED · SCORE ${pick(result.rank_score, "?")} · RANK ${pick(result.rank, "?")}`;
     } else {
         banner.textContent = `FINISHED · ${String(result.reason || "DONE").toUpperCase()}`;
     }
+    updateBannerPresence();
 }
 
 function renderError(message) {
@@ -1063,10 +1997,12 @@ function renderError(message) {
     if (!message) {
         banner.style.display = "none";
         banner.textContent = "";
+        updateBannerPresence();
         return;
     }
     banner.style.display = "block";
     banner.textContent = message;
+    updateBannerPresence();
 }
 
 async function startQr() {
@@ -1516,6 +2452,7 @@ async function logout() {
     saveSteamToken("");
     saveBrainKey("");
     saveDeviceState(null);
+    state.userPickedScenario = false;
     try {
         state.authTab = "";
         await api("/api/logout", "POST", {});
@@ -1552,20 +2489,23 @@ async function startCareer() {
     if (!state.session) {
         return;
     }
-    if (!activeGrandLiveCareer(state.session)) {
+    if (!activeCareerMatchesSelection(state.session)) {
         return;
     }
     try {
         const payload = {
+            scenario_id: Number(state.selectedScenario),
+            mode: String(state.selectedMode),
             burn_clocks: Boolean(state.session.burn_clocks),
         };
-        if (state.session.cm_enabled) {
+        if (state.session.cm_enabled && state.selectedMode === "ace_factory") {
             payload.cm_config = getCmConfig(state.session);
         }
         const response = await api("/api/career/run", "POST", payload);
         if (state.session) {
             state.session.runner = response.runner;
         }
+        renderGrimoireNav(state.session);
         renderRunner(response.runner);
         startRunnerPolling();
     } catch (error) {
@@ -1593,8 +2533,8 @@ function paintDelay(delay) {
     if (!min || !max) {
         return;
     }
-    min.value = Number(config.restore_min ?? config.min ?? 1.6).toFixed(1);
-    max.value = Number(config.restore_max ?? config.max ?? 3.7).toFixed(1);
+    min.value = Number(pick(config.restore_min, pick(config.min, 1.6))).toFixed(1);
+    max.value = Number(pick(config.restore_max, pick(config.max, 3.7))).toFixed(1);
     min.disabled = Boolean(config.disabled);
     max.disabled = Boolean(config.disabled);
 }
@@ -1626,15 +2566,18 @@ function paintBurnClocks(on) {
     setToggle("burn-clocks-btn", on);
 }
 
-async function toggleTemptFate() {
+async function toggleTemptFate(event) {
     const button = $("tempt-fate-btn");
+    if (event && event.detail > 0 && typeof button.blur === "function") {
+        button.blur();
+    }
     const next = button.dataset.enabled !== "true";
     const delay = (state.session && state.session.turn_delay) || {};
     const body = next
         ? { min: 0, max: 0, disabled: true }
         : {
-            min: Number(delay.restore_min ?? 1.6),
-            max: Number(delay.restore_max ?? 3.7),
+            min: Number(pick(delay.restore_min, 1.6)),
+            max: Number(pick(delay.restore_max, 3.7)),
             disabled: false,
         };
     const seq = ++state.temptSeq;
@@ -1661,9 +2604,13 @@ async function toggleTemptFate() {
     }
 }
 
-async function toggleBurnClocks() {
+async function toggleBurnClocks(event) {
     if (!state.session) {
         return;
+    }
+    const button = $("burn-clocks-btn");
+    if (button && event && event.detail > 0 && typeof button.blur === "function") {
+        button.blur();
     }
     const next = !state.session.burn_clocks;
     const seq = ++state.burnSeq;
@@ -1718,6 +2665,23 @@ function applySession(session) {
     }
     renderKeyStatus(session);
     if (logged) {
+        state.scenarios = getScenarios(session);
+        const career = activeCareerInfo(session);
+        const runner = session.runner || {};
+        if (runner.running === true && isSupportedScenario(runner.scenario_id, session)) {
+            state.selectedScenario = Number(runner.scenario_id);
+            state.selectedMode = String(runner.mode || "scoremaxxer");
+        } else if (!state.userPickedScenario) {
+            if (career && isSupportedScenario(career.scenario_id, session)) {
+                state.selectedScenario = Number(career.scenario_id);
+            } else {
+                const defaultScen = Number(session.default_scenario || 5);
+                state.selectedScenario = isSupportedScenario(defaultScen, session) ? defaultScen : 5;
+            }
+            const selMode = String((session.selection && session.selection.mode) || "scoremaxxer");
+            const modMeta = getModelMeta(state.selectedScenario, selMode, session);
+            state.selectedMode = modMeta && modMeta.unlocked === true ? modMeta.id : "scoremaxxer";
+        }
         const delay = session.turn_delay || {};
         if (state.pendingTempt === null) {
             paintDelay(delay);
@@ -1726,26 +2690,12 @@ function applySession(session) {
         if (state.pendingBurn === null) {
             paintBurnClocks(Boolean(session.burn_clocks));
         }
+        renderGrimoireNav(session);
         renderAccountStrip(session);
         renderCareer(session);
         renderCmPanel(session);
         renderRunner(session.runner);
-        const career = (session.account || {}).career;
-        if (!activeGrandLiveCareer(session)) {
-            if (career && career.active) {
-                setStatus(`Career scenario ${career.scenario_id}, not Grand Live.`, "error");
-            } else if ((session.runner || {}).finished === true) {
-                setStatus(STATUS_FINISHED, "ok");
-            } else {
-                setStatus(STATUS_NO_CAREER, "");
-            }
-        } else {
-            const statusNode = $("exec-status-line");
-            const statusText = statusNode ? statusNode.textContent || "" : "";
-            if (CAREER_STATUS_MESSAGES.includes(statusText) || statusText.startsWith("Career scenario ")) {
-                setStatus("", "");
-            }
-        }
+        updateCareerStatusLine(session);
     } else {
         const defaultTab = state.authTab || defaultAuthTab(session);
         setAuthTab(defaultTab, false);
@@ -1793,7 +2743,7 @@ function startRunnerPolling() {
                 renderAccountStrip(state.session);
                 renderCareer(state.session);
             }
-        } catch {
+        } catch (_e) {
             markDisconnected();
         } finally {
             state.runnerPollInFlight = false;
@@ -1831,9 +2781,22 @@ function bindStatic() {
         clearTimeout(state.delayTimer);
         state.delayTimer = setTimeout(setTurnDelay, 400);
     });
+    const suppressPointerFocus = (event) => {
+        if (!event || event.button === 0) {
+            const active = document.activeElement;
+            if (active && active !== document.body && typeof active.blur === "function") {
+                active.blur();
+            }
+            event.preventDefault();
+        }
+    };
+    $("tempt-fate-btn").addEventListener("mousedown", suppressPointerFocus);
+    $("burn-clocks-btn").addEventListener("mousedown", suppressPointerFocus);
     $("tempt-fate-btn").addEventListener("click", toggleTemptFate);
     $("burn-clocks-btn").addEventListener("click", toggleBurnClocks);
-    $("cm-mode-btn").addEventListener("click", toggleCmMode);
+    if ($("cm-mode-btn")) {
+        $("cm-mode-btn").addEventListener("click", toggleCmMode);
+    }
 
     $("cm-preset-select").addEventListener("change", (event) => {
         const slug = event.target.value;
@@ -1908,10 +2871,50 @@ function bindStatic() {
             saveCmConfig({ mate_ids: nextIds });
         });
     }
+
+    const img = $("career-art-img");
+    if (img) {
+        img.addEventListener("load", fitPortraitToStage);
+        img.addEventListener("error", () => {
+            img.hidden = true;
+            const mono = $("career-art-monogram");
+            const title = $("folio-chara-name");
+            if (mono) {
+                mono.textContent = monogramForName(title ? title.textContent : "");
+                mono.hidden = false;
+            }
+        });
+    }
+    const artVp = $("trainee-art-viewport");
+    if (artVp && typeof ResizeObserver === "function") {
+        const ro = new ResizeObserver(() => fitPortraitToStage());
+        ro.observe(artVp);
+    } else {
+        window.addEventListener("resize", fitPortraitToStage, { passive: true });
+    }
+}
+
+async function loadPortraitManifest() {
+    try {
+        const res = await fetch("/data/portrait_manifest.json", { cache: "no-store" });
+        if (!res.ok) {
+            return;
+        }
+        const data = await res.json();
+        if (data && data.portraits && typeof data.portraits === "object") {
+            state.portraitManifest = data.portraits;
+            if (state.session && state.session.logged_in) {
+                syncScenarioArt(state.selectedScenario);
+            }
+        }
+    } catch (_e) {
+    }
 }
 
 async function init() {
+    const startedAt = Date.now();
     bindStatic();
+    loadPortraitManifest();
     try {
         let session = await refreshSession(true);
         if (!session.logged_in) {
@@ -1937,6 +2940,10 @@ async function init() {
         markDisconnected();
         showAuthError(`Session load failed: ${error.message}`);
     } finally {
+        const remaining = 2500 - (Date.now() - startedAt);
+        if (remaining > 0) {
+            await new Promise((resolve) => setTimeout(resolve, remaining));
+        }
         hideLoading();
     }
 }

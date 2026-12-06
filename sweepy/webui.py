@@ -17,7 +17,23 @@ from urllib.parse import parse_qs, urlsplit
 import sweepy.config as sweepy_config
 from sweepy.brain_client import BrainAPIError, BrainClient
 from sweepy.catalog import Catalog
-from sweepy.config import RuntimeConfig, apply_turn_delay
+from sweepy.config import (
+    DEFAULT_MODEL_MODE,
+    DEFAULT_SCENARIO_ID,
+    ModeSealedError,
+    RuntimeConfig,
+    any_ace_factory_unlocked,
+    any_parent_farmer_unlocked,
+    apply_turn_delay,
+    is_model_unlocked,
+    is_scenario_supported,
+    model_label,
+    normalize_model_mode,
+    normalize_scenario_id,
+    scenario_capabilities,
+    scenario_label,
+    supported_scenario_ids,
+)
 from sweepy.macro_runner import MacroCareerRunner
 from sweepy.qr_svg import render_qr_svg
 from sweepy.stripper import (
@@ -48,10 +64,10 @@ _SECURITY_HEADERS: dict[str, str] = {
     "Content-Security-Policy": (
         "default-src 'self'; "
         "script-src 'self' 'unsafe-inline'; "
-        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; "
         "connect-src 'self'; "
-        "font-src 'self' https://fonts.gstatic.com; "
+        "font-src 'self'; "
         "object-src 'none'; "
         "base-uri 'none'; "
         "form-action 'self'; "
@@ -68,6 +84,7 @@ _MIME_OVERRIDES: dict[str, str] = {
     ".webp": "image/webp",
     ".svg": "image/svg+xml",
     ".ico": "image/png",
+    ".woff2": "font/woff2",
 }
 
 
@@ -222,9 +239,10 @@ class SweepyAppState:
 
                 career_res: dict[str, Any] | None = None
                 active_light = raw_data.get("single_mode_chara_light") or raw_data.get("single_mode_chara")
-                if isinstance(active_light, dict) and int(active_light.get("scenario_id") or 0) == 3:
+                active_scen = int(active_light.get("scenario_id") or 0) if isinstance(active_light, dict) else 0
+                if active_scen in supported_scenario_ids():
                     try:
-                        career_res = client.load_career(scenario_id=3)
+                        career_res = client.load_career(scenario_id=active_scen)
                     except Exception:
                         career_res = None
 
@@ -337,9 +355,10 @@ class SweepyAppState:
                 return
             career_res: dict[str, Any] | None = None
             light = data.get("single_mode_chara_light") or data.get("single_mode_chara")
-            if isinstance(light, dict) and int(light.get("scenario_id") or 0) == 3:
+            active_scen = int(light.get("scenario_id") or 0) if isinstance(light, dict) else 0
+            if active_scen in supported_scenario_ids():
                 try:
-                    career_res = client.load_career(scenario_id=3)
+                    career_res = client.load_career(scenario_id=active_scen)
                 except Exception:
                     career_res = None
             dashboard = self.catalog.format_account_status(data, career_data=career_res)
@@ -363,10 +382,14 @@ class SweepyAppState:
 
         account = self._account_view(runner_snapshot)
 
-        cm_enabled = bool(sweepy_config.CM_ENABLED)
+        cm_enabled = any_ace_factory_unlocked()
         cm_cfg = dict(settings["cm_config"])
         if not cm_enabled:
             cm_cfg["cm_mode"] = False
+        sel_scen = normalize_scenario_id(settings.get("selected_scenario"), DEFAULT_SCENARIO_ID)
+        sel_mode = normalize_model_mode(settings.get("selected_mode"), DEFAULT_MODEL_MODE)
+        if not is_model_unlocked(sel_scen, sel_mode):
+            sel_mode = DEFAULT_MODEL_MODE
         base: dict[str, Any] = {
             "ok": True,
             "logged_in": logged_in,
@@ -383,6 +406,12 @@ class SweepyAppState:
             "has_api_key": bool(settings["api_key"]),
             "turn_delay": settings["turn_delay"],
             "burn_clocks": settings["burn_clocks"],
+            "scenarios": scenario_capabilities(),
+            "default_scenario": DEFAULT_SCENARIO_ID,
+            "selection": {
+                "scenario_id": sel_scen,
+                "mode": sel_mode,
+            },
             "cm_enabled": cm_enabled,
             "cm_config": cm_cfg,
             "cm_catalog": self.catalog.cm_metadata() if cm_enabled else None,
@@ -661,17 +690,33 @@ class SweepyAppState:
                     snaps[idx] = snap
         return snaps
 
+    def set_mode_selection(self, body: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(body, dict):
+            raise ValueError("Invalid mode selection payload")
+        settings = self.config.load_settings()
+        raw_scen = body.get("scenario_id", settings.get("selected_scenario", DEFAULT_SCENARIO_ID))
+        raw_mode = body.get("mode", DEFAULT_MODEL_MODE)
+        saved = self.config.set_selection(raw_scen, raw_mode)
+        return {
+            "ok": True,
+            "selection": saved,
+            "scenarios": scenario_capabilities(),
+        }
+
+    def set_parent_config(self, body: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(body, dict):
+            raise ValueError("Invalid parent config payload")
+        if not any_parent_farmer_unlocked():
+            raise ModeSealedError("Parent Farmer is sealed")
+        return {"ok": True}
+
     def set_cm_config(self, body: dict[str, Any]) -> dict[str, Any]:
         patch = body.get("cm_config") if isinstance(body.get("cm_config"), dict) else body
         if not isinstance(patch, dict):
             raise ValueError("Invalid CM config payload")
+        if not any_ace_factory_unlocked():
+            raise ModeSealedError("Ace Factory is sealed")
         settings = self.config.load_settings()
-        if not sweepy_config.CM_ENABLED:
-            return {
-                "ok": True,
-                "cm_enabled": False,
-                "cm_config": {**dict(settings.get("cm_config") or {}), "cm_mode": False},
-            }
         current = dict(settings.get("cm_config") or {})
         merged = {**current, **patch}
         with self._lock:
@@ -702,7 +747,7 @@ class SweepyAppState:
             "runner": self.runner.snapshot(),
         }
 
-    def _probe_active_grand_live_career(self, client: Any) -> dict[str, Any]:
+    def _probe_active_career(self, client: Any) -> tuple[dict[str, Any], int]:
         raw = unwrap_data(client.login(read_info=False))
         if not raw:
             raise RuntimeError("Account probe returned no data")
@@ -710,9 +755,9 @@ class SweepyAppState:
         if not (isinstance(active_light, dict) and int(active_light.get("single_mode_chara_id") or 0) > 0):
             raise RuntimeError("no active career (start one in-game)")
         active_scen = int(active_light.get("scenario_id") or 3)
-        if active_scen != 3:
-            raise RuntimeError(f"Career scenario {active_scen}, not Grand Live (3).")
-        return raw
+        if not is_scenario_supported(active_scen):
+            raise RuntimeError(f"Career scenario {active_scen} is not supported.")
+        return raw, active_scen
 
     def start_career_run(self, body: dict[str, Any]) -> dict[str, Any]:
         with self._auth_lock:
@@ -723,16 +768,16 @@ class SweepyAppState:
                 raise RuntimeError("Not logged in")
             if self.runner.running:
                 return {"ok": True, "already_running": True, "runner": self.runner.snapshot()}
-            probe_data = self._probe_active_grand_live_career(client)
-            if raw_account is not None and raw_account.get("trained_chara_array") and not probe_data.get("trained_chara_array"):
-                probe_data = {**probe_data, "trained_chara_array": raw_account["trained_chara_array"]}
-            raw_account = probe_data
 
             settings = self.config.load_settings()
             if not settings["api_key"]:
                 raise BrainAPIError("Add an API key first")
 
-            burn_clocks = bool(body.get("burn_clocks", settings["burn_clocks"]))
+            req_scen_raw = body.get("scenario_id") if isinstance(body, dict) else None
+            req_mode_raw = body.get("mode") if isinstance(body, dict) else None
+            if req_scen_raw is not None and not is_scenario_supported(normalize_scenario_id(req_scen_raw, -1)):
+                raise ValueError(f"Unsupported scenario: {req_scen_raw}")
+            req_scen = normalize_scenario_id(req_scen_raw, settings.get("selected_scenario", DEFAULT_SCENARIO_ID)) if req_scen_raw is not None else None
             cm_keys = (
                 "cm_mode",
                 "cm_preset",
@@ -754,8 +799,43 @@ class SweepyAppState:
                 "mate_snapshots",
                 "cm_mates",
             )
+            cm_requested = bool(
+                isinstance(body, dict)
+                and (
+                    body.get("cm_mode")
+                    or (isinstance(body.get("cm_config"), dict) and body["cm_config"].get("cm_mode"))
+                )
+            )
+            if req_mode_raw is not None:
+                req_mode = normalize_model_mode(req_mode_raw, default="")
+                if not req_mode:
+                    raise ValueError(f"Unsupported model mode: {req_mode_raw}")
+            elif cm_requested or (any_ace_factory_unlocked() and bool((settings.get("cm_config") or {}).get("cm_mode"))):
+                req_mode = "ace_factory"
+            else:
+                req_mode = normalize_model_mode(settings.get("selected_mode"), DEFAULT_MODEL_MODE)
+
+            if req_scen is not None and not is_model_unlocked(req_scen, req_mode):
+                raise ModeSealedError(f"{model_label(req_mode)} is sealed for {scenario_label(req_scen)}")
+            if req_scen is None and req_mode != DEFAULT_MODEL_MODE:
+                if not any(is_model_unlocked(sid, req_mode) for sid in supported_scenario_ids()):
+                    raise ModeSealedError(f"{model_label(req_mode)} is sealed")
+
+            probe_data, active_scen = self._probe_active_career(client)
+            if req_scen is not None and active_scen != req_scen:
+                raise ValueError(
+                    f"Active in-game career is {scenario_label(active_scen)} — switch to that chapter to resume."
+                )
+            if not is_model_unlocked(active_scen, req_mode):
+                raise ModeSealedError(f"{model_label(req_mode)} is sealed for {scenario_label(active_scen)}")
+
+            if raw_account is not None and raw_account.get("trained_chara_array") and not probe_data.get("trained_chara_array"):
+                probe_data = {**probe_data, "trained_chara_array": raw_account["trained_chara_array"]}
+            raw_account = probe_data
+
+            burn_clocks = bool(body.get("burn_clocks", settings["burn_clocks"]))
             cm_options = None
-            if sweepy_config.CM_ENABLED:
+            if req_mode == "ace_factory" and is_model_unlocked(active_scen, "ace_factory"):
                 raw_cm = body.get("cm_config") if isinstance(body.get("cm_config"), dict) else settings.get("cm_config")
                 if isinstance(body, dict) and any(k in body for k in cm_keys):
                     merged_cm = dict(raw_cm or {})
@@ -780,6 +860,8 @@ class SweepyAppState:
                 brain,
                 burn_clocks=burn_clocks,
                 cm_options=cm_options,
+                scenario_id=active_scen,
+                mode=req_mode,
                 account_data=raw_account,
             )
             return {
@@ -899,8 +981,19 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
             ext = target.suffix.lower()
             ctype = _MIME_OVERRIDES.get(ext) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
             data = target.read_bytes()
-            cache = "public, max-age=300" if ext in (".png", ".webp") else "no-store"
+            cache = "public, max-age=300" if ext in (".png", ".webp", ".woff2") else "no-store"
             self._send_bytes(200, ctype, data, cache_control=cache)
+
+        def _send_subdir_file(self, subdir: str, fname: str, ext: str) -> None:
+            if not fname or "/" in fname or "\\" in fname or ".." in fname or not fname.endswith(ext):
+                self._send_json(404, {"ok": False, "error": "Not found", "detail": "Not found"})
+                return
+            base = (app_state.public_dir / subdir).resolve()
+            cand = (base / fname).resolve()
+            if not cand.is_relative_to(base):
+                self._send_json(404, {"ok": False, "error": "Not found", "detail": "Not found"})
+                return
+            self._send_file(cand)
 
         def _read_json_body(self) -> dict[str, Any]:
             if self.headers.get("Transfer-Encoding"):
@@ -939,8 +1032,26 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
             if path == "/app.js":
                 self._send_file(app_state.public_dir / "app.js")
                 return
+            if path == "/grimoire-shader.js":
+                self._send_file(app_state.public_dir / "grimoire-shader.js")
+                return
             if path == "/sweepy3.webp":
                 self._send_file(app_state.public_dir / "sweepy3.webp")
+                return
+            if path == "/sweepy-gm.webp":
+                self._send_file(app_state.public_dir / "sweepy-gm.webp")
+                return
+            if path == "/sweepy-gl.webp":
+                self._send_file(app_state.public_dir / "sweepy-gl.webp")
+                return
+            if path.startswith("/fonts/"):
+                self._send_subdir_file("fonts", path[7:], ".woff2")
+                return
+            if path.startswith("/chara/"):
+                self._send_subdir_file("chara", path[7:], ".png")
+                return
+            if path == "/data/portrait_manifest.json":
+                self._send_file(app_state.public_dir / "data" / "portrait_manifest.json")
                 return
             if path in ("/sweepy2.png", "/favicon.ico"):
                 self._send_file(app_state.public_dir / "sweepy2.png")
@@ -1021,8 +1132,14 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                 if path == "/api/settings/turn-delay":
                     self._send_json(200, app_state.set_turn_delay(body))
                     return
+                if path == "/api/settings/mode":
+                    self._send_json(200, app_state.set_mode_selection(body))
+                    return
                 if path == "/api/settings/cm":
                     self._send_json(200, app_state.set_cm_config(body))
+                    return
+                if path == "/api/settings/parent":
+                    self._send_json(200, app_state.set_parent_config(body))
                     return
                 if path == "/api/career/runner/burn_clocks":
                     self._send_json(200, app_state.set_burn_clocks(body))
@@ -1033,6 +1150,9 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                 if path == "/api/career/runner/stop":
                     self._send_json(200, app_state.stop_runner())
                     return
+            except ModeSealedError as exc:
+                self._send_json(403, {"ok": False, "error": "mode_sealed", "detail": str(exc)})
+                return
             except BrainAPIError as exc:
                 self._send_json(502, {"ok": False, "online": False, "error": str(exc)})
                 return

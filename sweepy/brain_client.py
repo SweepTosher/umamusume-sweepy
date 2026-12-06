@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import gzip
 import json
-from typing import Any
+import time
+from typing import Any, Callable
 import zlib
 
 from curl_cffi import requests
@@ -11,11 +12,15 @@ from sweepy.config import validate_brain_url
 
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+GM_DECIDE_TIMEOUT = 120.0
+GM_JOB_POLL_INTERVAL = 0.5
+GM_JOB_MAX_WAIT = 600.0
 
 VALID_BRAIN_OPS = frozenset({
     "rpc_step",
     "race_macro",
     "race_resume_macro",
+    "venus_race_macro",
     "terminal_skills",
     "terminal_finish",
 })
@@ -23,6 +28,10 @@ VALID_BRAIN_OPS = frozenset({
 CLIENT_CONTRACT_VERSION = "1"
 
 TERMINAL_OPS = frozenset({"terminal_skills", "terminal_finish"})
+
+
+def _scenario_api_segment(scenario_id: int) -> str:
+    return "gm" if int(scenario_id) == 5 else "gl"
 
 
 class BrainAPIError(RuntimeError):
@@ -36,7 +45,7 @@ class ContractMismatch(BrainAPIError):
     pass
 
 
-def verify_contract(meta: dict[str, Any]) -> list[str]:
+def verify_contract(meta: dict[str, Any], *, scenario_id: int = 3) -> list[str]:
     if not isinstance(meta, dict):
         raise ContractMismatch("meta is not an object")
     version = str(meta.get("contract_version") or "")
@@ -51,16 +60,25 @@ def verify_contract(meta: dict[str, Any]) -> list[str]:
     if unexecutable:
         raise ContractMismatch(f"unsupported opcodes: {unexecutable}")
 
+    seg = _scenario_api_segment(scenario_id)
+    scenarios = meta.get("scenarios")
+    if isinstance(scenarios, list) and seg not in {str(s) for s in scenarios}:
+        raise ContractMismatch(f"server does not support scenario {seg}")
+
     warnings: list[str] = []
     if TERMINAL_OPS & {str(op) for op in emitted}:
         warnings.append(
             "terminal ops declared but unimplemented"
         )
-    from sweepy.stripper import _ALLOWED_TOP_KEYS
+    from sweepy.stripper import allowed_top_keys_for_scenario
 
-    brain_keys = meta.get("state_keys")
+    brain_keys = (
+        meta.get("gm_state_keys")
+        if int(scenario_id) == 5 and isinstance(meta.get("gm_state_keys"), list)
+        else meta.get("state_keys")
+    )
     if isinstance(brain_keys, list):
-        ours = {str(k) for k in _ALLOWED_TOP_KEYS}
+        ours = {str(k) for k in allowed_top_keys_for_scenario(scenario_id)}
         theirs = {str(k) for k in brain_keys}
         if theirs - ours:
             warnings.append(f"brain expects stripped keys: {sorted(theirs - ours)}")
@@ -249,6 +267,9 @@ class BrainClient:
         state: dict[str, Any],
         delta: dict[str, Any],
         options: dict[str, Any],
+        *,
+        scenario_id: int = 3,
+        on_wait: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         if not self.api_key:
             raise BrainAPIError("no api key")
@@ -272,7 +293,11 @@ class BrainClient:
         headers = self._auth_headers()
         headers["Content-Type"] = "application/json"
         headers["Content-Encoding"] = "gzip"
-        url = f"{self.api_url}/v1/gl/decide"
+        seg = _scenario_api_segment(scenario_id)
+        if seg == "gm":
+            headers["X-Sweepy-Async"] = "1"
+        url = f"{self.api_url}/v1/{seg}/decide"
+        req_timeout = max(self.timeout, GM_DECIDE_TIMEOUT) if seg == "gm" else self.timeout
 
         for attempt in (0, 1):
             try:
@@ -280,7 +305,7 @@ class BrainClient:
                     url,
                     data=compressed,
                     headers=headers,
-                    timeout=self.timeout,
+                    timeout=req_timeout,
                     allow_redirects=False,
                     max_redirects=0,
                 )
@@ -295,15 +320,31 @@ class BrainClient:
                 headers = self._auth_headers()
                 headers["Content-Type"] = "application/json"
                 headers["Content-Encoding"] = "gzip"
+                if seg == "gm":
+                    headers["X-Sweepy-Async"] = "1"
                 continue
             break
 
+        if resp.status_code == 202 and seg == "gm":
+            queued = _decode_response_bytes(resp.content)
+            job_id = str(queued.get("job_id") or "").strip()
+            if not job_id:
+                raise BrainAPIError("async decide response missing job_id")
+            return self._poll_gm_job(job_id, queued, on_wait=on_wait)
+
         if resp.status_code != 200:
+            err_code = _error_code_from_body(resp.content)
+            if seg == "gm" and (resp.status_code == 404 or (resp.status_code == 503 and err_code == "gm_disabled")):
+                raise BrainAPIError(
+                    "Grand Masters brain endpoint (/v1/gm/decide) is not live on this server yet",
+                    status_code=resp.status_code,
+                    code="scenario_unavailable",
+                )
             detail = _error_detail_from_body(resp.content)
             raise BrainAPIError(
                 detail or f"decide: HTTP {resp.status_code}",
                 status_code=resp.status_code,
-                code=_error_code_from_body(resp.content),
+                code=err_code,
             )
 
         parsed = _decode_response_bytes(resp.content)
@@ -313,7 +354,65 @@ class BrainClient:
             raise BrainAPIError(f"bad decision: op={op!r}")
         return parsed
 
-    def close_career(self, viewer_id_hash: str) -> dict[str, Any]:
+    def _poll_gm_job(
+        self,
+        job_id: str,
+        initial: dict[str, Any],
+        *,
+        on_wait: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        poll_url = f"{self.api_url}/v1/gm/jobs/{job_id}"
+        deadline = time.monotonic() + GM_JOB_MAX_WAIT
+        if callable(on_wait):
+            on_wait(initial)
+        transient_errors = 0
+        poll_idx = 0
+        while True:
+            if time.monotonic() >= deadline:
+                raise BrainAPIError("GM decision timed out waiting in queue", status_code=504, code="job_timeout")
+            if poll_idx < 3:
+                wait_s = min(GM_JOB_POLL_INTERVAL, 0.20)
+            elif poll_idx < 8:
+                wait_s = min(GM_JOB_POLL_INTERVAL, 0.35)
+            else:
+                wait_s = GM_JOB_POLL_INTERVAL
+            poll_idx += 1
+            time.sleep(wait_s)
+            try:
+                resp = self.session.get(
+                    poll_url,
+                    headers=self._auth_headers(),
+                    timeout=max(self.timeout, 15.0),
+                    allow_redirects=False,
+                    max_redirects=0,
+                )
+                transient_errors = 0
+            except Exception as exc:
+                transient_errors += 1
+                if transient_errors >= 5:
+                    raise BrainAPIError(f"job poll failed ({poll_url}): {exc}") from exc
+                continue
+            if resp.status_code == 202:
+                info = _decode_response_bytes(resp.content)
+                if callable(on_wait):
+                    on_wait(info)
+                continue
+            if resp.status_code == 200:
+                parsed = _decode_response_bytes(resp.content)
+                op = parsed.get("op")
+                params = parsed.get("params")
+                if op not in VALID_BRAIN_OPS or not isinstance(params, dict):
+                    raise BrainAPIError(f"bad decision: op={op!r}")
+                return parsed
+            err_code = _error_code_from_body(resp.content)
+            detail = _error_detail_from_body(resp.content)
+            raise BrainAPIError(
+                detail or f"job poll: HTTP {resp.status_code}",
+                status_code=resp.status_code,
+                code=err_code,
+            )
+
+    def close_career(self, viewer_id_hash: str, *, scenario_id: int = 3) -> dict[str, Any]:
         if not self.api_key:
             raise BrainAPIError("no api key")
         if not isinstance(viewer_id_hash, str) or not viewer_id_hash.strip():
@@ -323,7 +422,8 @@ class BrainClient:
         headers = self._auth_headers()
         headers["Content-Type"] = "application/json"
         headers["Content-Encoding"] = "gzip"
-        url = f"{self.api_url}/v1/gl/close"
+        seg = _scenario_api_segment(scenario_id)
+        url = f"{self.api_url}/v1/{seg}/close"
         try:
             resp = self.session.post(
                 url,

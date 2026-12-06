@@ -35,6 +35,7 @@ _BASE_DELAYS: dict[str, tuple[float, float, float]] = {
     "reserve_race": (2.78, 9.26, 4.90),
     "race_out": (2.20, 9.91, 3.79),
     "race_start": (1.93, 10.36, 3.46),
+    "spirit_use": (1.10, 4.20, 1.95),
 }
 
 _PATH_TO_PACING_KEY: dict[str, str] = {
@@ -52,6 +53,11 @@ _SCENARIO_ALIASES: dict[str, str] = {
     "load": "load_career",
     "finish": "finish_career",
     "race_continue": "continue",
+    "venus_race_entry": "race_entry",
+    "venus_race_start": "race_start",
+    "venus_race_end": "race_end",
+    "venus_race_out": "race_out",
+    "venus_race_continue": "continue",
 }
 
 
@@ -124,7 +130,7 @@ class TimingDNA:
         if clean in _PATH_TO_PACING_KEY:
             return _PATH_TO_PACING_KEY[clean]
         prefix, sep, op = clean.rpartition("/")
-        if sep and prefix in {"single_mode", "single_mode_team", "single_mode_live", "single_mode_free"}:
+        if sep and prefix in {"single_mode", "single_mode_team", "single_mode_live", "single_mode_free", "single_mode_venus"}:
             if op in _SCENARIO_ALIASES:
                 return _SCENARIO_ALIASES[op]
             return op

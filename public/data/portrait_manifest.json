@@ -1,0 +1,814 @@
+{
+  "portraits": {
+    "admire_groove": {
+      "file": "/chara/admire_groove.png",
+      "h": 523,
+      "name": "Admire Groove",
+      "w": 317
+    },
+    "admire_vega": {
+      "file": "/chara/admire_vega.png",
+      "h": 690,
+      "name": "Admire Vega",
+      "w": 317
+    },
+    "agnes_digital": {
+      "file": "/chara/agnes_digital.png",
+      "h": 652,
+      "name": "Agnes Digital",
+      "w": 317
+    },
+    "agnes_tachyon": {
+      "file": "/chara/agnes_tachyon.png",
+      "h": 500,
+      "name": "Agnes Tachyon",
+      "w": 317
+    },
+    "air_groove": {
+      "file": "/chara/air_groove.png",
+      "h": 686,
+      "name": "Air Groove",
+      "w": 317
+    },
+    "air_shakur": {
+      "file": "/chara/air_shakur.png",
+      "h": 877,
+      "name": "Air Shakur",
+      "w": 317
+    },
+    "almond_eye": {
+      "file": "/chara/almond_eye.png",
+      "h": 597,
+      "name": "Almond Eye",
+      "w": 317
+    },
+    "aston_machan": {
+      "file": "/chara/aston_machan.png",
+      "h": 533,
+      "name": "Aston Machan",
+      "w": 317
+    },
+    "bamboo_memory": {
+      "file": "/chara/bamboo_memory.png",
+      "h": 599,
+      "name": "Bamboo Memory",
+      "w": 317
+    },
+    "believe": {
+      "file": "/chara/believe.png",
+      "h": 935,
+      "name": "Believe",
+      "w": 317
+    },
+    "biko_pegasus": {
+      "file": "/chara/biko_pegasus.png",
+      "h": 678,
+      "name": "Biko Pegasus",
+      "w": 317
+    },
+    "biwa_hayahide": {
+      "file": "/chara/biwa_hayahide.png",
+      "h": 477,
+      "name": "Biwa Hayahide",
+      "w": 317
+    },
+    "bubble_gum_fellow": {
+      "file": "/chara/bubble_gum_fellow.png",
+      "h": 707,
+      "name": "Bubble Gum Fellow",
+      "w": 317
+    },
+    "buena_vista": {
+      "file": "/chara/buena_vista.png",
+      "h": 807,
+      "name": "Buena Vista",
+      "w": 317
+    },
+    "byerley_turk": {
+      "file": "/chara/byerley_turk.png",
+      "h": 625,
+      "name": "Byerley Turk",
+      "w": 317
+    },
+    "casino_drive": {
+      "file": "/chara/casino_drive.png",
+      "h": 718,
+      "name": "Casino Drive",
+      "w": 317
+    },
+    "cesario": {
+      "file": "/chara/cesario.png",
+      "h": 797,
+      "name": "Cesario",
+      "w": 317
+    },
+    "cheval_grand": {
+      "file": "/chara/cheval_grand.png",
+      "h": 542,
+      "name": "Cheval Grand",
+      "w": 317
+    },
+    "chrono_genesis": {
+      "file": "/chara/chrono_genesis.png",
+      "h": 470,
+      "name": "Chrono Genesis",
+      "w": 317
+    },
+    "copano_rickey": {
+      "file": "/chara/copano_rickey.png",
+      "h": 541,
+      "name": "Copano Rickey",
+      "w": 317
+    },
+    "curren_chan": {
+      "file": "/chara/curren_chan.png",
+      "h": 631,
+      "name": "Curren Chan",
+      "w": 317
+    },
+    "daiichi_ruby": {
+      "file": "/chara/daiichi_ruby.png",
+      "h": 597,
+      "name": "Daiichi Ruby",
+      "w": 317
+    },
+    "daitaku_helios": {
+      "file": "/chara/daitaku_helios.png",
+      "h": 750,
+      "name": "Daitaku Helios",
+      "w": 317
+    },
+    "daiwa_scarlet": {
+      "file": "/chara/daiwa_scarlet.png",
+      "h": 496,
+      "name": "Daiwa Scarlet",
+      "w": 317
+    },
+    "dantsu_flame": {
+      "file": "/chara/dantsu_flame.png",
+      "h": 628,
+      "name": "Dantsu Flame",
+      "w": 317
+    },
+    "darley_arabian": {
+      "file": "/chara/darley_arabian.png",
+      "h": 703,
+      "name": "Darley Arabian",
+      "w": 317
+    },
+    "dicta_striker": {
+      "file": "/chara/dicta_striker.png",
+      "h": 815,
+      "name": "Dicta Striker",
+      "w": 317
+    },
+    "dream_journey": {
+      "file": "/chara/dream_journey.png",
+      "h": 556,
+      "name": "Dream Journey",
+      "w": 317
+    },
+    "duramente": {
+      "file": "/chara/duramente.png",
+      "h": 501,
+      "name": "Duramente",
+      "w": 317
+    },
+    "durandal": {
+      "file": "/chara/durandal.png",
+      "h": 541,
+      "name": "Durandal",
+      "w": 317
+    },
+    "eishin_flash": {
+      "file": "/chara/eishin_flash.png",
+      "h": 587,
+      "name": "Eishin Flash",
+      "w": 317
+    },
+    "el_condor_pasa": {
+      "file": "/chara/el_condor_pasa.png",
+      "h": 564,
+      "name": "El Condor Pasa",
+      "w": 317
+    },
+    "epiphaneia": {
+      "file": "/chara/epiphaneia.png",
+      "h": 552,
+      "name": "Epiphaneia",
+      "w": 317
+    },
+    "espoir_city": {
+      "file": "/chara/espoir_city.png",
+      "h": 609,
+      "name": "Espoir City",
+      "w": 317
+    },
+    "fenomeno": {
+      "file": "/chara/fenomeno.png",
+      "h": 542,
+      "name": "Fenomeno",
+      "w": 317
+    },
+    "fine_motion": {
+      "file": "/chara/fine_motion.png",
+      "h": 844,
+      "name": "Fine Motion",
+      "w": 317
+    },
+    "fuji_kiseki": {
+      "file": "/chara/fuji_kiseki.png",
+      "h": 632,
+      "name": "Fuji Kiseki",
+      "w": 317
+    },
+    "furioso": {
+      "file": "/chara/furioso.png",
+      "h": 577,
+      "name": "Furioso",
+      "w": 317
+    },
+    "gentildonna": {
+      "file": "/chara/gentildonna.png",
+      "h": 571,
+      "name": "Gentildonna",
+      "w": 317
+    },
+    "godolphin_barb": {
+      "file": "/chara/godolphin_barb.png",
+      "h": 759,
+      "name": "Godolphin Barb",
+      "w": 317
+    },
+    "gold_city": {
+      "file": "/chara/gold_city.png",
+      "h": 831,
+      "name": "Gold City",
+      "w": 317
+    },
+    "gold_ship": {
+      "file": "/chara/gold_ship.png",
+      "h": 769,
+      "name": "Gold Ship",
+      "w": 317
+    },
+    "gran_alegria": {
+      "file": "/chara/gran_alegria.png",
+      "h": 896,
+      "name": "Gran Alegria",
+      "w": 317
+    },
+    "grass_wonder": {
+      "file": "/chara/grass_wonder.png",
+      "h": 788,
+      "name": "Grass Wonder",
+      "w": 317
+    },
+    "haru_urara": {
+      "file": "/chara/haru_urara.png",
+      "h": 770,
+      "name": "Haru Urara",
+      "w": 317
+    },
+    "hishi_akebono": {
+      "file": "/chara/hishi_akebono.png",
+      "h": 520,
+      "name": "Hishi Akebono",
+      "w": 317
+    },
+    "hishi_amazon": {
+      "file": "/chara/hishi_amazon.png",
+      "h": 448,
+      "name": "Hishi Amazon",
+      "w": 317
+    },
+    "hishi_miracle": {
+      "file": "/chara/hishi_miracle.png",
+      "h": 526,
+      "name": "Hishi Miracle",
+      "w": 317
+    },
+    "hokko_tarumae": {
+      "file": "/chara/hokko_tarumae.png",
+      "h": 702,
+      "name": "Hokko Tarumae",
+      "w": 317
+    },
+    "ikuno_dictus": {
+      "file": "/chara/ikuno_dictus.png",
+      "h": 858,
+      "name": "Ikuno Dictus",
+      "w": 317
+    },
+    "inari_one": {
+      "file": "/chara/inari_one.png",
+      "h": 553,
+      "name": "Inari One",
+      "w": 317
+    },
+    "ines_fujin": {
+      "file": "/chara/ines_fujin.png",
+      "h": 752,
+      "name": "Ines Fujin",
+      "w": 317
+    },
+    "jungle_pocket": {
+      "file": "/chara/jungle_pocket.png",
+      "h": 636,
+      "name": "Jungle Pocket",
+      "w": 317
+    },
+    "k_s_miracle": {
+      "file": "/chara/k_s_miracle.png",
+      "h": 681,
+      "name": "K.S. Miracle",
+      "w": 317
+    },
+    "katsuragi_ace": {
+      "file": "/chara/katsuragi_ace.png",
+      "h": 602,
+      "name": "Katsuragi Ace",
+      "w": 317
+    },
+    "kawakami_princess": {
+      "file": "/chara/kawakami_princess.png",
+      "h": 706,
+      "name": "Kawakami Princess",
+      "w": 317
+    },
+    "light_hello": {
+      "file": "/chara/light_hello.png",
+      "h": 1005,
+      "name": "Light Hello",
+      "w": 317
+    },
+    "logotype": {
+      "file": "/chara/logotype.png",
+      "h": 705,
+      "name": "Logotype",
+      "w": 317
+    },
+    "loves_only_you": {
+      "file": "/chara/loves_only_you.png",
+      "h": 530,
+      "name": "Loves Only You",
+      "w": 317
+    },
+    "manhattan_cafe": {
+      "file": "/chara/manhattan_cafe.png",
+      "h": 643,
+      "name": "Manhattan Cafe",
+      "w": 317
+    },
+    "marche_lorraine": {
+      "file": "/chara/marche_lorraine.png",
+      "h": 725,
+      "name": "Marche Lorraine",
+      "w": 317
+    },
+    "maruzensky": {
+      "file": "/chara/maruzensky.png",
+      "h": 555,
+      "name": "Maruzensky",
+      "w": 317
+    },
+    "marvelous_sunday": {
+      "file": "/chara/marvelous_sunday.png",
+      "h": 531,
+      "name": "Marvelous Sunday",
+      "w": 317
+    },
+    "matikanefukukitaru": {
+      "file": "/chara/matikanefukukitaru.png",
+      "h": 634,
+      "name": "Matikanefukukitaru",
+      "w": 317
+    },
+    "mayano_top_gun": {
+      "file": "/chara/mayano_top_gun.png",
+      "h": 460,
+      "name": "Mayano Top Gun",
+      "w": 317
+    },
+    "meisho_doto": {
+      "file": "/chara/meisho_doto.png",
+      "h": 692,
+      "name": "Meisho Doto",
+      "w": 317
+    },
+    "mejiro_ardan": {
+      "file": "/chara/mejiro_ardan.png",
+      "h": 681,
+      "name": "Mejiro Ardan",
+      "w": 317
+    },
+    "mejiro_bright": {
+      "file": "/chara/mejiro_bright.png",
+      "h": 664,
+      "name": "Mejiro Bright",
+      "w": 317
+    },
+    "mejiro_dober": {
+      "file": "/chara/mejiro_dober.png",
+      "h": 659,
+      "name": "Mejiro Dober",
+      "w": 317
+    },
+    "mejiro_mcqueen": {
+      "file": "/chara/mejiro_mcqueen.png",
+      "h": 726,
+      "name": "Mejiro McQueen",
+      "w": 317
+    },
+    "mejiro_palmer": {
+      "file": "/chara/mejiro_palmer.png",
+      "h": 754,
+      "name": "Mejiro Palmer",
+      "w": 317
+    },
+    "mejiro_ramonu": {
+      "file": "/chara/mejiro_ramonu.png",
+      "h": 933,
+      "name": "Mejiro Ramonu",
+      "w": 317
+    },
+    "mejiro_ryan": {
+      "file": "/chara/mejiro_ryan.png",
+      "h": 904,
+      "name": "Mejiro Ryan",
+      "w": 317
+    },
+    "mihono_bourbon": {
+      "file": "/chara/mihono_bourbon.png",
+      "h": 589,
+      "name": "Mihono Bourbon",
+      "w": 317
+    },
+    "mr_c_b": {
+      "file": "/chara/mr_c_b.png",
+      "h": 580,
+      "name": "Mr. C.B.",
+      "w": 317
+    },
+    "nakayama_festa": {
+      "file": "/chara/nakayama_festa.png",
+      "h": 749,
+      "name": "Nakayama Festa",
+      "w": 317
+    },
+    "narita_brian": {
+      "file": "/chara/narita_brian.png",
+      "h": 512,
+      "name": "Narita Brian",
+      "w": 317
+    },
+    "narita_taishin": {
+      "file": "/chara/narita_taishin.png",
+      "h": 552,
+      "name": "Narita Taishin",
+      "w": 317
+    },
+    "narita_top_road": {
+      "file": "/chara/narita_top_road.png",
+      "h": 744,
+      "name": "Narita Top Road",
+      "w": 317
+    },
+    "neo_universe": {
+      "file": "/chara/neo_universe.png",
+      "h": 684,
+      "name": "Neo Universe",
+      "w": 317
+    },
+    "nice_nature": {
+      "file": "/chara/nice_nature.png",
+      "h": 911,
+      "name": "Nice Nature",
+      "w": 315
+    },
+    "nishino_flower": {
+      "file": "/chara/nishino_flower.png",
+      "h": 802,
+      "name": "Nishino Flower",
+      "w": 255
+    },
+    "north_flight": {
+      "file": "/chara/north_flight.png",
+      "h": 397,
+      "name": "North Flight",
+      "w": 317
+    },
+    "oguri_cap": {
+      "file": "/chara/oguri_cap.png",
+      "h": 521,
+      "name": "Oguri Cap",
+      "w": 317
+    },
+    "orfevre": {
+      "file": "/chara/orfevre.png",
+      "h": 424,
+      "name": "Orfevre",
+      "w": 317
+    },
+    "phalaenopsis": {
+      "file": "/chara/phalaenopsis.png",
+      "h": 540,
+      "name": "Phalaenopsis",
+      "w": 317
+    },
+    "red_desire": {
+      "file": "/chara/red_desire.png",
+      "h": 573,
+      "name": "Red Desire",
+      "w": 317
+    },
+    "rhein_kraft": {
+      "file": "/chara/rhein_kraft.png",
+      "h": 772,
+      "name": "Rhein Kraft",
+      "w": 317
+    },
+    "rice_shower": {
+      "file": "/chara/rice_shower.png",
+      "h": 685,
+      "name": "Rice Shower",
+      "w": 317
+    },
+    "rigantona": {
+      "file": "/chara/rigantona.png",
+      "h": 561,
+      "name": "Rigantona",
+      "w": 317
+    },
+    "rose_kingdom": {
+      "file": "/chara/rose_kingdom.png",
+      "h": 713,
+      "name": "Rose Kingdom",
+      "w": 317
+    },
+    "royce_and_royce": {
+      "file": "/chara/royce_and_royce.png",
+      "h": 655,
+      "name": "Royce and Royce",
+      "w": 317
+    },
+    "rulership": {
+      "file": "/chara/rulership.png",
+      "h": 781,
+      "name": "Rulership",
+      "w": 317
+    },
+    "sakura_bakushin_o": {
+      "file": "/chara/sakura_bakushin_o.png",
+      "h": 588,
+      "name": "Sakura Bakushin O",
+      "w": 317
+    },
+    "sakura_chitose_o": {
+      "file": "/chara/sakura_chitose_o.png",
+      "h": 691,
+      "name": "Sakura Chitose O",
+      "w": 317
+    },
+    "sakura_chiyono_o": {
+      "file": "/chara/sakura_chiyono_o.png",
+      "h": 467,
+      "name": "Sakura Chiyono O",
+      "w": 317
+    },
+    "sakura_laurel": {
+      "file": "/chara/sakura_laurel.png",
+      "h": 951,
+      "name": "Sakura Laurel",
+      "w": 317
+    },
+    "satono_crown": {
+      "file": "/chara/satono_crown.png",
+      "h": 648,
+      "name": "Satono Crown",
+      "w": 317
+    },
+    "satono_diamond": {
+      "file": "/chara/satono_diamond.png",
+      "h": 500,
+      "name": "Satono Diamond",
+      "w": 317
+    },
+    "seeking_the_pearl": {
+      "file": "/chara/seeking_the_pearl.png",
+      "h": 584,
+      "name": "Seeking the Pearl",
+      "w": 317
+    },
+    "seiun_sky": {
+      "file": "/chara/seiun_sky.png",
+      "h": 711,
+      "name": "Seiun Sky",
+      "w": 317
+    },
+    "shinko_windy": {
+      "file": "/chara/shinko_windy.png",
+      "h": 779,
+      "name": "Shinko Windy",
+      "w": 317
+    },
+    "silence_suzuka": {
+      "file": "/chara/silence_suzuka.png",
+      "h": 960,
+      "name": "Silence Suzuka",
+      "w": 285
+    },
+    "sirius_symboli": {
+      "file": "/chara/sirius_symboli.png",
+      "h": 563,
+      "name": "Sirius Symboli",
+      "w": 317
+    },
+    "smart_falcon": {
+      "file": "/chara/smart_falcon.png",
+      "h": 638,
+      "name": "Smart Falcon",
+      "w": 317
+    },
+    "sonon_elfie": {
+      "file": "/chara/sonon_elfie.png",
+      "h": 583,
+      "name": "Sonon Elfie",
+      "w": 317
+    },
+    "special_week": {
+      "file": "/chara/special_week.png",
+      "h": 1009,
+      "name": "Special Week",
+      "w": 317
+    },
+    "still_in_love": {
+      "file": "/chara/still_in_love.png",
+      "h": 589,
+      "name": "Still in Love",
+      "w": 317
+    },
+    "super_creek": {
+      "file": "/chara/super_creek.png",
+      "h": 470,
+      "name": "Super Creek",
+      "w": 317
+    },
+    "sweep_tosho": {
+      "file": "/chara/sweep_tosho.png",
+      "h": 498,
+      "name": "Sweep Tosho",
+      "w": 317
+    },
+    "symboli_kris_s": {
+      "file": "/chara/symboli_kris_s.png",
+      "h": 663,
+      "name": "Symboli Kris S",
+      "w": 317
+    },
+    "symboli_rudolf": {
+      "file": "/chara/symboli_rudolf.png",
+      "h": 593,
+      "name": "Symboli Rudolf",
+      "w": 317
+    },
+    "t_m_opera_o": {
+      "file": "/chara/t_m_opera_o.png",
+      "h": 560,
+      "name": "T.M. Opera O",
+      "w": 317
+    },
+    "taiki_shuttle": {
+      "file": "/chara/taiki_shuttle.png",
+      "h": 668,
+      "name": "Taiki Shuttle",
+      "w": 317
+    },
+    "tamamo_cross": {
+      "file": "/chara/tamamo_cross.png",
+      "h": 556,
+      "name": "Tamamo Cross",
+      "w": 317
+    },
+    "tanino_gimlet": {
+      "file": "/chara/tanino_gimlet.png",
+      "h": 517,
+      "name": "Tanino Gimlet",
+      "w": 317
+    },
+    "tap_dance_city": {
+      "file": "/chara/tap_dance_city.png",
+      "h": 544,
+      "name": "Tap Dance City",
+      "w": 317
+    },
+    "titleholder": {
+      "file": "/chara/titleholder.png",
+      "h": 598,
+      "name": "Titleholder",
+      "w": 317
+    },
+    "tokai_teio": {
+      "file": "/chara/tokai_teio.png",
+      "h": 680,
+      "name": "Tokai Teio",
+      "w": 317
+    },
+    "tosen_jordan": {
+      "file": "/chara/tosen_jordan.png",
+      "h": 737,
+      "name": "Tosen Jordan",
+      "w": 317
+    },
+    "transcend": {
+      "file": "/chara/transcend.png",
+      "h": 520,
+      "name": "Transcend",
+      "w": 317
+    },
+    "tsurumaru_tsuyoshi": {
+      "file": "/chara/tsurumaru_tsuyoshi.png",
+      "h": 526,
+      "name": "Tsurumaru Tsuyoshi",
+      "w": 317
+    },
+    "twin_turbo": {
+      "file": "/chara/twin_turbo.png",
+      "h": 425,
+      "name": "Twin Turbo",
+      "w": 317
+    },
+    "venus_paques": {
+      "file": "/chara/venus_paques.png",
+      "h": 626,
+      "name": "Venus Paques",
+      "w": 317
+    },
+    "verxina": {
+      "file": "/chara/verxina.png",
+      "h": 666,
+      "name": "Verxina",
+      "w": 317
+    },
+    "victoire_pisa": {
+      "file": "/chara/victoire_pisa.png",
+      "h": 549,
+      "name": "Victoire Pisa",
+      "w": 317
+    },
+    "vivlos": {
+      "file": "/chara/vivlos.png",
+      "h": 577,
+      "name": "Vivlos",
+      "w": 317
+    },
+    "vodka": {
+      "file": "/chara/vodka.png",
+      "h": 671,
+      "name": "Vodka",
+      "w": 317
+    },
+    "winning_ticket": {
+      "file": "/chara/winning_ticket.png",
+      "h": 681,
+      "name": "Winning Ticket",
+      "w": 317
+    },
+    "wonder_acute": {
+      "file": "/chara/wonder_acute.png",
+      "h": 671,
+      "name": "Wonder Acute",
+      "w": 317
+    },
+    "yaeno_muteki": {
+      "file": "/chara/yaeno_muteki.png",
+      "h": 563,
+      "name": "Yaeno Muteki",
+      "w": 317
+    },
+    "yamanin_zephyr": {
+      "file": "/chara/yamanin_zephyr.png",
+      "h": 464,
+      "name": "Yamanin Zephyr",
+      "w": 317
+    },
+    "yukino_bijin": {
+      "file": "/chara/yukino_bijin.png",
+      "h": 905,
+      "name": "Yukino Bijin",
+      "w": 306
+    },
+    "yunohana_bloom": {
+      "file": "/chara/yunohana_bloom.png",
+      "h": 873,
+      "name": "Yunohana Bloom",
+      "w": 317
+    },
+    "zenno_rob_roy": {
+      "file": "/chara/zenno_rob_roy.png",
+      "h": 655,
+      "name": "Zenno Rob Roy",
+      "w": 317
+    }
+  }
+}

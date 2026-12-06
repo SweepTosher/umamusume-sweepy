@@ -52,7 +52,7 @@ APP_LOOKUP_BUNDLE_ID = "com.cygames.umamusume"
 APP_LOOKUP_TIMEOUT_SECONDS = 5
 APP_LOOKUP_MAX_BYTES = 64 * 1024
 
-DEFAULT_APP_VER = "1.34.0"
+DEFAULT_APP_VER = "1.36.0"
 DEFAULT_UNITY_VER = "2022.3.62f2"
 PRE_DOWNLOAD_RESOURCE_VERSION_ENDPOINT = "tool/get_pre_download_resource_version"
 
@@ -70,6 +70,7 @@ SCENARIO_API_PREFIXES: dict[int, str] = {
     2: "single_mode_team",
     3: "single_mode_live",
     4: "single_mode_free",
+    5: "single_mode_venus",
 }
 
 READ_ONLY_RETRY_ENDPOINTS = frozenset(
@@ -80,8 +81,11 @@ READ_ONLY_RETRY_ENDPOINTS = frozenset(
         "single_mode_team/load",
         "single_mode_live/load",
         "single_mode_free/load",
+        "single_mode_venus/load",
         "single_mode_live/get_choice_reward",
         "single_mode/get_choice_reward",
+        "single_mode_venus/get_choice_reward",
+        "single_mode_venus/spirit_history",
         "pre_single_mode/index",
         "account/get_by_social_account",
         "tool/pre_signup",
@@ -119,6 +123,12 @@ STATE_CHANGING_OPERATIONS = frozenset(
         "master_square",
         "live_start",
         "minigame_end",
+        "spirit_use",
+        "venus_race_entry",
+        "venus_race_start",
+        "venus_race_end",
+        "venus_race_out",
+        "venus_race_continue",
         "recovery_trainer_point",
         "start_session",
         "signup",
@@ -1012,9 +1022,12 @@ class UmaClient:
         req_id = uuid.uuid4().hex[:8]
         if _payload_override is None:
             payload = dict(args or {})
+            req_button_info = payload.get("button_info")
             if not _anonymous and not _skip_common:
                 payload.update(self.common())
-            if not _anonymous and ep.endswith("/race_out") and not payload.get("button_info"):
+                if req_button_info:
+                    payload["button_info"] = req_button_info
+            if not _anonymous and ep.endswith(("/race_out", "/venus_race_out")) and not payload.get("button_info"):
                 scen = self.current_scenario_id or 3
                 payload["button_info"] = make_race_out_button_info(
                     self.viewer_id,
@@ -1670,6 +1683,57 @@ class UmaClient:
         if factor_lottery_id is not None:
             payload["factor_lottery_id"] = int(factor_lottery_id)
         return self.call(self.scenario_endpoint("finish"), payload)
+
+    def change_running_style(self, running_style: int, current_turn: int, program_id: int | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"running_style": int(running_style), "current_turn": int(current_turn)}
+        if program_id is not None and int(program_id) > 0:
+            payload["program_id"] = int(program_id)
+        return self.call(
+            self.scenario_endpoint("change_running_style"),
+            payload,
+        )
+
+    def spirit_use(self, current_turn: int) -> dict[str, Any]:
+        return self.call(
+            self.scenario_endpoint("spirit_use"),
+            {"current_turn": int(current_turn)},
+        )
+
+    def venus_spirit_history(self, current_turn: int) -> dict[str, Any]:
+        return self.call(
+            self.scenario_endpoint("spirit_history"),
+            {"current_turn": int(current_turn)},
+        )
+
+    def venus_race_entry(self, current_turn: int) -> dict[str, Any]:
+        return self.call(
+            self.scenario_endpoint("venus_race_entry"),
+            {"current_turn": int(current_turn)},
+        )
+
+    def venus_race_start(self, is_short: int, current_turn: int) -> dict[str, Any]:
+        return self.call(
+            self.scenario_endpoint("venus_race_start"),
+            {"is_short": int(is_short), "current_turn": int(current_turn)},
+        )
+
+    def venus_race_end(self, current_turn: int) -> dict[str, Any]:
+        return self.call(
+            self.scenario_endpoint("venus_race_end"),
+            {"current_turn": int(current_turn)},
+        )
+
+    def venus_race_out(self, current_turn: int) -> dict[str, Any]:
+        return self.call(
+            self.scenario_endpoint("venus_race_out"),
+            {"current_turn": int(current_turn)},
+        )
+
+    def venus_race_continue(self, current_turn: int, continue_type: int) -> dict[str, Any]:
+        return self.call(
+            self.scenario_endpoint("venus_race_continue"),
+            {"current_turn": int(current_turn), "continue_type": int(continue_type)},
+        )
 
 
 def _validate_signup_consent(consent: Mapping[str, Any]) -> dict[str, Any]:

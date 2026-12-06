@@ -18,6 +18,18 @@ _ALLOWED_TOP_KEYS = frozenset({
     "command_result",
 })
 
+_GM_EXTRA_TOP_KEYS = frozenset({
+    "venus_data_set",
+    "succession_trained_chara_data",
+    "single_mode_factor_select_common",
+})
+
+
+def allowed_top_keys_for_scenario(scenario_id: int = 3) -> frozenset[str]:
+    if int(scenario_id) == 5:
+        return (_ALLOWED_TOP_KEYS - {"live_data_set"}) | _GM_EXTRA_TOP_KEYS
+    return _ALLOWED_TOP_KEYS
+
 _PRIVATE_KEY_MARKERS = ("viewerid", "steamid", "authkey", "sessionticket", "deviceid", "udid")
 
 _PRIVATE_EXACT_KEYS = frozenset({"friendcode", "trainername", "ownername", "ownertrainername"})
@@ -34,6 +46,9 @@ _LIFT_START_KEYS = (
     "race_start_info",
     "race_history",
     "single_mode_finish_common",
+    "single_mode_factor_select_common",
+    "venus_data_set",
+    "succession_trained_chara_data",
 )
 
 
@@ -53,11 +68,19 @@ def _scrub_private(value: Any) -> Any:
     return value
 
 
-def strip_career_state(raw_data: dict[str, Any]) -> dict[str, Any]:
+def strip_career_state(raw_data: dict[str, Any], *, scenario_id: int | None = None) -> dict[str, Any]:
     if not isinstance(raw_data, dict):
         raise TypeError("raw_data is not a dict")
 
-    source = dict(raw_data.get("data")) if isinstance(raw_data.get("data"), dict) and "chara_info" not in raw_data and "single_mode_start_common" not in raw_data and "live_data_set" not in raw_data else dict(raw_data)
+    source = (
+        dict(raw_data.get("data"))
+        if isinstance(raw_data.get("data"), dict)
+        and "chara_info" not in raw_data
+        and "single_mode_start_common" not in raw_data
+        and "live_data_set" not in raw_data
+        and "venus_data_set" not in raw_data
+        else dict(raw_data)
+    )
 
     start_common = source.get("single_mode_start_common")
     if isinstance(start_common, dict):
@@ -71,9 +94,17 @@ def strip_career_state(raw_data: dict[str, Any]) -> dict[str, Any]:
             if source.get(key) is None and key in load_common:
                 source[key] = load_common[key]
 
+    if scenario_id is None:
+        chara = source.get("chara_info")
+        detected = int(chara.get("scenario_id") or 0) if isinstance(chara, dict) else 0
+        eff_scenario = detected if detected > 0 else (5 if "venus_data_set" in source else 3)
+    else:
+        eff_scenario = int(scenario_id)
+    allowed_keys = allowed_top_keys_for_scenario(eff_scenario)
+
     out: dict[str, Any] = {}
     for key, value in source.items():
-        if key not in _ALLOWED_TOP_KEYS:
+        if key not in allowed_keys:
             continue
         if key == "live_data_set" and isinstance(value, dict):
             lds_copy = {

@@ -16,6 +16,174 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 CM_ENABLED = False
 
+DEFAULT_SCENARIO_ID = 5
+DEFAULT_MODEL_MODE = "scoremaxxer"
+MODEL_MODES: tuple[str, ...] = ("scoremaxxer", "parent_farmer", "ace_factory")
+
+MODEL_METADATA: dict[str, dict[str, str]] = {
+    "scoremaxxer": {"code": "01", "label": "Scoremaxxer", "description": "Highest final rank score"},
+    "parent_farmer": {"code": "02", "label": "Parent Farmer", "description": "Sparks, affinity & white factors"},
+    "ace_factory": {"code": "03", "label": "Ace Factory", "description": "Champions Meeting specialist"},
+}
+
+SCENARIO_REGISTRY: dict[int, dict[str, Any]] = {
+    3: {
+        "id": 3,
+        "slug": "grand_live",
+        "roman": "I",
+        "label": "Grand Live",
+        "models": {
+            "scoremaxxer": True,
+            "parent_farmer": False,
+            "ace_factory": False,
+        },
+    },
+    5: {
+        "id": 5,
+        "slug": "grand_masters",
+        "roman": "II",
+        "label": "Grand Masters",
+        "models": {
+            "scoremaxxer": True,
+            "parent_farmer": False,
+            "ace_factory": False,
+        },
+    },
+}
+
+_SCENARIO_ALIASES: dict[str, int] = {
+    "3": 3,
+    "gl": 3,
+    "grand_live": 3,
+    "grand-live": 3,
+    "grandlive": 3,
+    "5": 5,
+    "gm": 5,
+    "venus": 5,
+    "grand_masters": 5,
+    "grand-masters": 5,
+    "grandmasters": 5,
+}
+
+_MODEL_ALIASES: dict[str, str] = {
+    "scoremaxxer": "scoremaxxer",
+    "score": "scoremaxxer",
+    "scoremax": "scoremaxxer",
+    "parent_farmer": "parent_farmer",
+    "parent-farmer": "parent_farmer",
+    "parent": "parent_farmer",
+    "parents": "parent_farmer",
+    "ace_factory": "ace_factory",
+    "ace-factory": "ace_factory",
+    "ace": "ace_factory",
+    "cm": "ace_factory",
+}
+
+
+class ModeSealedError(PermissionError):
+    pass
+
+
+def supported_scenario_ids() -> tuple[int, ...]:
+    return tuple(SCENARIO_REGISTRY.keys())
+
+
+def is_scenario_supported(scenario_id: Any) -> bool:
+    if isinstance(scenario_id, bool) or scenario_id is None:
+        return False
+    try:
+        return int(scenario_id) in SCENARIO_REGISTRY
+    except (TypeError, ValueError):
+        return False
+
+
+def normalize_scenario_id(raw: Any, default: int = DEFAULT_SCENARIO_ID) -> int:
+    if raw is None or isinstance(raw, bool):
+        return default
+    if isinstance(raw, str):
+        key = raw.strip().lower()
+        if not key:
+            return default
+        if key in _SCENARIO_ALIASES:
+            return _SCENARIO_ALIASES[key]
+        try:
+            iv = int(key, 10)
+        except ValueError:
+            return default
+    else:
+        try:
+            iv = int(raw)
+        except (TypeError, ValueError):
+            return default
+    return iv if iv in SCENARIO_REGISTRY else default
+
+
+def normalize_model_mode(raw: Any, default: str = DEFAULT_MODEL_MODE) -> str:
+    if raw is None or isinstance(raw, bool):
+        return default
+    key = str(raw).strip().lower()
+    if not key:
+        return default
+    return _MODEL_ALIASES.get(key, default)
+
+
+def scenario_label(scenario_id: Any) -> str:
+    if is_scenario_supported(scenario_id):
+        return str(SCENARIO_REGISTRY[int(scenario_id)]["label"])
+    return f"Scenario {scenario_id}"
+
+
+def model_label(mode: Any) -> str:
+    norm = normalize_model_mode(mode)
+    meta = MODEL_METADATA.get(norm)
+    return str(meta["label"]) if meta else norm
+
+
+def is_model_unlocked(scenario_id: int, mode: str) -> bool:
+    if not is_scenario_supported(scenario_id):
+        return False
+    entry = SCENARIO_REGISTRY[int(scenario_id)]
+    norm = normalize_model_mode(mode, default="")
+    if norm not in MODEL_MODES:
+        return False
+    models = entry["models"]
+    if norm == "ace_factory":
+        return bool(models.get("ace_factory", False) or CM_ENABLED)
+    return bool(models.get(norm, False))
+
+
+def any_ace_factory_unlocked() -> bool:
+    return any(is_model_unlocked(sid, "ace_factory") for sid in SCENARIO_REGISTRY)
+
+
+def any_parent_farmer_unlocked() -> bool:
+    return any(is_model_unlocked(sid, "parent_farmer") for sid in SCENARIO_REGISTRY)
+
+
+def scenario_capabilities() -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for sid in sorted(SCENARIO_REGISTRY.keys()):
+        entry = SCENARIO_REGISTRY[sid]
+        out.append({
+            "id": int(entry["id"]),
+            "scenario_id": int(entry["id"]),
+            "slug": str(entry["slug"]),
+            "roman": str(entry["roman"]),
+            "label": str(entry["label"]),
+            "models": [
+                {
+                    "id": mode_id,
+                    "code": MODEL_METADATA[mode_id]["code"],
+                    "index": MODEL_METADATA[mode_id]["code"],
+                    "label": MODEL_METADATA[mode_id]["label"],
+                    "description": MODEL_METADATA[mode_id]["description"],
+                    "unlocked": is_model_unlocked(sid, mode_id),
+                }
+                for mode_id in MODEL_MODES
+            ],
+        })
+    return out
+
 
 DEFAULT_TURN_DELAY: dict[str, Any] = {
     "min": 1.6,
@@ -244,6 +412,8 @@ def _disk_payload(settings: dict[str, Any]) -> dict[str, Any]:
         "api_url": settings.get("api_url", ""),
         "turn_delay": settings.get("turn_delay"),
         "burn_clocks": bool(settings.get("burn_clocks", False)),
+        "selected_scenario": normalize_scenario_id(settings.get("selected_scenario")),
+        "selected_mode": normalize_model_mode(settings.get("selected_mode")),
     }
     if "cm_config" in settings:
         out["cm_config"] = _normalize_cm_config(settings.get("cm_config"))
@@ -392,6 +562,8 @@ class RuntimeConfig:
             "api_key": api_key,
             "turn_delay": dict(DEFAULT_TURN_DELAY),
             "burn_clocks": False,
+            "selected_scenario": DEFAULT_SCENARIO_ID,
+            "selected_mode": DEFAULT_MODEL_MODE,
             "cm_config": _normalize_cm_config(DEFAULT_CM_CONFIG),
         }
 
@@ -427,11 +599,17 @@ class RuntimeConfig:
             api_url = str(raw.get("api_url") or defaults["api_url"]).strip().rstrip("/")
             if not api_url:
                 api_url = defaults["api_url"]
+            sel_scen = normalize_scenario_id(raw.get("selected_scenario"), DEFAULT_SCENARIO_ID)
+            sel_mode = normalize_model_mode(raw.get("selected_mode"), DEFAULT_MODEL_MODE)
+            if not is_model_unlocked(sel_scen, sel_mode):
+                sel_mode = DEFAULT_MODEL_MODE
             return {
                 "api_url": api_url,
                 "api_key": self._memory_api_key,
                 "turn_delay": _normalize_turn_delay(raw.get("turn_delay")),
                 "burn_clocks": bool(raw.get("burn_clocks", False)),
+                "selected_scenario": sel_scen,
+                "selected_mode": sel_mode,
                 "cm_config": _normalize_cm_config(raw.get("cm_config")),
             }
 
@@ -439,11 +617,17 @@ class RuntimeConfig:
         with self._lock:
             defaults = self._default_settings()
             api_url = validate_brain_url(settings.get("api_url") or defaults["api_url"])
+            sel_scen = normalize_scenario_id(settings.get("selected_scenario"), DEFAULT_SCENARIO_ID)
+            sel_mode = normalize_model_mode(settings.get("selected_mode"), DEFAULT_MODEL_MODE)
+            if not is_model_unlocked(sel_scen, sel_mode):
+                sel_mode = DEFAULT_MODEL_MODE
             normalized = {
                 "api_url": api_url,
                 "api_key": str(settings.get("api_key") or "").strip(),
                 "turn_delay": _normalize_turn_delay(settings.get("turn_delay")),
                 "burn_clocks": bool(settings.get("burn_clocks", False)),
+                "selected_scenario": sel_scen,
+                "selected_mode": sel_mode,
                 "cm_config": _normalize_cm_config(settings.get("cm_config")),
             }
             self._memory_api_key = normalized["api_key"]
@@ -553,4 +737,21 @@ class RuntimeConfig:
     def set_cm_config(self, cm_config: dict[str, Any]) -> dict[str, Any]:
         saved = self.update_settings(cm_config=_normalize_cm_config(cm_config))
         return saved["cm_config"]
+
+    def set_selection(self, scenario_id: Any, mode: Any = DEFAULT_MODEL_MODE) -> dict[str, Any]:
+        with self._lock:
+            if not is_scenario_supported(normalize_scenario_id(scenario_id, -1)):
+                raise ValueError(f"Unsupported scenario: {scenario_id}")
+            sid = normalize_scenario_id(scenario_id)
+            raw_mode = DEFAULT_MODEL_MODE if mode is None else mode
+            norm_mode = normalize_model_mode(raw_mode, default="")
+            if norm_mode not in MODEL_MODES:
+                raise ValueError(f"Unsupported model mode: {mode}")
+            if not is_model_unlocked(sid, norm_mode):
+                raise ModeSealedError(f"{model_label(norm_mode)} is sealed for {scenario_label(sid)}")
+            saved = self.update_settings(selected_scenario=sid, selected_mode=norm_mode)
+            return {
+                "scenario_id": int(saved["selected_scenario"]),
+                "mode": str(saved["selected_mode"]),
+            }
 

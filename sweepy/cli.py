@@ -12,7 +12,20 @@ from typing import Sequence
 
 import sweepy.config as sweepy_config
 from sweepy.brain_client import BrainClient, verify_contract
-from sweepy.config import RuntimeConfig, apply_turn_delay, normalize_cm_style
+from sweepy.config import (
+    DEFAULT_MODEL_MODE,
+    ModeSealedError,
+    RuntimeConfig,
+    any_ace_factory_unlocked,
+    apply_turn_delay,
+    is_model_unlocked,
+    is_scenario_supported,
+    model_label,
+    normalize_cm_style,
+    normalize_model_mode,
+    normalize_scenario_id,
+    scenario_label,
+)
 from sweepy.macro_runner import MacroCareerRunner
 from sweepy.stripper import resolve_cm_options_for_account, unwrap_data
 from sweepy.webui import SweepyWebServer
@@ -25,6 +38,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-url", type=str, default=None)
     parser.add_argument("--headless-once", action="store_true")
     parser.add_argument("--runtime-dir", type=str, default=None)
+    parser.add_argument("--scenario", type=str, default=None, help="Target scenario (3/gl or 5/gm)")
+    parser.add_argument("--mode", type=str, default=DEFAULT_MODEL_MODE, help="Model mode (scoremaxxer, parent_farmer, ace_factory)")
     parser.add_argument("--cm", type=str, default=None, help="Target CM preset/course for headless CM career")
     parser.add_argument("--cm-role", type=str, default=None, help="CM role (solo, ace, support, ace1_raw, ace2, debuffer, blocker)")
     parser.add_argument("--cm-style", type=str, default="0", help="Target running style 0..5 or auto/front/pace/late/end/runaway")
@@ -68,9 +83,12 @@ def _build_cli_cm_options(
         getattr(args, "cm_course_id", None),
     ]
     if not any([args.cm, args.cm_role is not None, args.cm_mates, *env_args]):
-        if not sweepy_config.CM_ENABLED:
+        if not any_ace_factory_unlocked():
             return None
         return resolve_cm_options_for_account(settings.get("cm_config"), raw_data)
+
+    if not any_ace_factory_unlocked():
+        raise ModeSealedError("Ace Factory is sealed")
 
     cm_cfg: dict = {
         "cm_mode": True,
@@ -119,8 +137,11 @@ def _run_headless_once_cli(config: RuntimeConfig, args: argparse.Namespace | Non
         raise RuntimeError("no bearer key (settings.json or SWEEPY_API_KEY)")
 
     brain = BrainClient(settings["api_url"], settings["api_key"])
+    req_scen_verify = 3
+    if args is not None and getattr(args, "scenario", None):
+        req_scen_verify = normalize_scenario_id(args.scenario, 3)
     try:
-        for warning in verify_contract(brain.meta()):
+        for warning in verify_contract(brain.meta(), scenario_id=req_scen_verify):
             print(f"contract: {warning}", file=sys.stderr, flush=True)
     except BaseException:
         brain.close()
@@ -134,13 +155,29 @@ def _run_headless_once_cli(config: RuntimeConfig, args: argparse.Namespace | Non
         raw_data = unwrap_data(boot_res)
         if "user_info" not in raw_data:
             raw_data = unwrap_data(client.login(read_info=True))
-        cm_options = _build_cli_cm_options(args, settings, raw_data or None) if args is not None else resolve_cm_options_for_account(settings.get("cm_config"), raw_data or None)
+        req_scen = None
+        if args is not None and getattr(args, "scenario", None):
+            if not is_scenario_supported(normalize_scenario_id(args.scenario, -1)):
+                raise ValueError(f"Unsupported scenario: {args.scenario}")
+            req_scen = normalize_scenario_id(args.scenario)
+        req_mode = normalize_model_mode(getattr(args, "mode", DEFAULT_MODEL_MODE) if args is not None else DEFAULT_MODEL_MODE, default="")
+        if not req_mode:
+            raise ValueError(f"Unsupported model mode: {getattr(args, 'mode', None)}")
+        cm_options = _build_cli_cm_options(args, settings, raw_data or None) if args is not None else (
+            resolve_cm_options_for_account(settings.get("cm_config"), raw_data or None) if any_ace_factory_unlocked() else None
+        )
+        if cm_options is not None:
+            req_mode = "ace_factory"
+        if req_scen is not None and not is_model_unlocked(req_scen, req_mode):
+            raise ModeSealedError(f"{model_label(req_mode)} is sealed for {scenario_label(req_scen)}")
         runner = MacroCareerRunner(account_salt=config.account_salt(), runtime_dir=config.runtime_dir)
         snap = runner.run_sync(
             client,
             brain,
             burn_clocks=bool(settings["burn_clocks"]),
             cm_options=cm_options,
+            scenario_id=req_scen,
+            mode=req_mode,
             account_data=raw_data or None,
         )
         print(json.dumps(snap, ensure_ascii=False), flush=True)

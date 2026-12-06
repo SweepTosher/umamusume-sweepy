@@ -1,10 +1,8 @@
 # The actual original umamusume headless bot
 
-Doesn't work on ramonu since it's banned from buying skills. Will work on CM version which I'll release uhh sometime this weekend when I have time to port it to global. (GM coming this weekend too prob the model's done I just need time to port it over)
 
-Android and PC Uma bot that's about 70% to mathematical perfection. High UF with whale decks decent UGS for f2ps.
+Grand masters demo out. parent farmer prob tmr  and ace maker next week.
 
-Serves no real purpose now mainly just a proof of concept that my architecture works and limited to **SPRINT AND MILE** umas for now as it has basically no idea how races work.
 
 Just a taste of what's to come. I need to increase the speed of my race sim before this can be tuned for CMS. (Prob mid GM depends on my working hours/free time)
 

@@ -755,7 +755,7 @@ class MacroCareerRunner:
         return bool(isinstance(self._cm_options, dict) and self._cm_options.get("cm_mode"))
 
     def _buy_terminal_skills(self, state: dict[str, Any]) -> None:
-        if self._is_cm_active():
+        if self._is_cm_active() or (self._scenario_id == 5 and self._model_mode == "scoremaxxer"):
             return
         chara = state.get("chara_info")
         if not isinstance(chara, dict):
@@ -1465,6 +1465,53 @@ class MacroCareerRunner:
             self._record_history(turn, "Wisdom", f"Activated {g_label}", f"Turn {turn}")
             return
 
+        if endpoint.endswith("/factor_select"):
+            self._prev_endpoint_was_master_square = False
+            req_turn = int(payload.get("current_turn") or turn)
+            skill_ids = payload.get("skill_id_array")
+            try:
+                if callable(getattr(self.client, "factor_select", None)):
+                    res = self.client.factor_select(skill_id_array=skill_ids, current_turn=req_turn)
+                else:
+                    res = self._rpc(endpoint, {"skill_id_array": skill_ids, "current_turn": req_turn})
+            except _state_recovery_error_cls() as exc:
+                if getattr(exc, "code", None) not in (102, 205, 2501):
+                    raise
+                if isinstance(skill_ids, list) and len(skill_ids) > 1 and callable(getattr(self.client, "factor_select", None)):
+                    res = None
+                    for cand_sid in skill_ids:
+                        try:
+                            res = self.client.factor_select(skill_id_array=[cand_sid], current_turn=req_turn)
+                            break
+                        except _state_recovery_error_cls():
+                            continue
+                    if res is None:
+                        res = self.client.factor_select(skill_id_array=None, current_turn=req_turn)
+                else:
+                    self._reload_career_state(state)
+                    return
+            _merge_career_state(state, _unwrap_envelope(res))
+            self._update_telemetry(state)
+            ev_cnt = len(skill_ids) if isinstance(skill_ids, list) else 0
+            self._record_history(turn, "Evolution", f"Evolved {ev_cnt} skill(s)", f"Turn {turn}")
+            return
+
+        if endpoint.endswith("/finish"):
+            self._prev_endpoint_was_master_square = False
+            req_turn = int(payload.get("current_turn") or turn)
+            lottery_id = int(payload.get("factor_lottery_id") or 1)
+            if callable(getattr(self.client, "finish_career", None)):
+                res = self.client.finish_career(current_turn=req_turn, factor_lottery_id=lottery_id)
+            else:
+                res = self._rpc(
+                    endpoint,
+                    {"is_force_delete": False, "current_turn": req_turn, "factor_lottery_id": lottery_id},
+                )
+            _merge_career_state(state, _unwrap_envelope(res))
+            self._update_telemetry(state)
+            self._record_history(turn, "Finish", "Settled career", f"Turn {turn}")
+            return
+
         if endpoint.endswith("/gain_skills"):
             raw_arr = payload.get("gain_skill_info_array")
             if not isinstance(raw_arr, list):
@@ -1488,6 +1535,26 @@ class MacroCareerRunner:
             except _state_recovery_error_cls() as exc:
                 if getattr(exc, "code", None) not in (102, 205, 2501):
                     raise
+                if len(skill_items) > 1 and callable(getattr(self.client, "gain_skills", None)):
+                    bought_any = False
+                    for item in skill_items:
+                        try:
+                            res_i = self.client.gain_skills([item], req_turn)
+                            _merge_career_state(state, _unwrap_envelope(res_i))
+                            bought_any = True
+                        except _state_recovery_error_cls() as exc_i:
+                            if getattr(exc_i, "code", None) not in (102, 205, 2501):
+                                raise
+                            sid = int(item["skill_id"])
+                            if sid not in self._rejected_skills:
+                                self._rejected_skills.append(sid)
+                    self._rejected_turn = turn
+                    self._reload_career_state(state)
+                    if bought_any:
+                        self._record_history(turn, "Skill", f"Bought terminal skills", f"SP left: {(state.get('chara_info') or {}).get('skill_point', 0)}")
+                        return
+                    self._record_history(turn, "Recovery", "Skill purchase refused by server", "Reloaded")
+                    return
                 self._rejected_turn = turn
                 for item in skill_items:
                     sid = int(item["skill_id"])

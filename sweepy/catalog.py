@@ -103,6 +103,36 @@ class Catalog:
             if isinstance(raw_courses, list) and raw_courses
             else list(self.cm_presets)
         )
+        self.parent_raw: dict[str, Any] = _load_json_dict(data_dir / "parent_races.json")
+        raw_routes = self.parent_raw.get("chara_routes")
+        self._parent_chara_routes: dict[str, dict[str, Any]] = (
+            {str(k): dict(v) for k, v in raw_routes.items() if isinstance(v, dict)}
+            if isinstance(raw_routes, dict)
+            else {}
+        )
+        raw_banners = self.parent_raw.get("banner_race_ids")
+        self._parent_banner_race_ids: list[int] = (
+            [int(x) for x in raw_banners if isinstance(x, int)]
+            if isinstance(raw_banners, list)
+            else []
+        )
+        self._parent_valid_turn_programs: dict[int, set[int]] = {}
+        raw_turns = self.parent_raw.get("turns")
+        if isinstance(raw_turns, list):
+            for t_row in raw_turns:
+                if not isinstance(t_row, dict):
+                    continue
+                t_val = _as_int(t_row.get("turn"), 0)
+                if t_val <= 0:
+                    continue
+                pids: set[int] = set()
+                for r_row in t_row.get("races") or []:
+                    if isinstance(r_row, dict):
+                        pid = _as_int(r_row.get("program_id"), 0)
+                        if pid > 0:
+                            pids.add(pid)
+                if pids:
+                    self._parent_valid_turn_programs[t_val] = pids
         self._hydrate_master_pack()
 
     def _hydrate_master_pack(self) -> None:
@@ -179,6 +209,24 @@ class Catalog:
             ],
         }
 
+    def valid_parent_turn_programs(self) -> dict[int, set[int]]:
+        return {t: set(pids) for t, pids in self._parent_valid_turn_programs.items()}
+
+    def parent_metadata(self) -> dict[str, Any]:
+        filter_rows = self.parent_raw.get("filter_rows")
+        schedule_presets = self.parent_raw.get("schedule_presets")
+        turns = self.parent_raw.get("turns")
+        return {
+            "version": int(self.parent_raw.get("version") or 1),
+            "scenario_id": int(self.parent_raw.get("scenario_id") or 5),
+            "filter_rows": list(filter_rows) if isinstance(filter_rows, list) else [],
+            "schedule_presets": list(schedule_presets) if isinstance(schedule_presets, list) else [],
+            "turns": list(turns) if isinstance(turns, list) else [],
+            "chara_routes": {k: dict(v) for k, v in self._parent_chara_routes.items()},
+            "banner_race_ids": list(self._parent_banner_race_ids),
+            "cm_presets": list(self.cm_presets),
+        }
+
     def chara_name(self, card_id: int | str) -> str:
         cid = str(card_id or "")
         return self.chara_names.get(cid, f"Unknown ({cid})")
@@ -195,10 +243,24 @@ class Catalog:
 
         career_src = data.get("single_mode_chara_light") or data.get("single_mode_chara")
         gm_preview: dict[str, Any] | None = None
+        wire_race_history: list[dict[str, int]] = []
         if isinstance(career_data, dict):
             inner = unwrap_data(career_data)
             if isinstance(inner.get("chara_info"), dict):
                 career_src = inner["chara_info"]
+            raw_rh = inner.get("race_history")
+            if isinstance(raw_rh, list):
+                for row in raw_rh:
+                    if isinstance(row, dict):
+                        t_r = _as_int(row.get("turn"), 0)
+                        pid_r = _as_int(row.get("program_id"), 0)
+                        rk_r = _as_int(row.get("result_rank"), 0)
+                        if t_r > 0:
+                            wire_race_history.append({
+                                "turn": t_r,
+                                "program_id": pid_r,
+                                "result_rank": rk_r,
+                            })
             venus = inner.get("venus_data_set")
             if isinstance(venus, dict):
                 v_map: dict[int, int] = {}
@@ -237,16 +299,45 @@ class Catalog:
         career_out: dict[str, Any] | None = None
         if isinstance(career_src, dict) and int(career_src.get("card_id") or career_src.get("single_mode_chara_id") or 0) > 0:
             cid = str(career_src.get("card_id") or "")
+            cid_int = _as_int(career_src.get("card_id"), 0)
+            chara_id = cid_int // 100 if cid_int >= 100000 else cid_int
             scen_id = int(career_src.get("scenario_id") or 0)
             career_out = {
                 "active": True,
                 "single_mode_chara_id": int(career_src.get("single_mode_chara_id") or 0),
                 "card_id": cid,
+                "chara_id": chara_id,
                 "name": self.chara_name(cid),
                 "turn": int(career_src.get("turn") or 0),
+                "fans": _as_int(career_src.get("fans"), 0),
                 "scenario_id": scen_id,
                 "scenario_label": scenario_label(scen_id) if scen_id > 0 else "",
             }
+            if career_src.get("proper_ground_turf") is not None or career_src.get("proper_distance_short") is not None:
+                career_out["aptitudes"] = {
+                    "ground": [
+                        _as_int(career_src.get("proper_ground_turf"), 1),
+                        _as_int(career_src.get("proper_ground_dirt"), 1),
+                    ],
+                    "distance": [
+                        _as_int(career_src.get("proper_distance_short"), 1),
+                        _as_int(career_src.get("proper_distance_mile"), 1),
+                        _as_int(career_src.get("proper_distance_middle"), 1),
+                        _as_int(career_src.get("proper_distance_long"), 1),
+                    ],
+                    "style": [
+                        _as_int(career_src.get("proper_running_style_nige"), 1),
+                        _as_int(career_src.get("proper_running_style_senko"), 1),
+                        _as_int(career_src.get("proper_running_style_sashi"), 1),
+                        _as_int(career_src.get("proper_running_style_oikomi"), 1),
+                    ],
+                    "source": "wire",
+                }
+            m_turns = self._parent_chara_routes.get(str(chara_id))
+            if isinstance(m_turns, dict) and m_turns:
+                career_out["mandatory_turns"] = dict(m_turns)
+            if wire_race_history:
+                career_out["race_history"] = wire_race_history
             if gm_preview is not None:
                 career_out["gm"] = gm_preview
 

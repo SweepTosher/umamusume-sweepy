@@ -501,16 +501,6 @@ void main() {
         drawPressedWitchSprig(ctx, 48 * u, cssH - 72 * u, 0.95 * u, false, 0.18);
         drawPressedWitchSprig(ctx, cssW - 48 * u, 82 * u, 0.9 * u, true, 2.86);
 
-        // Quiet antique-brass manuscript folio marks in outer lower corners
-        ctx.save();
-        ctx.font = `italic ${Math.max(9, Math.round(10.5 * u))}px serif`;
-        ctx.fillStyle = "rgba(212, 174, 106, 0.24)";
-        ctx.textAlign = "left";
-        ctx.fillText("fol. I", 34 * u, cssH - 17 * u);
-        ctx.textAlign = "right";
-        ctx.fillText("fol. II", cssW - 34 * u, cssH - 17 * u);
-        ctx.restore();
-
         const drawManuscriptHalf = (isRight) => {
             const sign = isRight ? 1 : -1;
             const outerX = isRight ? cssW - 26 * u : 26 * u;

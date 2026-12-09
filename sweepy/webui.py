@@ -25,10 +25,12 @@ from sweepy.config import (
     any_ace_factory_unlocked,
     any_parent_farmer_unlocked,
     apply_turn_delay,
+    build_parent_brain_options,
     is_model_unlocked,
     is_scenario_supported,
     model_label,
     normalize_model_mode,
+    normalize_parent_config,
     normalize_scenario_id,
     scenario_capabilities,
     scenario_label,
@@ -293,9 +295,18 @@ class SweepyAppState:
         account = dict(dash) if logged_in and dash else None
         if account is not None:
             career = account.get("career")
-            live_turn = int(runner_snapshot.get("turn") or 0)
-            if isinstance(career, dict) and live_turn > int(career.get("turn") or 0):
-                account["career"] = {**career, "turn": live_turn}
+            if isinstance(career, dict):
+                updated_career = dict(career)
+                live_turn = int(runner_snapshot.get("turn") or 0)
+                if live_turn > int(updated_career.get("turn") or 0):
+                    updated_career["turn"] = live_turn
+                live_apts = runner_snapshot.get("aptitudes")
+                if isinstance(live_apts, dict):
+                    updated_career["aptitudes"] = dict(live_apts)
+                live_rh = runner_snapshot.get("race_history")
+                if isinstance(live_rh, list) and live_rh:
+                    updated_career["race_history"] = [dict(r) for r in live_rh]
+                account["career"] = updated_career
         return account
 
     def _refresh_brain_status(self, settings: dict[str, Any]) -> None:
@@ -386,6 +397,11 @@ class SweepyAppState:
         cm_cfg = dict(settings["cm_config"])
         if not cm_enabled:
             cm_cfg["cm_mode"] = False
+        parent_enabled = any_parent_farmer_unlocked()
+        parent_cfg = normalize_parent_config(
+            settings.get("parent_config"),
+            valid_turn_programs=self.catalog.valid_parent_turn_programs() or None,
+        )
         sel_scen = normalize_scenario_id(settings.get("selected_scenario"), DEFAULT_SCENARIO_ID)
         sel_mode = normalize_model_mode(settings.get("selected_mode"), DEFAULT_MODEL_MODE)
         if not is_model_unlocked(sel_scen, sel_mode):
@@ -415,6 +431,9 @@ class SweepyAppState:
             "cm_enabled": cm_enabled,
             "cm_config": cm_cfg,
             "cm_catalog": self.catalog.cm_metadata() if cm_enabled else None,
+            "parent_enabled": parent_enabled,
+            "parent_config": parent_cfg,
+            "parent_catalog": self.catalog.parent_metadata() if parent_enabled else None,
             "veterans": self.catalog.format_veterans(raw_acc) if cm_enabled and logged_in and raw_acc is not None else [],
             "device_state": dict(self._device_state) if isinstance(self._device_state, dict) else None,
             "runner": runner_snapshot,
@@ -708,7 +727,25 @@ class SweepyAppState:
             raise ValueError("Invalid parent config payload")
         if not any_parent_farmer_unlocked():
             raise ModeSealedError("Parent Farmer is sealed")
-        return {"ok": True}
+        if "scenario_id" in body and body.get("scenario_id") is not None:
+            sid = normalize_scenario_id(body.get("scenario_id"), -1)
+            if not is_scenario_supported(sid):
+                raise ValueError(f"Unsupported scenario: {body.get('scenario_id')}")
+            if not is_model_unlocked(sid, "parent_farmer"):
+                raise ModeSealedError(f"Parent Farmer is sealed for {scenario_label(sid)}")
+        patch = body.get("parent_config") if isinstance(body.get("parent_config"), dict) else body
+        if not isinstance(patch, dict):
+            raise ValueError("Invalid parent config payload")
+        settings = self.config.load_settings()
+        current = dict(settings.get("parent_config") or {})
+        merged = {**current, **patch}
+        valid_map = self.catalog.valid_parent_turn_programs() or None
+        normalized = self.config.set_parent_config(merged, valid_turn_programs=valid_map)
+        return {
+            "ok": True,
+            "parent_enabled": True,
+            "parent_config": normalized,
+        }
 
     def set_cm_config(self, body: dict[str, Any]) -> dict[str, Any]:
         patch = body.get("cm_config") if isinstance(body.get("cm_config"), dict) else body
@@ -852,6 +889,22 @@ class SweepyAppState:
                         if len(set(selected_ids)) < 2:
                             raise ValueError("Selected CM mode/target requires selecting 2 distinct veteran teammates")
 
+            parent_options = None
+            if req_mode == "parent_farmer" and is_model_unlocked(active_scen, "parent_farmer"):
+                raw_parent = (
+                    body.get("parent_config")
+                    if isinstance(body, dict) and isinstance(body.get("parent_config"), dict)
+                    else dict(settings.get("parent_config") or {})
+                )
+                if isinstance(body, dict):
+                    merged_parent = dict(raw_parent or {})
+                    for pk in ("filter_masks", "race_schedule", "schedule_preset", "filter_preset"):
+                        if pk in body:
+                            merged_parent[pk] = body[pk]
+                    raw_parent = merged_parent
+                valid_map = self.catalog.valid_parent_turn_programs() or None
+                parent_options = build_parent_brain_options(raw_parent, valid_turn_programs=valid_map)
+
             brain = self._brain_factory(settings["api_url"], settings["api_key"])
             brain.on_key_refresh = self._save_rotated_key
             apply_turn_delay(client, settings["turn_delay"])
@@ -860,6 +913,7 @@ class SweepyAppState:
                 brain,
                 burn_clocks=burn_clocks,
                 cm_options=cm_options,
+                parent_options=parent_options,
                 scenario_id=active_scen,
                 mode=req_mode,
                 account_data=raw_account,
@@ -1050,8 +1104,17 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
             if path.startswith("/chara/"):
                 self._send_subdir_file("chara", path[7:], ".png")
                 return
+            if path.startswith("/assets/parent/races/"):
+                self._send_subdir_file("assets/parent/races", path[21:], ".webp")
+                return
+            if path.startswith("/assets/parent/icons/"):
+                self._send_subdir_file("assets/parent/icons", path[21:], ".webp")
+                return
             if path == "/data/portrait_manifest.json":
                 self._send_file(app_state.public_dir / "data" / "portrait_manifest.json")
+                return
+            if path == "/data/parent_races.json":
+                self._send_file(app_state.public_dir / "data" / "parent_races.json")
                 return
             if path in ("/sweepy2.png", "/favicon.ico"):
                 self._send_file(app_state.public_dir / "sweepy2.png")

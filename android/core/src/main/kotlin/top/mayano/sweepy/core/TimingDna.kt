@@ -144,6 +144,7 @@ class TimingDna(
             "reserve_race" to Triple(2.78, 9.26, 4.90),
             "race_out" to Triple(2.20, 9.91, 3.79),
             "race_start" to Triple(1.93, 10.36, 3.46),
+            "spirit_use" to Triple(1.10, 4.20, 1.95),
         )
 
         private val PATH_TO_KEY = mapOf(
@@ -157,7 +158,7 @@ class TimingDna(
         )
 
         private val SCENARIO_PREFIXES = setOf(
-            "single_mode", "single_mode_team", "single_mode_live", "single_mode_free"
+            "single_mode", "single_mode_team", "single_mode_live", "single_mode_free", "single_mode_venus"
         )
 
         private val SCENARIO_ALIASES = mapOf(
@@ -165,6 +166,11 @@ class TimingDna(
             "load" to "load_career",
             "finish" to "finish_career",
             "race_continue" to "continue",
+            "venus_race_entry" to "race_entry",
+            "venus_race_start" to "race_start",
+            "venus_race_end" to "race_end",
+            "venus_race_out" to "race_out",
+            "venus_race_continue" to "continue",
         )
 
         fun pacingName(endpoint: String): String {

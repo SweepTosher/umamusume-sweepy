@@ -232,7 +232,7 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
-        private const val BG_COLOR = 0xFF080608.toInt()
+        private const val BG_COLOR = 0xFF110C0F.toInt()
         private val EXTERNAL_SCHEMES = setOf("https", "http", "steam")
     }
 }

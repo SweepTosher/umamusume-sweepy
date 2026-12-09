@@ -14,6 +14,19 @@ object StateStripper {
         "command_result",
     )
 
+    val GM_EXTRA_TOP_KEYS: Set<String> = setOf(
+        "venus_data_set",
+        "succession_trained_chara_data",
+        "single_mode_factor_select_common",
+    )
+
+    fun allowedTopKeysForScenario(scenarioId: Int = 3): Set<String> =
+        if (scenarioId == 5) {
+            (ALLOWED_TOP_KEYS - "live_data_set") + GM_EXTRA_TOP_KEYS
+        } else {
+            ALLOWED_TOP_KEYS
+        }
+
     private val PRIVATE_KEY_MARKERS = listOf(
         "viewerid", "steamid", "authkey", "sessionticket", "deviceid", "udid"
     )
@@ -28,6 +41,9 @@ object StateStripper {
         "race_start_info",
         "race_history",
         "single_mode_finish_common",
+        "single_mode_factor_select_common",
+        "venus_data_set",
+        "succession_trained_chara_data",
     )
     private val IGNORED_LIVE_DATA_KEYS = setOf(
         "evaluation_info_array", "not_up_parameter_info", "not_down_parameter_info"
@@ -62,13 +78,14 @@ object StateStripper {
         return inner ?: m
     }
 
-    fun stripCareerState(rawData: Map<String, Any?>): LinkedHashMap<String, Any?> {
+    fun stripCareerState(rawData: Map<String, Any?>, scenarioId: Int? = null): LinkedHashMap<String, Any?> {
         val innerData = JsonCodec.asMutableMap(rawData["data"])
         val source: MutableMap<String, Any?> = if (
             innerData != null &&
             "chara_info" !in rawData &&
             "single_mode_start_common" !in rawData &&
-            "live_data_set" !in rawData
+            "live_data_set" !in rawData &&
+            "venus_data_set" !in rawData
         ) {
             LinkedHashMap(innerData)
         } else {
@@ -84,9 +101,16 @@ object StateStripper {
             }
         }
 
+        val effScenario = scenarioId ?: run {
+            val chara = JsonCodec.asMap(source["chara_info"])
+            val detected = JsonCodec.asInt(chara?.get("scenario_id"), 0)
+            if (detected > 0) detected else if ("venus_data_set" in source) 5 else 3
+        }
+        val allowedKeys = allowedTopKeysForScenario(effScenario)
+
         val out = LinkedHashMap<String, Any?>()
         for ((key, value) in source) {
-            if (key !in ALLOWED_TOP_KEYS) continue
+            if (key !in allowedKeys) continue
             when (key) {
                 "live_data_set" -> {
                     val lds = JsonCodec.asMap(value)

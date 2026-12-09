@@ -83,6 +83,10 @@ class Catalog(assets: AssetSource) {
     val charaNames: Map<String, String>
     val cmPresets: List<Map<String, Any?>>
     val cmCourses: List<Map<String, Any?>>
+    val parentRaw: Map<String, Any?>
+    private val parentCharaRoutes: Map<String, Map<String, Any?>>
+    private val parentBannerRaceIds: List<Int>
+    private val parentValidTurnPrograms: Map<Int, Set<Int>>
     val skillShop: SkillShop?
 
     init {
@@ -101,9 +105,53 @@ class Catalog(assets: AssetSource) {
             .mapNotNull { JsonCodec.asMap(it) }
         cmCourses = coursesList.ifEmpty { cmPresets }
 
+        parentRaw = assets.readText("data/parent_races.json")?.let {
+            runCatching { JsonCodec.decodeMap(it) }.getOrNull()
+        } ?: emptyMap()
+        val routesObj = JsonCodec.asMap(parentRaw["chara_routes"])
+        parentCharaRoutes = routesObj?.entries
+            ?.mapNotNull { (k, v) -> JsonCodec.asMap(v)?.let { k to LinkedHashMap(it) } }
+            ?.toMap()
+            ?: emptyMap()
+        parentBannerRaceIds = (JsonCodec.asList(parentRaw["banner_race_ids"]) ?: emptyList())
+            .mapNotNull { JsonCodec.asLongOrNull(it)?.toInt() }
+        val turnMap = linkedMapOf<Int, Set<Int>>()
+        for (item in (JsonCodec.asList(parentRaw["turns"]) ?: emptyList())) {
+            val tRow = JsonCodec.asMap(item) ?: continue
+            val tVal = JsonCodec.asInt(tRow["turn"], 0)
+            if (tVal <= 0) continue
+            val pids = linkedSetOf<Int>()
+            for (rItem in (JsonCodec.asList(tRow["races"]) ?: emptyList())) {
+                val rRow = JsonCodec.asMap(rItem) ?: continue
+                val pid = JsonCodec.asInt(rRow["program_id"], 0)
+                if (pid > 0) pids.add(pid)
+            }
+            if (pids.isNotEmpty()) turnMap[tVal] = pids
+        }
+        parentValidTurnPrograms = turnMap
+
         skillShop = assets.readText("skill_catalog.json")?.let { txt ->
             runCatching { SkillShop(JsonCodec.decodeMap(txt)) }.getOrNull()
         }
+    }
+
+    fun validParentTurnPrograms(): Map<Int, Set<Int>> =
+        parentValidTurnPrograms.entries.associate { it.key to it.value.toSet() }
+
+    fun parentMetadata(): LinkedHashMap<String, Any?> {
+        val filterRows = (JsonCodec.asList(parentRaw["filter_rows"]) ?: emptyList()).toList()
+        val schedulePresets = (JsonCodec.asList(parentRaw["schedule_presets"]) ?: emptyList()).toList()
+        val turns = (JsonCodec.asList(parentRaw["turns"]) ?: emptyList()).toList()
+        return linkedMapOf(
+            "version" to JsonCodec.asInt(parentRaw["version"], 1),
+            "scenario_id" to JsonCodec.asInt(parentRaw["scenario_id"], 5),
+            "filter_rows" to filterRows,
+            "schedule_presets" to schedulePresets,
+            "turns" to turns,
+            "chara_routes" to parentCharaRoutes.entries.associate { it.key to LinkedHashMap(it.value) },
+            "banner_race_ids" to ArrayList(parentBannerRaceIds),
+            "cm_presets" to cmPresets,
+        )
     }
 
     fun charaName(cardId: Any?): String {
@@ -166,9 +214,54 @@ class Catalog(assets: AssetSource) {
         val tpInfo = JsonCodec.asMap(data["tp_info"]) ?: emptyMap()
         val items = data["item_list"] ?: data["user_item_array"]
         var careerSrc = JsonCodec.asMap(data["single_mode_chara_light"] ?: data["single_mode_chara"])
+        var gmPreview: LinkedHashMap<String, Any?>? = null
         if (careerData != null) {
             val inner = StateStripper.unwrapData(careerData)
             JsonCodec.asMap(inner["chara_info"])?.let { careerSrc = it }
+            val venus = JsonCodec.asMap(inner["venus_data_set"])
+            if (venus != null) {
+                val vMap = mutableMapOf<Int, Int>()
+                for (item in JsonCodec.asList(venus["venus_chara_info_array"]) ?: emptyList()) {
+                    val row = JsonCodec.asMap(item) ?: continue
+                    val gcid = JsonCodec.asInt(row["chara_id"], 0)
+                    if (gcid in setOf(9040, 9041, 9042)) {
+                        vMap[gcid] = JsonCodec.asInt(row["venus_level"], 0)
+                    }
+                }
+                var actG = 0
+                for (item in JsonCodec.asList(venus["venus_spirit_active_effect_info_array"]) ?: emptyList()) {
+                    val eff = JsonCodec.asMap(item) ?: continue
+                    val gid = JsonCodec.asInt(eff["chara_id"], 0)
+                    if (gid in setOf(9040, 9041, 9042)) {
+                        actG = gid
+                        break
+                    }
+                }
+                val pyramid = mutableListOf<LinkedHashMap<String, Int>>()
+                for (item in JsonCodec.asList(venus["spirit_info_array"]) ?: emptyList()) {
+                    val sp = JsonCodec.asMap(item) ?: continue
+                    val snum = JsonCodec.asInt(sp["spirit_num"], 0)
+                    if (snum in 1..15) {
+                        pyramid.add(
+                            linkedMapOf(
+                                "num" to snum,
+                                "spirit_id" to JsonCodec.asInt(sp["spirit_id"], 0),
+                                "effect_group_id" to JsonCodec.asInt(sp["effect_group_id"], 0),
+                            )
+                        )
+                    }
+                }
+                pyramid.sortBy { it["num"] ?: 0 }
+                val rhist = (JsonCodec.asList(venus["venus_race_history_array"]) ?: emptyList())
+                    .mapNotNull { JsonCodec.asMap(it) }
+                gmPreview = linkedMapOf(
+                    "venus_levels" to listOf(vMap[9040] ?: 0, vMap[9041] ?: 0, vMap[9042] ?: 0),
+                    "active_goddess" to actG,
+                    "pyramid" to pyramid,
+                    "gm_race_wins" to rhist.count { JsonCodec.asInt(it["result_rank"], 99) == 1 },
+                    "gm_race_total" to rhist.size,
+                )
+            }
         }
         val careerOut: LinkedHashMap<String, Any?>? = if (
             careerSrc != null &&
@@ -178,14 +271,20 @@ class Catalog(assets: AssetSource) {
             ) > 0L
         ) {
             val cid = (careerSrc["card_id"] ?: "").toString()
-            linkedMapOf(
+            val scenId = JsonCodec.asInt(careerSrc["scenario_id"], 0)
+            linkedMapOf<String, Any?>(
                 "active" to true,
                 "single_mode_chara_id" to JsonCodec.asLong(careerSrc["single_mode_chara_id"], 0L),
                 "card_id" to cid,
                 "name" to charaName(cid),
                 "turn" to JsonCodec.asInt(careerSrc["turn"], 0),
-                "scenario_id" to JsonCodec.asInt(careerSrc["scenario_id"], 0),
-            )
+                "scenario_id" to scenId,
+                "scenario_label" to if (scenId > 0) scenarioLabel(scenId) else "",
+            ).apply {
+                if (gmPreview != null) {
+                    put("gm", gmPreview)
+                }
+            }
         } else {
             null
         }

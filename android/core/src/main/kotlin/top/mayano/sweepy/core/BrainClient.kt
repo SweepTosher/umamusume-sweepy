@@ -46,7 +46,22 @@ class BrainClient(
         .followSslRedirects(false)
         .build()
 
+    private val gmCallClient: OkHttpClient = http.newBuilder()
+        .callTimeout(maxOf(timeoutSec, GM_DECIDE_TIMEOUT_SEC), TimeUnit.SECONDS)
+        .readTimeout(maxOf(timeoutSec, GM_DECIDE_TIMEOUT_SEC), TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
+    private val pollClient: OkHttpClient = http.newBuilder()
+        .callTimeout(maxOf(timeoutSec, 15L), TimeUnit.SECONDS)
+        .readTimeout(maxOf(timeoutSec, 15L), TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
     private val activeCalls = Collections.synchronizedSet(HashSet<Call>())
+    @Volatile private var closed: Boolean = false
 
     private fun baseHeadersBuilder(): Request.Builder = Request.Builder()
         .header("Accept", "application/json")
@@ -110,6 +125,8 @@ class BrainClient(
         state: Map<String, Any?>,
         delta: Map<String, Any?>,
         options: Map<String, Any?>,
+        scenarioId: Int = 3,
+        onWait: ((Map<String, Any?>) -> Unit)? = null,
     ): Map<String, Any?> {
         if (apiKey.isEmpty()) throw BrainApiException("no api key")
         if (viewerIdHash.isBlank()) throw BrainApiException("viewer_id_hash is empty")
@@ -121,17 +138,23 @@ class BrainClient(
             "options" to options,
         )
         val compressed = gzipCompress(JsonCodec.encode(bodyObj).toByteArray(Charsets.UTF_8))
-        val url = "$apiUrl/v1/gl/decide"
+        val seg = scenarioApiSegment(scenarioId)
+        val url = "$apiUrl/v1/$seg/decide"
+        val client = if (seg == "gm") gmCallClient else callClient
 
         var respStatus = 0
         var respBytes = ByteArray(0)
         for (attempt in 0..1) {
-            val req = baseHeadersBuilder()
+            val reqBuilder = baseHeadersBuilder()
                 .url(url)
                 .header("Content-Encoding", "gzip")
+            if (seg == "gm") {
+                reqBuilder.header("X-Sweepy-Async", "1")
+            }
+            val req = reqBuilder
                 .post(compressed.toRequestBody(JSON_MEDIA))
                 .build()
-            val pair = execute(req, "decide")
+            val pair = execute(req, "decide", client)
             respStatus = pair.first
             respBytes = pair.second
             if (attempt == 0 && respStatus == 403 && errorCodeFromBody(respBytes) == "key_exhausted") {
@@ -141,12 +164,29 @@ class BrainClient(
             break
         }
 
+        if (respStatus == 202 && seg == "gm") {
+            val queued = decodeResponseBytes(respBytes)
+            val jobId = (queued["job_id"] ?: "").toString().trim()
+            if (jobId.isEmpty()) {
+                throw BrainApiException("async decide response missing job_id")
+            }
+            return pollGmJob(jobId, queued, onWait)
+        }
+
         if (respStatus != 200) {
+            val errCode = errorCodeFromBody(respBytes)
+            if (seg == "gm" && (respStatus == 404 || (respStatus == 503 && errCode == "gm_disabled"))) {
+                throw BrainApiException(
+                    "Grand Masters brain endpoint (/v1/gm/decide) is not live on this server yet",
+                    statusCode = respStatus,
+                    code = "scenario_unavailable",
+                )
+            }
             val detail = errorDetailFromBody(respBytes)
             throw BrainApiException(
                 detail.ifEmpty { "decide: HTTP $respStatus" },
                 statusCode = respStatus,
-                code = errorCodeFromBody(respBytes),
+                code = errCode,
             )
         }
 
@@ -159,13 +199,93 @@ class BrainClient(
         return parsed
     }
 
-    fun closeCareer(viewerIdHash: String): Map<String, Any?> {
+    private fun pollGmJob(
+        jobId: String,
+        initial: Map<String, Any?>,
+        onWait: ((Map<String, Any?>) -> Unit)?,
+    ): Map<String, Any?> {
+        val pollUrl = "$apiUrl/v1/gm/jobs/$jobId"
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(GM_JOB_MAX_WAIT_MS)
+        onWait?.invoke(initial)
+        var transientErrors = 0
+        var pollIdx = 0
+        while (true) {
+            if (closed) {
+                throw BrainApiException("BrainClient closed", code = "cancelled")
+            }
+            if (System.nanoTime() >= deadlineNs) {
+                throw BrainApiException(
+                    "GM decision timed out waiting in queue",
+                    statusCode = 504,
+                    code = "job_timeout",
+                )
+            }
+            val waitMs = when {
+                pollIdx < 3 -> minOf(GM_JOB_POLL_INTERVAL_MS, 200L)
+                pollIdx < 8 -> minOf(GM_JOB_POLL_INTERVAL_MS, 350L)
+                else -> GM_JOB_POLL_INTERVAL_MS
+            }
+            pollIdx += 1
+            var remainingMs = waitMs
+            while (remainingMs > 0L) {
+                if (closed) {
+                    throw BrainApiException("BrainClient closed", code = "cancelled")
+                }
+                val stepMs = minOf(50L, remainingMs)
+                Thread.sleep(stepMs)
+                remainingMs -= stepMs
+            }
+            if (closed) {
+                throw BrainApiException("BrainClient closed", code = "cancelled")
+            }
+            val pair = try {
+                val req = baseHeadersBuilder().url(pollUrl).get().build()
+                val res = execute(req, "job poll", pollClient)
+                transientErrors = 0
+                res
+            } catch (exc: Exception) {
+                if (closed) {
+                    throw BrainApiException("BrainClient closed", code = "cancelled", cause = exc)
+                }
+                transientErrors += 1
+                if (transientErrors >= 5) {
+                    throw BrainApiException("job poll failed ($pollUrl): ${exc.message}", cause = exc)
+                }
+                continue
+            }
+            val (status, bytes) = pair
+            if (status == 202) {
+                val info = decodeResponseBytes(bytes)
+                onWait?.invoke(info)
+                continue
+            }
+            if (status == 200) {
+                val parsed = decodeResponseBytes(bytes)
+                val op = parsed["op"]?.toString()
+                val params = JsonCodec.asMap(parsed["params"])
+                if (op !in VALID_BRAIN_OPS || params == null) {
+                    throw BrainApiException("bad decision: op=$op")
+                }
+                return parsed
+            }
+            val errCode = errorCodeFromBody(bytes)
+            val detail = errorDetailFromBody(bytes)
+            throw BrainApiException(
+                detail.ifEmpty { "job poll: HTTP $status" },
+                statusCode = status,
+                code = errCode,
+            )
+        }
+    }
+
+    fun closeCareer(viewerIdHash: String, scenarioId: Int = 3): Map<String, Any?> {
         if (apiKey.isEmpty()) throw BrainApiException("no api key")
         if (viewerIdHash.isBlank()) throw BrainApiException("viewer_id_hash is empty")
         val compressed = gzipCompress(
             JsonCodec.encode(mapOf("viewer_id_hash" to viewerIdHash)).toByteArray(Charsets.UTF_8)
         )
-        val url = "$apiUrl/v1/gl/close"
+        val seg = scenarioApiSegment(scenarioId)
+        val url = "$apiUrl/v1/$seg/close"
         val req = baseHeadersBuilder()
             .url(url)
             .header("Content-Encoding", "gzip")
@@ -180,8 +300,9 @@ class BrainClient(
         return parsed
     }
 
-    private fun execute(req: Request, label: String): Pair<Int, ByteArray> {
-        val call = callClient.newCall(req)
+    private fun execute(req: Request, label: String, client: OkHttpClient = callClient): Pair<Int, ByteArray> {
+        if (closed) throw BrainApiException("BrainClient closed", code = "cancelled")
+        val call = client.newCall(req)
         activeCalls.add(call)
         return try {
             call.execute().use { resp ->
@@ -196,18 +317,31 @@ class BrainClient(
     }
 
     override fun close() {
+        closed = true
         val snapshot = synchronized(activeCalls) { activeCalls.toList() }
         for (c in snapshot) c.cancel()
     }
 
     companion object {
         const val MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+        const val GM_DECIDE_TIMEOUT_SEC = 120L
+        const val GM_JOB_POLL_INTERVAL_MS = 500L
+        const val GM_JOB_MAX_WAIT_MS = 600_000L
         const val CLIENT_CONTRACT_VERSION = "1"
-        val VALID_BRAIN_OPS = setOf("rpc_step", "race_macro", "race_resume_macro", "terminal_skills", "terminal_finish")
+        val VALID_BRAIN_OPS = setOf(
+            "rpc_step",
+            "race_macro",
+            "race_resume_macro",
+            "venus_race_macro",
+            "terminal_skills",
+            "terminal_finish",
+        )
         val TERMINAL_OPS = setOf("terminal_skills", "terminal_finish")
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
-        fun verifyContract(meta: Map<String, Any?>): List<String> {
+        fun scenarioApiSegment(scenarioId: Int): String = if (scenarioId == 5) "gm" else "gl"
+
+        fun verifyContract(meta: Map<String, Any?>, scenarioId: Int = 3): List<String> {
             val version = (meta["contract_version"] ?: "").toString()
             if (version != CLIENT_CONTRACT_VERSION) {
                 throw ContractMismatchException("contract ${version.ifEmpty { "unknown" }} != $CLIENT_CONTRACT_VERSION")
@@ -221,13 +355,23 @@ class BrainClient(
             if (unsupported.isNotEmpty()) {
                 throw ContractMismatchException("unsupported opcodes: $unsupported")
             }
+            val seg = scenarioApiSegment(scenarioId)
+            val scenarios = JsonCodec.asList(meta["scenarios"])?.map { it.toString() }?.toSet()
+            if (scenarios != null && seg !in scenarios) {
+                throw ContractMismatchException("server does not support scenario $seg")
+            }
             val warnings = mutableListOf<String>()
             if (TERMINAL_OPS.any { it in emittedSet }) {
                 warnings.add("terminal ops declared but unimplemented")
             }
-            val brainKeys = JsonCodec.asList(meta["state_keys"])?.map { it.toString() }?.toSet()
+            val rawBrainKeys = if (scenarioId == 5 && JsonCodec.asList(meta["gm_state_keys"]) != null) {
+                JsonCodec.asList(meta["gm_state_keys"])
+            } else {
+                JsonCodec.asList(meta["state_keys"])
+            }
+            val brainKeys = rawBrainKeys?.map { it.toString() }?.toSet()
             if (brainKeys != null) {
-                val ours = StateStripper.ALLOWED_TOP_KEYS
+                val ours = StateStripper.allowedTopKeysForScenario(scenarioId)
                 val missing = (brainKeys - ours).sorted()
                 val extra = (ours - brainKeys).sorted()
                 if (missing.isNotEmpty()) warnings.add("brain expects stripped keys: $missing")

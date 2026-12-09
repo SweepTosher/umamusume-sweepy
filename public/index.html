@@ -433,6 +433,91 @@
                         </div>
                     </div>
                 </section>
+
+                <section id="parent-panel" class="cm-panel parent-panel" aria-labelledby="parent-title" style="display:none" inert>
+                    <div class="codex-head">
+                        <h2 id="parent-title" class="codex-title">Parent Farmer</h2>
+                        <span class="codex-rule" aria-hidden="true"></span>
+                        <div class="cm-head-meta">
+                            <span id="parent-summary-pill" class="cm-summary-pill">Free Train</span>
+                        </div>
+                    </div>
+                    <div id="parent-brain-warning" class="banner error" role="alert" style="display:none"></div>
+
+                    <div class="cm-grid parent-grid">
+                        <div class="cm-block parent-block">
+                            <div class="cm-block-head parent-block-head">
+                                <div class="parent-head-left">
+                                    <span class="label">Race Schedule</span>
+                                    <span id="parent-sched-stats" class="parent-sched-stats"></span>
+                                </div>
+                                <div id="parent-apt-bar" class="parent-apt-bar" aria-label="Trainee aptitudes"></div>
+                            </div>
+
+                            <div class="cm-row parent-sched-controls">
+                                <div class="cm-field">
+                                    <span class="label">Auto</span>
+                                    <div id="parent-auto-group" class="cm-pills">
+                                        <button id="parent-auto-g1-btn" class="btn cm-pill btn-quiet" type="button" data-auto-grade="100">G1</button>
+                                        <button id="parent-auto-g2-btn" class="btn cm-pill btn-quiet" type="button" data-auto-grade="200">G1–G2</button>
+                                        <button id="parent-auto-g3-btn" class="btn cm-pill btn-quiet" type="button" data-auto-grade="300">G1–G3</button>
+                                    </div>
+                                </div>
+                                <div class="cm-field">
+                                    <span class="label">Min Apt</span>
+                                    <div id="parent-min-apt-group" class="cm-pills"></div>
+                                </div>
+                                <label class="cm-field parent-field-search">
+                                    <span class="label">Search</span>
+                                    <input id="parent-race-search" class="cm-input" type="search" spellcheck="false" autocomplete="off">
+                                </label>
+                                <div class="parent-ctrl-tail">
+                                    <button id="parent-sched-clear-btn" class="btn btn-sm btn-quiet" type="button">Clear</button>
+                                </div>
+                            </div>
+
+                            <div class="parent-view-bar">
+                                <div id="parent-year-tabs" class="folio-modes parent-year-tabs" role="tablist" aria-label="Race schedule view"></div>
+                            </div>
+
+                            <div id="parent-calendar-grid" class="parent-almanac" aria-label="Race schedule"></div>
+                        </div>
+
+                        <div class="cm-block parent-block parent-filter-block">
+                            <div class="cm-block-head parent-block-head">
+                                <span class="label">Skill Buy Filter</span>
+                                <div class="parent-filter-actions">
+                                    <button id="parent-filter-match-uma-btn" class="btn btn-sm btn-quiet" type="button">Match Trainee</button>
+                                    <button id="parent-filter-reset-btn" class="btn btn-sm btn-quiet" type="button">Reset</button>
+                                </div>
+                            </div>
+                            <div id="parent-filter-rows" class="parent-filter-grid"></div>
+                        </div>
+                    </div>
+
+                    <div id="parent-turn-modal" class="parent-modal-backdrop" hidden>
+                        <div class="parent-modal" role="dialog" aria-modal="true" aria-labelledby="parent-modal-title">
+                            <div class="parent-modal-head">
+                                <div class="parent-modal-title-wrap">
+                                    <span id="parent-modal-turn-tag" class="parent-modal-turn">T31</span>
+                                    <h3 id="parent-modal-title" class="codex-title">Classic Apr Early</h3>
+                                </div>
+                                <div class="parent-modal-head-actions">
+                                    <button id="parent-modal-clear-btn" class="btn btn-sm btn-quiet" type="button" hidden>Remove</button>
+                                    <button id="parent-modal-close-btn" class="btn btn-sm btn-quiet" type="button" aria-label="Close">Close</button>
+                                </div>
+                            </div>
+                            <div class="parent-modal-filters">
+                                <div id="parent-modal-grade-pills" class="cm-pills"></div>
+                                <button id="parent-modal-compat-btn" class="btn toggle" type="button" role="switch" aria-checked="false">
+                                    <span>Compat only</span>
+                                    <span class="toggle-state" aria-hidden="true">Off</span>
+                                </button>
+                            </div>
+                            <div id="parent-modal-list" class="parent-modal-list"></div>
+                        </div>
+                    </div>
+                </section>
             </section>
         </main>
     </div>

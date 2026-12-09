@@ -98,8 +98,9 @@ class SweepyEngine(
             if (rawData.isEmpty()) throw IllegalStateException("Login returned no account data")
 
             val activeLight = JsonCodec.asMap(rawData["single_mode_chara_light"] ?: rawData["single_mode_chara"])
-            val careerRes = if (activeLight != null && JsonCodec.asInt(activeLight["scenario_id"], 0) == 3) {
-                runCatching { umaClient.loadCareer(3) }.getOrNull()
+            val activeScen = JsonCodec.asInt(activeLight?.get("scenario_id"), 0)
+            val careerRes = if (activeScen in supportedScenarioIds()) {
+                runCatching { umaClient.loadCareer(activeScen) }.getOrNull()
             } else {
                 null
             }
@@ -200,8 +201,9 @@ class SweepyEngine(
             val data = StateStripper.unwrapData(raw)
             if (data.isEmpty()) return
             val light = JsonCodec.asMap(data["single_mode_chara_light"] ?: data["single_mode_chara"])
-            val careerRes = if (light != null && JsonCodec.asInt(light["scenario_id"], 0) == 3) {
-                runCatching { c.loadCareer(3) }.getOrNull()
+            val activeScen = JsonCodec.asInt(light?.get("scenario_id"), 0)
+            val careerRes = if (activeScen in supportedScenarioIds()) {
+                runCatching { c.loadCareer(activeScen) }.getOrNull()
             } else {
                 null
             }
@@ -229,9 +231,17 @@ class SweepyEngine(
                 rawAccount = rawAccountData?.let { LinkedHashMap(it) },
             )
         }
-        val cmEnabled = AppConstants.CM_ENABLED
+        val cmEnabled = anyAceFactoryUnlocked()
         val cmCfg = LinkedHashMap(settings.cmConfig)
         if (!cmEnabled) cmCfg["cm_mode"] = false
+        val parentEnabled = anyParentFarmerUnlocked()
+        val validParentMap = catalog.validParentTurnPrograms().ifEmpty { null }
+        val parentCfg = normalizeParentConfig(settings.parentConfig, validTurnPrograms = validParentMap)
+        var selScen = normalizeScenarioId(settings.selectedScenario, DEFAULT_SCENARIO_ID)
+        var selMode = normalizeModelMode(settings.selectedMode, DEFAULT_MODEL_MODE)
+        if (!isModelUnlocked(selScen, selMode)) {
+            selMode = DEFAULT_MODEL_MODE
+        }
 
         return linkedMapOf(
             "ok" to true,
@@ -249,9 +259,18 @@ class SweepyEngine(
             "has_api_key" to settings.apiKey.isNotEmpty(),
             "turn_delay" to settings.turnDelay.toMap(),
             "burn_clocks" to settings.burnClocks,
+            "scenarios" to scenarioCapabilities(),
+            "default_scenario" to DEFAULT_SCENARIO_ID,
+            "selection" to linkedMapOf(
+                "scenario_id" to selScen,
+                "mode" to selMode,
+            ),
             "cm_enabled" to cmEnabled,
             "cm_config" to cmCfg,
             "cm_catalog" to if (cmEnabled) catalog.cmMetadata() else null,
+            "parent_enabled" to parentEnabled,
+            "parent_config" to parentCfg,
+            "parent_catalog" to if (parentEnabled) catalog.parentMetadata() else null,
             "veterans" to if (cmEnabled && logged && rawAcc != null) catalog.formatVeterans(rawAcc) else emptyList<Any>(),
             "device_state" to deviceState?.toMap(),
             "runner" to runnerSnap,
@@ -509,15 +528,61 @@ class SweepyEngine(
         return linkedMapOf("ok" to true, "burn_clocks" to enabled, "runner" to runner.snapshot())
     }
 
-    fun setCmConfig(body: Map<String, Any?>): LinkedHashMap<String, Any?> {
+    fun setModeSelection(body: Map<String, Any?>): LinkedHashMap<String, Any?> {
         val settings = store.loadSettings()
-        if (!AppConstants.CM_ENABLED) {
-            val cur = LinkedHashMap(settings.cmConfig).apply { put("cm_mode", false) }
-            return linkedMapOf("ok" to true, "cm_enabled" to false, "cm_config" to cur)
+        val rawScen = if (body.containsKey("scenario_id")) body["scenario_id"] else settings.selectedScenario
+        val rawMode = if (body.containsKey("mode")) body["mode"] else DEFAULT_MODEL_MODE
+        val saved = store.setSelection(rawScen, rawMode)
+        return linkedMapOf(
+            "ok" to true,
+            "selection" to saved,
+            "scenarios" to scenarioCapabilities(),
+        )
+    }
+
+    fun setParentConfig(body: Map<String, Any?>): LinkedHashMap<String, Any?> {
+        if (!anyParentFarmerUnlocked()) {
+            throw ModeSealedException("Parent Farmer is sealed")
+        }
+        if (body.containsKey("scenario_id") && body["scenario_id"] != null) {
+            val sid = normalizeScenarioId(body["scenario_id"], -1)
+            if (!isScenarioSupported(sid)) {
+                throw IllegalArgumentException("Unsupported scenario: ${body["scenario_id"]}")
+            }
+            if (!isModelUnlocked(sid, "parent_farmer")) {
+                throw ModeSealedException("Parent Farmer is sealed for ${scenarioLabel(sid)}")
+            }
+        }
+        val patch = JsonCodec.asMap(body["parent_config"]) ?: body
+        val validMap = catalog.validParentTurnPrograms().ifEmpty { null }
+        val normalized = store.setParentConfig(patch, validTurnPrograms = validMap)
+        return linkedMapOf(
+            "ok" to true,
+            "parent_enabled" to true,
+            "parent_config" to normalized,
+        )
+    }
+
+    fun setCmConfig(body: Map<String, Any?>): LinkedHashMap<String, Any?> {
+        if (!anyAceFactoryUnlocked()) {
+            throw ModeSealedException("Ace Factory is sealed")
         }
         val patch = JsonCodec.asMap(body["cm_config"]) ?: body
         val normalized = store.setCmConfig(patch)
         return linkedMapOf("ok" to true, "cm_enabled" to true, "cm_config" to normalized)
+    }
+
+    private fun probeActiveCareer(umaClient: UmaClient): Pair<LinkedHashMap<String, Any?>, Int> {
+        val probeData = LinkedHashMap(StateStripper.unwrapData(umaClient.login(readInfo = false)))
+        if (probeData.isEmpty()) throw IllegalStateException("Account probe returned no data")
+        val light = JsonCodec.asMap(probeData["single_mode_chara_light"] ?: probeData["single_mode_chara"])
+        val charaId = JsonCodec.asLong(light?.get("single_mode_chara_id"), 0L)
+        if (light == null || charaId <= 0L) throw IllegalStateException("no active career (start one in-game)")
+        val activeScen = JsonCodec.asInt(light["scenario_id"], 3)
+        if (!isScenarioSupported(activeScen)) {
+            throw IllegalStateException("Career scenario $activeScen is not supported.")
+        }
+        return probeData to activeScen
     }
 
     fun startCareerRun(body: Map<String, Any?>): LinkedHashMap<String, Any?> = authLock.withLock {
@@ -528,23 +593,68 @@ class SweepyEngine(
         if (runner.running) {
             return linkedMapOf("ok" to true, "already_running" to true, "runner" to runner.snapshot())
         }
-        val probeData = LinkedHashMap(StateStripper.unwrapData(umaClient.login(readInfo = false)))
-        if (probeData.isEmpty()) throw IllegalStateException("Account probe returned no data")
-        val light = JsonCodec.asMap(probeData["single_mode_chara_light"] ?: probeData["single_mode_chara"])
-        val charaId = JsonCodec.asLong(light?.get("single_mode_chara_id"), 0L)
-        if (light == null || charaId <= 0L) throw IllegalStateException("no active career (start one in-game)")
-        val scen = JsonCodec.asInt(light["scenario_id"], 3)
-        if (scen != 3) throw IllegalStateException("Career scenario $scen, not Grand Live (3).")
+
+        val settings = store.loadSettings()
+        if (settings.apiKey.isEmpty()) throw BrainApiException("Add an API key first")
+
+        val reqScenRaw = body["scenario_id"]
+        val reqModeRaw = body["mode"]
+        if (reqScenRaw != null && !isScenarioSupported(normalizeScenarioId(reqScenRaw, -1))) {
+            throw IllegalArgumentException("Unsupported scenario: $reqScenRaw")
+        }
+        val reqScen = if (reqScenRaw != null) {
+            normalizeScenarioId(reqScenRaw, settings.selectedScenario)
+        } else {
+            null
+        }
+        val cmRequested = JsonCodec.asBool(body["cm_mode"], false) ||
+            JsonCodec.asBool(JsonCodec.asMap(body["cm_config"])?.get("cm_mode"), false)
+        val reqMode = when {
+            reqModeRaw != null -> {
+                val m = normalizeModelMode(reqModeRaw, default = "")
+                if (m.isEmpty()) throw IllegalArgumentException("Unsupported model mode: $reqModeRaw")
+                m
+            }
+            cmRequested || (anyAceFactoryUnlocked() && JsonCodec.asBool(settings.cmConfig["cm_mode"], false)) -> "ace_factory"
+            else -> normalizeModelMode(settings.selectedMode, DEFAULT_MODEL_MODE)
+        }
+
+        if (reqScen != null && !isModelUnlocked(reqScen, reqMode)) {
+            throw ModeSealedException("${modelLabel(reqMode)} is sealed for ${scenarioLabel(reqScen)}")
+        }
+        if (reqScen == null && reqMode != DEFAULT_MODEL_MODE) {
+            if (supportedScenarioIds().none { isModelUnlocked(it, reqMode) }) {
+                throw ModeSealedException("${modelLabel(reqMode)} is sealed")
+            }
+        }
+
+        val (probeData, activeScen) = probeActiveCareer(umaClient)
+        if (reqScen != null && activeScen != reqScen) {
+            throw IllegalArgumentException(
+                "Active in-game career is ${scenarioLabel(activeScen)} — switch to that chapter to resume."
+            )
+        }
+        if (!isModelUnlocked(activeScen, reqMode)) {
+            throw ModeSealedException("${modelLabel(reqMode)} is sealed for ${scenarioLabel(activeScen)}")
+        }
         if (cachedAcc?.get("trained_chara_array") != null && probeData["trained_chara_array"] == null) {
             probeData["trained_chara_array"] = cachedAcc["trained_chara_array"]
         }
 
-        val settings = store.loadSettings()
-        if (settings.apiKey.isEmpty()) throw BrainApiException("Add an API key first")
         val burn = JsonCodec.asBool(body["burn_clocks"], settings.burnClocks)
-        val cmOptions = if (AppConstants.CM_ENABLED) {
+        val cmOptions = if (reqMode == "ace_factory" && isModelUnlocked(activeScen, "ace_factory")) {
             val rawCm = JsonCodec.asMap(body["cm_config"]) ?: settings.cmConfig
             StateStripper.resolveCmOptionsForAccount(rawCm, probeData)
+        } else {
+            null
+        }
+        val parentOptions = if (reqMode == "parent_farmer" && isModelUnlocked(activeScen, "parent_farmer")) {
+            val rawParent = LinkedHashMap(JsonCodec.asMap(body["parent_config"]) ?: settings.parentConfig)
+            for (pk in listOf("filter_masks", "race_schedule", "schedule_preset", "filter_preset")) {
+                if (body.containsKey(pk)) rawParent[pk] = body[pk]
+            }
+            val validMap = catalog.validParentTurnPrograms().ifEmpty { null }
+            buildParentBrainOptions(rawParent, validTurnPrograms = validMap)
         } else {
             null
         }
@@ -553,7 +663,16 @@ class SweepyEngine(
             runCatching { store.setApiKey(rotatedKey) }
         }
         applyTurnDelay(umaClient, settings.turnDelay)
-        runner.start(umaClient, brain, burnClocks = burn, cmOptions = cmOptions, accountData = probeData)
+        runner.start(
+            umaClient,
+            brain,
+            burnClocks = burn,
+            cmOptions = cmOptions,
+            parentOptions = parentOptions,
+            scenarioId = activeScen,
+            mode = reqMode,
+            accountData = probeData,
+        )
         linkedMapOf("ok" to true, "runner" to runner.snapshot())
     }
 
@@ -745,18 +864,59 @@ class LocalHttpServer(
         val query = if (qIdx >= 0) parseQuery(req.target.substring(qIdx + 1)) else emptyMap()
 
         if (req.method == "GET") {
-            val staticFile = when (path) {
-                "/", "/index.html" -> "index.html" to "text/html; charset=utf-8"
-                "/styles.css" -> "styles.css" to "text/css; charset=utf-8"
-                "/app.js" -> "app.js" to "application/javascript; charset=utf-8"
-                "/sweepy3.webp" -> "sweepy3.webp" to "image/webp"
-                "/sweepy2.png", "/favicon.ico" -> "sweepy2.png" to "image/png"
+            val staticFile: Pair<String, String>? = when {
+                path == "/" || path == "/index.html" -> "index.html" to "text/html; charset=utf-8"
+                path == "/styles.css" -> "styles.css" to "text/css; charset=utf-8"
+                path == "/app.js" -> "app.js" to "application/javascript; charset=utf-8"
+                path == "/grimoire-shader.js" -> "grimoire-shader.js" to "application/javascript; charset=utf-8"
+                path == "/sweepy3.webp" -> "sweepy3.webp" to "image/webp"
+                path == "/sweepy-gm.webp" -> "sweepy-gm.webp" to "image/webp"
+                path == "/sweepy-gl.webp" -> "sweepy-gl.webp" to "image/webp"
+                path == "/data/portrait_manifest.json" -> "data/portrait_manifest.json" to "application/json; charset=utf-8"
+                path == "/data/parent_races.json" -> "data/parent_races.json" to "application/json; charset=utf-8"
+                path == "/sweepy2.png" || path == "/favicon.ico" -> "sweepy2.png" to "image/png"
+                path.startsWith("/assets/parent/races/") -> {
+                    val fname = path.substring(21)
+                    if (!SAFE_ASSET_NAME_RE.matches(fname) || ".." in fname || !fname.endsWith(".webp")) {
+                        return jsonResponse(404, mapOf("ok" to false, "error" to "Not found", "detail" to "Not found"))
+                    }
+                    "assets/parent/races/$fname" to "image/webp"
+                }
+                path.startsWith("/assets/parent/icons/") -> {
+                    val fname = path.substring(21)
+                    if (!SAFE_ASSET_NAME_RE.matches(fname) || ".." in fname || !fname.endsWith(".webp")) {
+                        return jsonResponse(404, mapOf("ok" to false, "error" to "Not found", "detail" to "Not found"))
+                    }
+                    "assets/parent/icons/$fname" to "image/webp"
+                }
+                path.startsWith("/fonts/") -> {
+                    val fname = path.substring(7)
+                    if (!SAFE_ASSET_NAME_RE.matches(fname) || ".." in fname || !fname.endsWith(".woff2")) {
+                        return jsonResponse(404, mapOf("ok" to false, "error" to "Not found", "detail" to "Not found"))
+                    }
+                    "fonts/$fname" to "font/woff2"
+                }
+                path.startsWith("/chara/") -> {
+                    val fname = path.substring(7)
+                    if (!SAFE_ASSET_NAME_RE.matches(fname) || ".." in fname || !fname.endsWith(".png")) {
+                        return jsonResponse(404, mapOf("ok" to false, "error" to "Not found", "detail" to "Not found"))
+                    }
+                    "chara/$fname" to "image/png"
+                }
                 else -> null
             }
             if (staticFile != null) {
                 val data = engine.assets.readBytes(staticFile.first)
-                    ?: return jsonResponse(404, mapOf("ok" to false, "error" to "Not found"))
-                val cache = if (staticFile.first.endsWith(".png") || staticFile.first.endsWith(".webp")) "public, max-age=300" else "no-store"
+                    ?: return jsonResponse(404, mapOf("ok" to false, "error" to "Not found", "detail" to "Not found"))
+                val cache = if (
+                    staticFile.first.endsWith(".png") ||
+                    staticFile.first.endsWith(".webp") ||
+                    staticFile.first.endsWith(".woff2")
+                ) {
+                    "public, max-age=300"
+                } else {
+                    "no-store"
+                }
                 return buildHttpResponse(200, "OK", staticFile.second, data, cacheControl = cache)
             }
             return try {
@@ -811,12 +971,16 @@ class LocalHttpServer(
                     "/api/auth/restore" -> authPayloadResponse(engine.restoreSession(body))
                     "/api/logout" -> jsonResponse(200, engine.logout())
                     "/api/settings/turn-delay" -> jsonResponse(200, engine.setTurnDelay(body))
+                    "/api/settings/mode" -> jsonResponse(200, engine.setModeSelection(body))
                     "/api/settings/cm" -> jsonResponse(200, engine.setCmConfig(body))
+                    "/api/settings/parent" -> jsonResponse(200, engine.setParentConfig(body))
                     "/api/career/runner/burn_clocks" -> jsonResponse(200, engine.setBurnClocks(body))
                     "/api/career/run" -> jsonResponse(200, engine.startCareerRun(body))
                     "/api/career/runner/stop" -> jsonResponse(200, engine.stopRunner())
                     else -> jsonResponse(404, mapOf("ok" to false, "error" to "Unknown route: $path"))
                 }
+            } catch (exc: ModeSealedException) {
+                jsonResponse(403, mapOf("ok" to false, "error" to "mode_sealed", "detail" to (exc.message ?: "Mode is sealed")))
             } catch (exc: BrainApiException) {
                 jsonResponse(502, mapOf("ok" to false, "online" to false, "error" to (exc.message ?: "Brain error")))
             } catch (exc: Exception) {
@@ -886,6 +1050,7 @@ class LocalHttpServer(
 
     companion object {
         private const val MAX_BODY_BYTES = 2 * 1024 * 1024
+        private val SAFE_ASSET_NAME_RE = Regex("^[A-Za-z0-9._-]+$")
         private val ALLOWED_LOCAL_HOSTS = setOf("127.0.0.1", "localhost", "::1")
         private val ALLOWED_FETCH_SITES = setOf("same-origin", "none")
         private val SECURITY_HEADERS = linkedMapOf(
@@ -897,9 +1062,9 @@ class LocalHttpServer(
             "Permissions-Policy" to "camera=(), microphone=(), geolocation=(), payment=()",
             "Content-Security-Policy" to
                 "default-src 'self'; script-src 'self' 'unsafe-inline'; " +
-                "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
+                "style-src 'self' 'unsafe-inline'; " +
                 "img-src 'self' data:; connect-src 'self'; " +
-                "font-src 'self' https://fonts.gstatic.com; object-src 'none'; " +
+                "font-src 'self'; object-src 'none'; " +
                 "base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
         )
 

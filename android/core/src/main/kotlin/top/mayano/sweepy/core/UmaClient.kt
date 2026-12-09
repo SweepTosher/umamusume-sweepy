@@ -286,11 +286,24 @@ class UmaClient(
             LinkedHashMap(payloadOverride)
         } else {
             LinkedHashMap<String, Any?>(args).apply {
-                if (!anonymous && !skipCommon) putAll(buildCommon())
-                if (!anonymous && cleanEp.endsWith("/race_out") && get("button_info").let { it == null || it == "" }) {
+                val reqButtonInfo = get("button_info")
+                if (!anonymous && !skipCommon) {
+                    putAll(buildCommon())
+                    if (reqButtonInfo != null && reqButtonInfo != "") {
+                        put("button_info", reqButtonInfo)
+                    }
+                }
+                if (
+                    !anonymous &&
+                    (cleanEp.endsWith("/race_out") || cleanEp.endsWith("/venus_race_out")) &&
+                    get("button_info").let { it == null || it == "" }
+                ) {
                     val scen = currentScenarioId ?: 3
-                    put("button_info", timing?.makeRaceOutButtonInfo(viewerId, scen)
-                        ?: TimingDna.makeRaceOutFallback(viewerId, scen))
+                    put(
+                        "button_info",
+                        timing?.makeRaceOutButtonInfo(viewerId, scen)
+                            ?: TimingDna.makeRaceOutFallback(viewerId, scen),
+                    )
                 }
             }
         }
@@ -556,6 +569,68 @@ class UmaClient(
         return call(scenarioEndpoint("gain_skills"), mapOf("gain_skill_info_array" to norm, "current_turn" to currentTurn))
     }
 
+    fun factorSelect(skillIdArray: List<Int>? = null, currentTurn: Int? = null): LinkedHashMap<String, Any?> {
+        val payload = linkedMapOf<String, Any?>("skill_id_array" to skillIdArray)
+        if (currentTurn != null) {
+            payload["current_turn"] = currentTurn
+        }
+        return call(scenarioEndpoint("factor_select"), payload)
+    }
+
+    fun finishCareer(
+        currentTurn: Int,
+        isForceDelete: Boolean = false,
+        factorLotteryId: Int? = 1,
+    ): LinkedHashMap<String, Any?> {
+        val payload = linkedMapOf<String, Any?>(
+            "is_force_delete" to isForceDelete,
+            "current_turn" to currentTurn,
+        )
+        if (factorLotteryId != null) {
+            payload["factor_lottery_id"] = factorLotteryId
+        }
+        return call(scenarioEndpoint("finish"), payload)
+    }
+
+    fun changeRunningStyle(
+        runningStyle: Int,
+        currentTurn: Int,
+        programId: Int? = null,
+    ): LinkedHashMap<String, Any?> {
+        val payload = linkedMapOf<String, Any?>(
+            "running_style" to runningStyle,
+            "current_turn" to currentTurn,
+        )
+        if (programId != null && programId > 0) {
+            payload["program_id"] = programId
+        }
+        return call(scenarioEndpoint("change_running_style"), payload)
+    }
+
+    fun spiritUse(currentTurn: Int): LinkedHashMap<String, Any?> =
+        call(scenarioEndpoint("spirit_use"), mapOf("current_turn" to currentTurn))
+
+    fun venusSpiritHistory(currentTurn: Int): LinkedHashMap<String, Any?> =
+        call(scenarioEndpoint("spirit_history"), mapOf("current_turn" to currentTurn))
+
+    fun venusRaceEntry(currentTurn: Int): LinkedHashMap<String, Any?> =
+        call(scenarioEndpoint("venus_race_entry"), mapOf("current_turn" to currentTurn))
+
+    fun venusRaceStart(isShort: Int, currentTurn: Int): LinkedHashMap<String, Any?> =
+        call(scenarioEndpoint("venus_race_start"), mapOf("is_short" to isShort, "current_turn" to currentTurn))
+
+    fun venusRaceEnd(currentTurn: Int): LinkedHashMap<String, Any?> =
+        call(scenarioEndpoint("venus_race_end"), mapOf("current_turn" to currentTurn))
+
+    fun venusRaceOut(currentTurn: Int): LinkedHashMap<String, Any?> =
+        call(scenarioEndpoint("venus_race_out"), mapOf("current_turn" to currentTurn))
+
+    fun venusRaceContinue(currentTurn: Int, continueType: Int): LinkedHashMap<String, Any?> =
+        call(
+            scenarioEndpoint("venus_race_continue"),
+            mapOf("current_turn" to currentTurn, "continue_type" to continueType),
+        )
+
     override fun close() {
         provider?.close()
     }
@@ -563,7 +638,7 @@ class UmaClient(
     companion object {
         const val BASE_URL = "https://api.games.umamusume.com/umamusume/"
         const val APP_LOOKUP_URL = "https://itunes.apple.com/lookup?id=6480433538"
-        const val DEFAULT_APP_VER = "1.34.0"
+        const val DEFAULT_APP_VER = "1.36.0"
         const val DEFAULT_UNITY_VER = "2022.3.62f2"
         const val PRE_DOWNLOAD_RESOURCE_VERSION_ENDPOINT = "tool/get_pre_download_resource_version"
 
@@ -572,6 +647,7 @@ class UmaClient(
             2 to "single_mode_team",
             3 to "single_mode_live",
             4 to "single_mode_free",
+            5 to "single_mode_venus",
         )
 
         private val MSGPACK_MEDIA = "application/x-msgpack".toMediaType()
@@ -583,7 +659,9 @@ class UmaClient(
         val READ_ONLY_RETRY_ENDPOINTS = setOf(
             "load/index", "read_info/index",
             "single_mode/load", "single_mode_team/load", "single_mode_live/load", "single_mode_free/load",
+            "single_mode_venus/load",
             "single_mode_live/get_choice_reward", "single_mode/get_choice_reward",
+            "single_mode_venus/get_choice_reward", "single_mode_venus/spirit_history",
             "pre_single_mode/index", "account/get_by_social_account", "tool/pre_signup",
             PRE_DOWNLOAD_RESOURCE_VERSION_ENDPOINT,
         )

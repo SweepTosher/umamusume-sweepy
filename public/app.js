@@ -28,6 +28,16 @@ const state = {
     cmSeq: 0,
     cmCatalog: null,
     cmConfig: null,
+    parentSeq: 0,
+    parentCatalog: null,
+    parentConfig: null,
+    parentYearView: "classic",
+    parentMinApt: 7,
+    parentAptOverride: null,
+    parentCalSearch: "",
+    parentModalTurn: null,
+    parentModalGrade: 0,
+    parentModalCompatOnly: false,
     veterans: [],
     mateQuery: "",
     scenarios: [],
@@ -70,7 +80,7 @@ const DEFAULT_SCENARIOS = [
         short_label: "GM",
         models: [
             { id: "scoremaxxer", index: "01", label: "Scoremaxxer", description: "Highest final rank score", unlocked: true },
-            { id: "parent_farmer", index: "02", label: "Parent Farmer", description: "Sparks, affinity & white factors", unlocked: false },
+            { id: "parent_farmer", index: "02", label: "Parent Farmer", description: "Sparks, affinity & white factors", unlocked: true },
             { id: "ace_factory", index: "03", label: "Ace Factory", description: "Champions Meeting specialist", unlocked: false },
         ],
     },
@@ -547,6 +557,969 @@ function toggleCmMode() {
     const next = !Boolean(cfg.cm_mode);
     state.pendingCmMode = next;
     saveCmConfig({ cm_mode: next });
+}
+
+const PARENT_ROW_WIDTHS = [14, 4, 2, 4, 2, 4, 4, 4, 2];
+const PARENT_FULL_MASKS = PARENT_ROW_WIDTHS.map((w) => (1 << w) - 1);
+const PARENT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const PARENT_YEARS = [
+    { key: "junior", year: 1, title: "Junior", fullTitle: "Junior Year", startTurn: 14, endTurn: 24 },
+    { key: "classic", year: 2, title: "Classic", fullTitle: "Classic Year", startTurn: 25, endTurn: 48 },
+    { key: "senior", year: 3, title: "Senior", fullTitle: "Senior Year", startTurn: 49, endTurn: 72 },
+];
+const PARENT_GRADE_ICONS = {
+    100: "/assets/parent/icons/grade_5.webp",
+    200: "/assets/parent/icons/grade_4.webp",
+    300: "/assets/parent/icons/grade_3.webp",
+    400: "/assets/parent/icons/grade_2.webp",
+    700: "/assets/parent/icons/grade_6.webp",
+    800: "/assets/parent/icons/grade_1.webp",
+    900: "/assets/parent/icons/grade_0.webp",
+};
+
+function parentGradeIcon(grade) {
+    return PARENT_GRADE_ICONS[Number(grade)] || PARENT_GRADE_ICONS[400];
+}
+
+function parentAptTone(apt) {
+    const v = Number(apt || 1);
+    if (v >= 8) return "is-s";
+    if (v >= 7) return "is-a";
+    if (v >= 6) return "is-b";
+    return "";
+}
+
+function parentTurnLabel(turn) {
+    const t = Number(turn || 1);
+    const inYear = (t - 1) % 24;
+    const m = PARENT_MONTHS[Math.floor(inYear / 2)] || "Jan";
+    const half = inYear % 2 === 0 ? "Early" : "Late";
+    return `${m} ${half}`;
+}
+
+function parentFullTurnLabel(turn) {
+    const t = Number(turn || 1);
+    const yName = t <= 24 ? "Junior" : (t <= 48 ? "Classic" : "Senior");
+    return `${yName} ${parentTurnLabel(t)}`;
+}
+
+function defaultParentConfig() {
+    return {
+        filter_masks: [...PARENT_FULL_MASKS],
+        race_schedule: {},
+        schedule_preset: "none",
+        filter_preset: "all",
+    };
+}
+
+function getParentConfig(session) {
+    const raw = (state.parentConfig || (session && session.parent_config)) || {};
+    const masks = [...PARENT_FULL_MASKS];
+    if (Array.isArray(raw.filter_masks)) {
+        for (let i = 0; i < PARENT_ROW_WIDTHS.length; i += 1) {
+            const full = PARENT_FULL_MASKS[i];
+            const val = Number(raw.filter_masks[i]);
+            if (Number.isFinite(val)) {
+                const masked = (val | 0) & full;
+                masks[i] = masked > 0 ? masked : full;
+            }
+        }
+    }
+    const sched = {};
+    if (raw.race_schedule && typeof raw.race_schedule === "object") {
+        for (const [k, v] of Object.entries(raw.race_schedule)) {
+            const t = Number(k);
+            const pid = Number(v);
+            if (Number.isInteger(t) && t >= 13 && t <= 72 && Number.isInteger(pid) && pid > 0) {
+                sched[String(t)] = pid;
+            }
+        }
+    }
+    return {
+        filter_masks: masks,
+        race_schedule: sched,
+        schedule_preset: Object.keys(sched).length ? "custom" : "none",
+        filter_preset: masks.every((m, idx) => Number(m) === PARENT_FULL_MASKS[idx]) ? "all" : "custom",
+    };
+}
+
+function getLiveWireAptitudes(session) {
+    const career = session && session.account && session.account.career;
+    if (career && career.aptitudes && Array.isArray(career.aptitudes.ground) && Array.isArray(career.aptitudes.distance)) {
+        return {
+            ground: career.aptitudes.ground.slice(0, 2).map((x) => Number(x || 1)),
+            distance: career.aptitudes.distance.slice(0, 4).map((x) => Number(x || 1)),
+            style: Array.isArray(career.aptitudes.style)
+                ? career.aptitudes.style.slice(0, 4).map((x) => Number(x || 1))
+                : [1, 7, 7, 1],
+            name: String(career.name || ""),
+            source: "wire",
+        };
+    }
+    const rApts = session && session.runner && session.runner.aptitudes;
+    if (rApts && Array.isArray(rApts.ground) && Array.isArray(rApts.distance)) {
+        return {
+            ground: rApts.ground.slice(0, 2).map((x) => Number(x || 1)),
+            distance: rApts.distance.slice(0, 4).map((x) => Number(x || 1)),
+            style: Array.isArray(rApts.style)
+                ? rApts.style.slice(0, 4).map((x) => Number(x || 1))
+                : [1, 7, 7, 1],
+            name: String((career && career.name) || ""),
+            source: "wire",
+        };
+    }
+    return null;
+}
+
+function getEffectiveParentAptitudes(session) {
+    const wire = getLiveWireAptitudes(session);
+    if (state.parentAptOverride) {
+        return {
+            ground: [...state.parentAptOverride.ground],
+            distance: [...state.parentAptOverride.distance],
+            style: wire ? [...wire.style] : [1, 7, 7, 1],
+            name: wire ? wire.name : "",
+            source: "override",
+            hasWire: Boolean(wire),
+        };
+    }
+    if (wire) {
+        return { ...wire, hasWire: true };
+    }
+    return {
+        ground: [7, 1],
+        distance: [1, 7, 7, 7],
+        style: [1, 7, 7, 1],
+        name: "",
+        source: "manual",
+        hasWire: false,
+    };
+}
+
+function getParentMandatoryTurns(session, catalog) {
+    const career = session && session.account && session.account.career;
+    if (career && career.mandatory_turns && typeof career.mandatory_turns === "object") {
+        return career.mandatory_turns;
+    }
+    const charaId = career && (career.chara_id || (Number(career.card_id || 0) >= 100000 ? Math.floor(Number(career.card_id) / 100) : 0));
+    if (charaId && catalog && catalog.chara_routes && catalog.chara_routes[String(charaId)]) {
+        return catalog.chara_routes[String(charaId)];
+    }
+    return {};
+}
+
+function getParentRaceHistoryByTurn(session) {
+    const out = new Map();
+    const career = session && session.account && session.account.career;
+    const rh = (career && Array.isArray(career.race_history) && career.race_history.length)
+        ? career.race_history
+        : ((session && session.runner && Array.isArray(session.runner.race_history)) ? session.runner.race_history : []);
+    for (const row of rh) {
+        if (row && Number(row.turn) > 0) {
+            out.set(Number(row.turn), row);
+        }
+    }
+    return out;
+}
+
+function raceAptGrades(race, apts) {
+    const gIdx = Number(race.ground) === 2 ? 1 : 0;
+    const dIdx = Math.max(0, Math.min(3, Number(race.dist_cat || 0)));
+    const gApt = Number((apts.ground || [7, 1])[gIdx] || 1);
+    const dApt = Number((apts.distance || [1, 7, 7, 7])[dIdx] || 1);
+    return { gApt, dApt, min: Math.min(gApt, dApt), sum: gApt + dApt };
+}
+
+function buildParentTurnMap(catalog) {
+    const byTurn = new Map();
+    const turns = (catalog && Array.isArray(catalog.turns)) ? catalog.turns : [];
+    for (const row of turns) {
+        byTurn.set(Number(row.turn), row);
+    }
+    return byTurn;
+}
+
+function buildParentRaceLookup(catalog) {
+    const byTurnPid = new Map();
+    const turns = (catalog && Array.isArray(catalog.turns)) ? catalog.turns : [];
+    for (const row of turns) {
+        const t = Number(row.turn);
+        for (const r of row.races || []) {
+            byTurnPid.set(`${t}:${Number(r.program_id)}`, { ...r, turn: t, turn_label: row.label });
+        }
+    }
+    return byTurnPid;
+}
+
+function autoSelectParentRaces(maxGrade) {
+    const session = state.session;
+    const catalog = state.parentCatalog || (session && session.parent_catalog) || {};
+    const turns = Array.isArray(catalog.turns) ? catalog.turns : [];
+    const apts = getEffectiveParentAptitudes(session);
+    const minApt = Number(state.parentMinApt || 7);
+    const mandatoryTurns = getParentMandatoryTurns(session, catalog);
+    const career = session && session.account && session.account.career;
+    const curTurn = Number((career && career.turn) || (session && session.runner && session.runner.turn) || 0);
+    const nextSched = {};
+
+    for (const tRow of turns) {
+        const t = Number(tRow.turn);
+        if (t < 14 || t > 72) {
+            continue;
+        }
+        if (curTurn > 1 && t < curTurn) {
+            continue;
+        }
+        if (mandatoryTurns[String(t)]) {
+            continue;
+        }
+        const compat = (tRow.races || []).filter((r) => {
+            if (Number(r.grade) > maxGrade) {
+                return false;
+            }
+            const sc = raceAptGrades(r, apts);
+            return sc.gApt >= minApt && sc.dApt >= minApt;
+        });
+        if (compat.length === 0) {
+            continue;
+        }
+        compat.sort((a, b) => {
+            if (Number(a.grade) !== Number(b.grade)) {
+                return Number(a.grade) - Number(b.grade);
+            }
+            const sa = raceAptGrades(a, apts);
+            const sb = raceAptGrades(b, apts);
+            if (sa.min !== sb.min) {
+                return sb.min - sa.min;
+            }
+            if (sa.sum !== sb.sum) {
+                return sb.sum - sa.sum;
+            }
+            return Number(b.fans_1st || 0) - Number(a.fans_1st || 0);
+        });
+        nextSched[String(t)] = Number(compat[0].program_id);
+    }
+    saveParentConfig({ race_schedule: nextSched, schedule_preset: Object.keys(nextSched).length ? "custom" : "none" });
+}
+
+function summarizeParentConfig(cfg) {
+    const nSched = Object.keys(cfg.race_schedule || {}).length;
+    return nSched === 0 ? "Free Train" : `${nSched} race${nSched === 1 ? "" : "s"}`;
+}
+
+async function saveParentConfig(patch) {
+    const prev = getParentConfig(state.session);
+    const next = {
+        ...prev,
+        ...patch,
+        filter_masks: patch.filter_masks ? [...patch.filter_masks] : [...prev.filter_masks],
+        race_schedule: patch.race_schedule ? { ...patch.race_schedule } : { ...prev.race_schedule },
+    };
+    next.schedule_preset = Object.keys(next.race_schedule).length === 0 ? "none" : "custom";
+    next.filter_preset = next.filter_masks.every((m, idx) => Number(m) === PARENT_FULL_MASKS[idx]) ? "all" : "custom";
+    state.parentConfig = next;
+    if (state.session) {
+        state.session.parent_config = next;
+    }
+    renderParentPanel(state.session);
+    renderRunner((state.session || {}).runner);
+    const seq = ++state.parentSeq;
+    try {
+        const res = await api("/api/settings/parent", "POST", next);
+        if (seq !== state.parentSeq) {
+            return;
+        }
+        if (res && res.parent_config) {
+            state.parentConfig = res.parent_config;
+            if (state.session) {
+                state.session.parent_config = res.parent_config;
+            }
+            renderParentPanel(state.session);
+            renderRunner((state.session || {}).runner);
+        }
+    } catch (error) {
+        if (seq === state.parentSeq) {
+            setStatus(`Parent config failed: ${error.message}`, "error");
+        }
+    }
+}
+
+function openParentTurnModal(turn) {
+    state.parentModalTurn = Number(turn);
+    state.parentModalGrade = 0;
+    renderParentTurnModal(state.session);
+}
+
+function closeParentTurnModal() {
+    state.parentModalTurn = null;
+    const modal = $("parent-turn-modal");
+    if (modal) {
+        modal.hidden = true;
+    }
+}
+
+function renderParentTurnModal(session) {
+    const backdrop = $("parent-turn-modal");
+    if (!backdrop) {
+        return;
+    }
+    const turn = state.parentModalTurn;
+    if (!turn) {
+        backdrop.hidden = true;
+        return;
+    }
+    const catalog = state.parentCatalog || (session && session.parent_catalog) || {};
+    const byTurn = buildParentTurnMap(catalog);
+    const tRow = byTurn.get(Number(turn));
+    if (!tRow) {
+        backdrop.hidden = true;
+        return;
+    }
+    backdrop.hidden = false;
+
+    const cfg = getParentConfig(session);
+    const sched = cfg.race_schedule || {};
+    const tKey = String(turn);
+    const schedPid = Number(sched[tKey] || 0);
+    const apts = getEffectiveParentAptitudes(session);
+    const minApt = Number(state.parentMinApt || 7);
+    const bannerSet = new Set(Array.isArray(catalog.banner_race_ids) ? catalog.banner_race_ids : []);
+    const running = Boolean(session && session.runner && session.runner.running === true);
+
+    const turnTag = $("parent-modal-turn-tag");
+    if (turnTag) {
+        turnTag.textContent = `T${turn}`;
+    }
+    const titleEl = $("parent-modal-title");
+    if (titleEl) {
+        titleEl.textContent = tRow.label || parentFullTurnLabel(turn);
+    }
+    const clearBtn = $("parent-modal-clear-btn");
+    if (clearBtn) {
+        clearBtn.hidden = schedPid <= 0;
+        clearBtn.disabled = running;
+    }
+
+    const gradeHost = $("parent-modal-grade-pills");
+    if (gradeHost) {
+        gradeHost.innerHTML = "";
+        for (const gi of [
+            { id: 0, label: "All" },
+            { id: 100, label: "G1" },
+            { id: 200, label: "G2" },
+            { id: 300, label: "G3" },
+            { id: 400, label: "OP" },
+        ]) {
+            const active = Number(state.parentModalGrade) === gi.id;
+            const btn = make("button", `btn cm-pill ${active ? "btn-brass" : "btn-quiet"}`, gi.label);
+            btn.type = "button";
+            btn.setAttribute("aria-pressed", String(active));
+            btn.addEventListener("click", () => {
+                state.parentModalGrade = gi.id;
+                renderParentTurnModal(state.session);
+            });
+            gradeHost.append(btn);
+        }
+    }
+
+    const compatBtn = $("parent-modal-compat-btn");
+    if (compatBtn) {
+        setToggle("parent-modal-compat-btn", state.parentModalCompatOnly);
+    }
+
+    const listHost = $("parent-modal-list");
+    if (!listHost) {
+        return;
+    }
+    listHost.innerHTML = "";
+    const races = [...(tRow.races || [])].filter((r) => {
+        if (state.parentModalGrade !== 0) {
+            if (state.parentModalGrade === 400) {
+                if (Number(r.grade) < 400) {
+                    return false;
+                }
+            } else if (Number(r.grade) !== state.parentModalGrade) {
+                return false;
+            }
+        }
+        if (state.parentModalCompatOnly) {
+            const sc = raceAptGrades(r, apts);
+            if (sc.min < minApt) {
+                return false;
+            }
+        }
+        return true;
+    });
+    races.sort((a, b) => {
+        const sa = raceAptGrades(a, apts);
+        const sb = raceAptGrades(b, apts);
+        const ca = sa.min >= minApt ? 1 : 0;
+        const cb = sb.min >= minApt ? 1 : 0;
+        if (ca !== cb) {
+            return cb - ca;
+        }
+        if (Number(a.grade) !== Number(b.grade)) {
+            return Number(a.grade) - Number(b.grade);
+        }
+        return Number(b.fans_1st || 0) - Number(a.fans_1st || 0);
+    });
+
+    if (races.length === 0) {
+        listHost.append(make("div", "parent-pick-empty", "No races."));
+        return;
+    }
+
+    for (const r of races) {
+        const pid = Number(r.program_id);
+        const rid = Number(r.race_id);
+        const selected = pid === schedPid;
+        const sc = raceAptGrades(r, apts);
+        const incompat = sc.min < minApt;
+
+        const card = make("button", `parent-pick-card${selected ? " is-selected" : ""}${incompat ? " is-incompat" : ""}`);
+        card.type = "button";
+        card.disabled = running;
+
+        const thumb = make("div", "parent-pick-thumb");
+        if (bannerSet.size === 0 || bannerSet.has(rid)) {
+            const img = document.createElement("img");
+            img.src = `/assets/parent/races/${rid}.webp`;
+            img.alt = r.name;
+            img.loading = "lazy";
+            thumb.append(img);
+        } else {
+            thumb.append(make("span", "parent-slot-fallback", r.name));
+        }
+        card.append(thumb);
+
+        const body = make("div", "parent-pick-body");
+        const top = make("div", "parent-pick-top");
+        const gImg = document.createElement("img");
+        gImg.className = "parent-pick-grade";
+        gImg.src = parentGradeIcon(r.grade);
+        gImg.alt = r.grade_label || "OP";
+        top.append(gImg);
+        top.append(make("span", "parent-pick-name", r.name));
+        body.append(top);
+
+        const surfTxt = Number(r.ground) === 2 ? "Dirt" : "Turf";
+        const meta = make("div", "parent-pick-meta", `${r.distance}m ${surfTxt} · ${r.track} · +${Number(r.fans_1st || 0).toLocaleString()} fans`);
+        body.append(meta);
+        card.append(body);
+
+        const aptBox = make("div", `parent-pick-apt${incompat ? " is-warn" : ""}`);
+        aptBox.title = `Surface ${APT_GRADES[sc.gApt] || "?"} / Distance ${APT_GRADES[sc.dApt] || "?"}`;
+        aptBox.textContent = `${APT_GRADES[sc.gApt] || "?"} / ${APT_GRADES[sc.dApt] || "?"}`;
+        card.append(aptBox);
+
+        card.addEventListener("click", () => {
+            if (running) {
+                return;
+            }
+            const nextSched = { ...sched };
+            if (selected) {
+                delete nextSched[tKey];
+            } else {
+                nextSched[tKey] = pid;
+            }
+            closeParentTurnModal();
+            saveParentConfig({ race_schedule: nextSched });
+        });
+        listHost.append(card);
+    }
+}
+
+function renderParentPanel(session) {
+    const panel = $("parent-panel");
+    const parentActive = Boolean(
+        session &&
+        session.parent_enabled &&
+        state.selectedMode === "parent_farmer" &&
+        isSelectionUnlocked()
+    );
+    if (!parentActive) {
+        if (panel) {
+            panel.style.display = "none";
+            panel.inert = true;
+        }
+        closeParentTurnModal();
+        return;
+    }
+    if (!panel) {
+        return;
+    }
+    panel.inert = false;
+    panel.style.display = "";
+
+    const cfg = getParentConfig(session);
+    const catalog = state.parentCatalog || (session && session.parent_catalog) || {};
+    const filterRows = Array.isArray(catalog.filter_rows) ? catalog.filter_rows : [];
+    const bannerSet = new Set(Array.isArray(catalog.banner_race_ids) ? catalog.banner_race_ids : []);
+    const running = Boolean(session && session.runner && session.runner.running === true);
+    const apts = getEffectiveParentAptitudes(session);
+    const minApt = Number(state.parentMinApt || 7);
+    const mandatoryTurns = getParentMandatoryTurns(session, catalog);
+    const raceHistory = getParentRaceHistoryByTurn(session);
+    const career = session && session.account && session.account.career;
+    const curTurn = Number((career && career.turn) || (session && session.runner && session.runner.turn) || 0);
+
+    const summaryPill = $("parent-summary-pill");
+    if (summaryPill) {
+        summaryPill.textContent = summarizeParentConfig(cfg);
+    }
+
+    const brain = (session && session.brain) || {};
+    const brainWarn = $("parent-brain-warning");
+    const h = brain.health || {};
+    const hasParentModel = Boolean(
+        h.gm_parent ||
+        h.has_gm_parent ||
+        (h.gm && (h.gm.parent_ready || h.gm.parent_model))
+    );
+    if (brainWarn) {
+        if (brain.online && !hasParentModel) {
+            brainWarn.style.display = "block";
+            brainWarn.textContent = "Connected server does not advertise the GM Parent Farmer model yet.";
+        } else {
+            brainWarn.style.display = "none";
+            brainWarn.textContent = "";
+        }
+    }
+
+    const sched = cfg.race_schedule || {};
+    const schedKeys = Object.keys(sched).sort((a, b) => Number(a) - Number(b));
+    const lookup = buildParentRaceLookup(catalog);
+    const byTurn = buildParentTurnMap(catalog);
+
+    let nG1 = 0;
+    let nG2 = 0;
+    let nG3 = 0;
+    let nOP = 0;
+    const raceTurnsSet = new Set();
+    for (const tk of schedKeys) {
+        const tNum = Number(tk);
+        raceTurnsSet.add(tNum);
+        const info = lookup.get(`${tk}:${Number(sched[tk])}`);
+        const g = info ? Number(info.grade) : 400;
+        if (g === 100) nG1 += 1;
+        else if (g === 200) nG2 += 1;
+        else if (g === 300) nG3 += 1;
+        else nOP += 1;
+    }
+    for (const mtk of Object.keys(mandatoryTurns)) {
+        raceTurnsSet.add(Number(mtk));
+    }
+    const streakTurns = new Set();
+    for (let t = 14; t <= 72; t += 1) {
+        if (raceTurnsSet.has(t) && raceTurnsSet.has(t - 1) && raceTurnsSet.has(t - 2)) {
+            streakTurns.add(t);
+            streakTurns.add(t - 1);
+            streakTurns.add(t - 2);
+        }
+    }
+
+    const schedStats = $("parent-sched-stats");
+    if (schedStats) {
+        const hasStreak = streakTurns.size > 0;
+        schedStats.textContent = hasStreak ? "3+ consecutive" : "";
+        schedStats.classList.toggle("is-warn", hasStreak);
+    }
+
+    const aptBar = $("parent-apt-bar");
+    if (aptBar) {
+        aptBar.innerHTML = "";
+
+        const cycleApt = (kind, idx) => {
+            const cur = getEffectiveParentAptitudes(state.session);
+            const nextGround = [...cur.ground];
+            const nextDist = [...cur.distance];
+            const arr = kind === "ground" ? nextGround : nextDist;
+            arr[idx] = arr[idx] <= 1 ? 8 : arr[idx] - 1;
+            state.parentAptOverride = { ground: nextGround, distance: nextDist };
+            renderParentPanel(state.session);
+        };
+
+        const addChip = (label, val, kind, idx) => {
+            const chip = make("button", "parent-apt-chip");
+            chip.type = "button";
+            chip.title = `${label}: ${APT_GRADES[val] || "?"}`;
+            chip.append(make("span", "", label));
+            chip.append(make("span", `parent-apt-grade ${parentAptTone(val)}`.trim(), APT_GRADES[val] || "~"));
+            chip.addEventListener("click", () => cycleApt(kind, idx));
+            aptBar.append(chip);
+        };
+
+        addChip("Turf", apts.ground[0], "ground", 0);
+        addChip("Dirt", apts.ground[1], "ground", 1);
+        aptBar.append(make("span", "parent-apt-sep", "·"));
+        addChip("Spr", apts.distance[0], "distance", 0);
+        addChip("Mile", apts.distance[1], "distance", 1);
+        addChip("Med", apts.distance[2], "distance", 2);
+        addChip("Long", apts.distance[3], "distance", 3);
+
+        if (apts.source === "override" && apts.hasWire) {
+            const rst = make("button", "btn btn-sm btn-quiet", "Reset");
+            rst.type = "button";
+            rst.addEventListener("click", () => {
+                state.parentAptOverride = null;
+                renderParentPanel(state.session);
+            });
+            aptBar.append(rst);
+        }
+    }
+
+    const minAptHost = $("parent-min-apt-group");
+    if (minAptHost) {
+        minAptHost.innerHTML = "";
+        for (const item of [
+            { id: 7, label: "A+" },
+            { id: 6, label: "B+" },
+            { id: 5, label: "C+" },
+        ]) {
+            const active = minApt === item.id;
+            const btn = make("button", `btn cm-pill ${active ? "btn-brass" : "btn-quiet"}`, item.label);
+            btn.type = "button";
+            btn.setAttribute("aria-pressed", String(active));
+            btn.addEventListener("click", () => {
+                state.parentMinApt = item.id;
+                renderParentPanel(state.session);
+            });
+            minAptHost.append(btn);
+        }
+    }
+
+    for (const id of ["parent-auto-g1-btn", "parent-auto-g2-btn", "parent-auto-g3-btn"]) {
+        const b = $(id);
+        if (b) {
+            b.disabled = running;
+        }
+    }
+    const clearBtn = $("parent-sched-clear-btn");
+    if (clearBtn) {
+        clearBtn.disabled = running || schedKeys.length === 0;
+    }
+
+    const yearTabsHost = $("parent-year-tabs");
+    if (yearTabsHost) {
+        yearTabsHost.innerHTML = "";
+        const viewItems = [
+            { key: "planned", label: "Planned", count: schedKeys.length },
+            ...PARENT_YEARS.map((yr) => {
+                let yc = 0;
+                for (let t = yr.startTurn; t <= yr.endTurn; t += 1) {
+                    if (sched[String(t)]) yc += 1;
+                }
+                return { key: yr.key, label: yr.title, count: yc };
+            }),
+        ];
+        for (const vi of viewItems) {
+            const active = state.parentYearView === vi.key;
+            const tab = make("button", `folio-tab${active ? " is-active" : ""}`);
+            tab.type = "button";
+            tab.setAttribute("role", "tab");
+            tab.setAttribute("aria-selected", String(active));
+            tab.append(make("span", "folio-name", vi.label));
+            if (vi.count > 0) {
+                tab.append(make("span", "parent-tab-num", String(vi.count)));
+            }
+            tab.addEventListener("click", () => {
+                state.parentYearView = vi.key;
+                renderParentPanel(state.session);
+            });
+            yearTabsHost.append(tab);
+        }
+    }
+
+    const calHost = $("parent-calendar-grid");
+    if (calHost) {
+        calHost.innerHTML = "";
+        const q = String(state.parentCalSearch || "").trim().toLowerCase();
+
+        if (state.parentYearView === "planned") {
+            let renderedAny = false;
+            for (const yr of PARENT_YEARS) {
+                const items = [];
+                for (let t = yr.startTurn; t <= yr.endTurn; t += 1) {
+                    const tKey = String(t);
+                    const schedPid = Number(sched[tKey] || 0);
+                    const schedInfo = schedPid > 0 ? lookup.get(`${tKey}:${schedPid}`) : null;
+                    const goalInfo = mandatoryTurns[tKey] || null;
+                    const activeRace = schedInfo || goalInfo;
+                    if (!activeRace) continue;
+                    if (q && !`${activeRace.name} ${activeRace.track || ""} ${activeRace.distance}m ${activeRace.grade_label}`.toLowerCase().includes(q)) {
+                        continue;
+                    }
+                    items.push({ turn: t, tKey, schedInfo, goalInfo, activeRace, histRow: raceHistory.get(t) || null });
+                }
+                if (items.length === 0) continue;
+                renderedAny = true;
+
+                const group = make("div", "parent-plan-group");
+                group.append(make("span", "parent-plan-year", yr.fullTitle));
+                const grid = make("div", "parent-plan-grid");
+
+                for (const it of items) {
+                    const r = it.activeRace;
+                    const rid = Number(r.race_id);
+                    const sc = raceAptGrades(r, apts);
+                    const isGoal = Boolean(it.goalInfo && !it.schedInfo);
+                    const isWarn = sc.min < minApt;
+
+                    const wrap = make("div", "parent-plan-wrap");
+                    const card = make("button", `parent-plan-card${isGoal ? " is-goal" : ""}${streakTurns.has(it.turn) && !isGoal ? " is-streak" : ""}`);
+                    card.type = "button";
+                    card.disabled = isGoal;
+
+                    const frame = make("div", "parent-banner-frame");
+                    if (bannerSet.size === 0 || bannerSet.has(rid)) {
+                        const img = document.createElement("img");
+                        img.src = `/assets/parent/races/${rid}.webp`;
+                        img.alt = r.name;
+                        img.loading = "lazy";
+                        frame.append(img);
+                    } else {
+                        frame.append(make("span", "parent-banner-fallback", r.grade_label || "RACE"));
+                    }
+                    card.append(frame);
+
+                    const info = make("div", "parent-plan-info");
+                    info.append(make("span", "parent-plan-name", r.name));
+                    const surfTxt = Number(r.ground) === 2 ? "Dirt" : "Turf";
+                    info.append(make("span", "parent-plan-sub", `${parentTurnLabel(it.turn)} · ${r.distance}m ${surfTxt}`));
+
+                    const meta = make("div", "parent-plan-meta");
+                    meta.append(make("span", "", r.grade_label || "OP"));
+                    meta.append(make("span", isWarn ? "is-warn" : "", `${APT_GRADES[sc.gApt] || "?"}/${APT_GRADES[sc.dApt] || "?"}`));
+                    if (isGoal) {
+                        meta.append(make("span", "parent-goal-pill", it.histRow && Number(it.histRow.result_rank) === 1 ? "Won · Goal" : "Goal"));
+                    } else if (it.histRow) {
+                        meta.append(make("span", "parent-goal-pill", Number(it.histRow.result_rank) === 1 ? "Won" : `#${it.histRow.result_rank}`));
+                    }
+                    info.append(meta);
+                    card.append(info);
+
+                    if (!isGoal) {
+                        card.addEventListener("click", () => openParentTurnModal(it.turn));
+                        const rm = make("button", "parent-card-rm", "×");
+                        rm.type = "button";
+                        rm.title = `Remove ${r.name}`;
+                        rm.disabled = running;
+                        rm.addEventListener("click", (ev) => {
+                            ev.stopPropagation();
+                            if (running) return;
+                            const nextSched = { ...sched };
+                            delete nextSched[it.tKey];
+                            saveParentConfig({ race_schedule: nextSched });
+                        });
+                        wrap.append(card, rm);
+                    } else {
+                        wrap.append(card);
+                    }
+                    grid.append(wrap);
+                }
+                group.append(grid);
+                calHost.append(group);
+            }
+            if (!renderedAny) {
+                calHost.append(make("div", "parent-empty-state", "No races scheduled."));
+            }
+        } else {
+            const yr = PARENT_YEARS.find((y) => y.key === state.parentYearView) || PARENT_YEARS[1];
+            const grid = make("div", "parent-year-slots");
+            for (let t = yr.startTurn; t <= yr.endTurn; t += 1) {
+                const tKey = String(t);
+                const tRow = byTurn.get(t);
+                const hasVolRaces = Boolean(tRow && Array.isArray(tRow.races) && tRow.races.length > 0);
+                const goalInfo = mandatoryTurns[tKey] || null;
+                const schedPid = Number(sched[tKey] || 0);
+                const schedInfo = schedPid > 0 ? lookup.get(`${tKey}:${schedPid}`) : null;
+                const histRow = raceHistory.get(t) || null;
+                const isPast = curTurn > 1 && t < curTurn;
+                if (!hasVolRaces && !goalInfo && !schedInfo) {
+                    continue;
+                }
+                const activeRace = schedInfo || goalInfo;
+                const isGoal = Boolean(goalInfo && !schedInfo);
+
+                let isSearchHit = false;
+                if (q && tRow && Array.isArray(tRow.races)) {
+                    isSearchHit = tRow.races.some((r) => `${r.name} ${r.track} ${r.distance}m ${r.grade_label}`.toLowerCase().includes(q));
+                }
+
+                const cell = make("div", `parent-turn-cell${schedInfo ? " has-race" : ""}`);
+                const btn = make(
+                    "button",
+                    `parent-turn-btn${isPast ? " is-past" : ""}${schedInfo ? " has-race" : ""}${isGoal ? " is-goal" : ""}${streakTurns.has(t) && schedInfo ? " is-streak" : ""}${isSearchHit ? " is-search-hit" : ""}`
+                );
+                btn.type = "button";
+                btn.disabled = isGoal;
+
+                let rmBtn = null;
+                const foot = make("div", "parent-turn-foot");
+                foot.append(make("span", "parent-turn-date", parentTurnLabel(t)));
+
+                if (activeRace) {
+                    const rid = Number(activeRace.race_id);
+                    const sc = raceAptGrades(activeRace, apts);
+                    const surfTxt = Number(activeRace.ground) === 2 ? "Dirt" : "Turf";
+                    btn.title = `T${t} ${parentFullTurnLabel(t)} — ${activeRace.name} (${activeRace.grade_label} ${activeRace.distance}m ${surfTxt})`;
+
+                    if (bannerSet.size === 0 || bannerSet.has(rid)) {
+                        const img = document.createElement("img");
+                        img.src = `/assets/parent/races/${rid}.webp`;
+                        img.alt = activeRace.name;
+                        img.loading = "lazy";
+                        btn.append(img);
+                    }
+
+                    const tagText = isGoal
+                        ? (histRow && Number(histRow.result_rank) === 1 ? "WON" : "GOAL")
+                        : `${activeRace.grade_label} · ${APT_GRADES[sc.gApt] || "?"}/${APT_GRADES[sc.dApt] || "?"}`;
+                    const tagCls = isGoal ? "parent-turn-tag is-goal" : `parent-turn-tag${sc.min < minApt ? " is-warn" : ""}`;
+                    foot.append(make("span", tagCls, tagText));
+
+                    if (!isGoal) {
+                        btn.addEventListener("click", () => openParentTurnModal(t));
+                        rmBtn = make("button", "parent-turn-rm", "×");
+                        rmBtn.type = "button";
+                        rmBtn.title = `Remove ${activeRace.name}`;
+                        rmBtn.disabled = running;
+                        rmBtn.addEventListener("click", (ev) => {
+                            ev.stopPropagation();
+                            if (running) return;
+                            const nextSched = { ...sched };
+                            delete nextSched[tKey];
+                            saveParentConfig({ race_schedule: nextSched });
+                        });
+                    }
+                } else {
+                    btn.title = `T${t} ${parentFullTurnLabel(t)} — Pick voluntary race`;
+                    btn.append(make("span", "parent-turn-plus", "+"));
+                    btn.addEventListener("click", () => openParentTurnModal(t));
+                }
+
+                cell.append(btn);
+                if (rmBtn) {
+                    cell.append(rmBtn);
+                }
+                cell.append(foot);
+                grid.append(cell);
+            }
+            calHost.append(grid);
+        }
+    }
+
+    const rowByIdx = new Map();
+    for (const row of filterRows) {
+        rowByIdx.set(Number(row.row), row);
+    }
+    let narrowedRows = 0;
+    const activeLabels = [];
+    for (let i = 0; i < PARENT_ROW_WIDTHS.length; i += 1) {
+        const mask = Number(cfg.filter_masks[i] || PARENT_FULL_MASKS[i]);
+        if (mask !== PARENT_FULL_MASKS[i]) {
+            narrowedRows += 1;
+            const r = rowByIdx.get(i);
+            if (r) {
+                const chosen = (r.options || []).filter((o) => (mask & (1 << Number(o.bit))) !== 0);
+                activeLabels.push(chosen.length === 1 ? chosen[0].label : `${r.label}(${chosen.length})`);
+            }
+        }
+    }
+
+    const resetBtn = $("parent-filter-reset-btn");
+    if (resetBtn) {
+        resetBtn.disabled = running || narrowedRows === 0;
+    }
+    const matchUmaBtn = $("parent-filter-match-uma-btn");
+    if (matchUmaBtn) {
+        matchUmaBtn.disabled = running;
+    }
+
+    const rowsHost = $("parent-filter-rows");
+    if (rowsHost) {
+        rowsHost.innerHTML = "";
+        const layoutGroups = [
+            [4, 1, 3],       // Surface, Distance, Running Style
+            [5, 6, 7],       // Season, Weather, Ground Condition
+            [8, 2],          // Rotation, Basis Distance
+            [0],             // Track (single clean row)
+        ];
+
+        for (const groupIndices of layoutGroups) {
+            const grp = make("div", "parent-filter-row-group");
+            for (const rIdx of groupIndices) {
+                const row = rowByIdx.get(rIdx);
+                if (!row) {
+                    continue;
+                }
+                const width = Number(row.width || PARENT_ROW_WIDTHS[rIdx] || 1);
+                const full = (1 << width) - 1;
+                const curMask = Number(cfg.filter_masks[rIdx] || full);
+                const isAll = curMask === full;
+                const opts = Array.isArray(row.options) ? row.options : [];
+
+                const field = make("div", `parent-filter-field${rIdx === 0 ? " is-wide" : ""}`);
+                field.append(make("span", "label", row.label || row.key));
+
+                const pills = make("div", `cm-pills parent-filter-pills${rIdx === 0 ? " is-tracks" : ""}`);
+
+                const anyBtn = make("button", `btn cm-pill ${isAll ? "btn-brass" : "btn-quiet"}`, "Any");
+                anyBtn.type = "button";
+                anyBtn.disabled = running;
+                anyBtn.setAttribute("aria-pressed", String(isAll));
+                anyBtn.addEventListener("click", () => {
+                    if (running || isAll) {
+                        return;
+                    }
+                    const nextMasks = [...cfg.filter_masks];
+                    nextMasks[rIdx] = full;
+                    saveParentConfig({ filter_masks: nextMasks });
+                });
+                pills.append(anyBtn);
+
+                for (const opt of opts) {
+                    const bit = 1 << Number(opt.bit);
+                    const on = !isAll && (curMask & bit) !== 0;
+                    const btn = make("button", `btn cm-pill ${on ? "btn-brass" : "btn-quiet"}`, opt.label);
+                    btn.type = "button";
+                    btn.disabled = running;
+                    btn.setAttribute("aria-pressed", String(on));
+                    btn.addEventListener("click", () => {
+                        if (running) {
+                            return;
+                        }
+                        const nextMasks = [...cfg.filter_masks];
+                        let nm;
+                        if (isAll) {
+                            nm = bit;
+                        } else if (on) {
+                            nm = curMask & ~bit;
+                            if (nm === 0) {
+                                nm = full;
+                            }
+                        } else {
+                            nm = curMask | bit;
+                            if (nm === full) {
+                                nm = full;
+                            }
+                        }
+                        nextMasks[rIdx] = nm;
+                        saveParentConfig({ filter_masks: nextMasks });
+                    });
+                    pills.append(btn);
+                }
+
+                field.append(pills);
+                grp.append(field);
+            }
+            rowsHost.append(grp);
+        }
+    }
+
+    if (state.parentModalTurn) {
+        renderParentTurnModal(session);
+    }
 }
 
 function renderCmPanel(session) {
@@ -1378,6 +2351,7 @@ function selectScenario(scenarioId) {
     }
     renderGrimoireNav(state.session);
     renderCmPanel(state.session);
+    renderParentPanel(state.session);
     renderRunner((state.session || {}).runner);
     updateCareerStatusLine(state.session);
     persistModeSelection(state.selectedScenario, state.selectedMode);
@@ -1394,6 +2368,7 @@ function selectModel(modeId) {
     state.selectedMode = mod.id;
     renderGrimoireNav(state.session);
     renderCmPanel(state.session);
+    renderParentPanel(state.session);
     renderRunner((state.session || {}).runner);
     persistModeSelection(state.selectedScenario, state.selectedMode);
 }
@@ -2501,6 +3476,9 @@ async function startCareer() {
         if (state.session.cm_enabled && state.selectedMode === "ace_factory") {
             payload.cm_config = getCmConfig(state.session);
         }
+        if (state.session.parent_enabled && state.selectedMode === "parent_farmer") {
+            payload.parent_config = getParentConfig(state.session);
+        }
         const response = await api("/api/career/run", "POST", payload);
         if (state.session) {
             state.session.runner = response.runner;
@@ -2638,9 +3616,13 @@ async function toggleBurnClocks(event) {
 function applySession(session) {
     state.session = session;
     state.cmCatalog = session.cm_catalog || state.cmCatalog;
+    state.parentCatalog = session.parent_catalog || state.parentCatalog;
     state.veterans = Array.isArray(session.veterans) ? session.veterans : [];
     if (session.cm_config && state.pendingCmMode === null) {
         state.cmConfig = session.cm_config;
+    }
+    if (session.parent_config) {
+        state.parentConfig = session.parent_config;
     }
     if (state.pendingTempt !== null && session.turn_delay) {
         session.turn_delay.disabled = state.pendingTempt;
@@ -2694,6 +3676,7 @@ function applySession(session) {
         renderAccountStrip(session);
         renderCareer(session);
         renderCmPanel(session);
+        renderParentPanel(session);
         renderRunner(session.runner);
         updateCareerStatusLine(session);
     } else {
@@ -2871,6 +3854,98 @@ function bindStatic() {
             saveCmConfig({ mate_ids: nextIds });
         });
     }
+
+    for (const [btnId, maxGrade] of [
+        ["parent-auto-g1-btn", 100],
+        ["parent-auto-g2-btn", 200],
+        ["parent-auto-g3-btn", 300],
+    ]) {
+        const autoBtn = $(btnId);
+        if (autoBtn) {
+            autoBtn.addEventListener("click", () => autoSelectParentRaces(maxGrade));
+        }
+    }
+    const parentClearBtn = $("parent-sched-clear-btn");
+    if (parentClearBtn) {
+        parentClearBtn.addEventListener("click", () => {
+            saveParentConfig({ race_schedule: {}, schedule_preset: "none" });
+        });
+    }
+    const parentResetBtn = $("parent-filter-reset-btn");
+    if (parentResetBtn) {
+        parentResetBtn.addEventListener("click", () => {
+            saveParentConfig({ filter_masks: [...PARENT_FULL_MASKS], filter_preset: "all" });
+        });
+    }
+    const parentMatchBtn = $("parent-filter-match-uma-btn");
+    if (parentMatchBtn) {
+        parentMatchBtn.addEventListener("click", () => {
+            const cfg = getParentConfig(state.session);
+            const apts = getEffectiveParentAptitudes(state.session);
+            const minApt = Number(state.parentMinApt || 7);
+            const nextMasks = [...cfg.filter_masks];
+            let gMask = 0;
+            for (let i = 0; i < 2; i += 1) {
+                if ((apts.ground[i] || 1) >= minApt) gMask |= (1 << i);
+            }
+            let dMask = 0;
+            for (let i = 0; i < 4; i += 1) {
+                if ((apts.distance[i] || 1) >= minApt) dMask |= (1 << i);
+            }
+            let sMask = 0;
+            for (let i = 0; i < 4; i += 1) {
+                if ((apts.style[i] || 1) >= minApt) sMask |= (1 << i);
+            }
+            if (gMask > 0) nextMasks[4] = gMask;
+            if (dMask > 0) nextMasks[1] = dMask;
+            if (sMask > 0) nextMasks[3] = sMask;
+            saveParentConfig({ filter_masks: nextMasks });
+        });
+    }
+    const parentSearch = $("parent-race-search");
+    if (parentSearch) {
+        parentSearch.addEventListener("input", (event) => {
+            state.parentCalSearch = event.target.value || "";
+            renderParentPanel(state.session);
+        });
+    }
+    const parentModalBackdrop = $("parent-turn-modal");
+    if (parentModalBackdrop) {
+        parentModalBackdrop.addEventListener("click", (event) => {
+            if (event.target === parentModalBackdrop) {
+                closeParentTurnModal();
+            }
+        });
+    }
+    const parentModalClose = $("parent-modal-close-btn");
+    if (parentModalClose) {
+        parentModalClose.addEventListener("click", closeParentTurnModal);
+    }
+    const parentModalClear = $("parent-modal-clear-btn");
+    if (parentModalClear) {
+        parentModalClear.addEventListener("click", () => {
+            const t = state.parentModalTurn;
+            if (!t) return;
+            const cfg = getParentConfig(state.session);
+            const nextSched = { ...(cfg.race_schedule || {}) };
+            delete nextSched[String(t)];
+            closeParentTurnModal();
+            saveParentConfig({ race_schedule: nextSched });
+        });
+    }
+    const parentModalCompat = $("parent-modal-compat-btn");
+    if (parentModalCompat) {
+        parentModalCompat.addEventListener("mousedown", suppressPointerFocus);
+        parentModalCompat.addEventListener("click", () => {
+            state.parentModalCompatOnly = !state.parentModalCompatOnly;
+            renderParentTurnModal(state.session);
+        });
+    }
+    document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && state.parentModalTurn) {
+            closeParentTurnModal();
+        }
+    });
 
     const img = $("career-art-img");
     if (img) {

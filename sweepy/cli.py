@@ -12,12 +12,15 @@ from typing import Sequence
 
 import sweepy.config as sweepy_config
 from sweepy.brain_client import BrainClient, verify_contract
+from sweepy.catalog import Catalog
 from sweepy.config import (
     DEFAULT_MODEL_MODE,
     ModeSealedError,
     RuntimeConfig,
     any_ace_factory_unlocked,
+    any_parent_farmer_unlocked,
     apply_turn_delay,
+    build_parent_brain_options,
     is_model_unlocked,
     is_scenario_supported,
     model_label,
@@ -51,6 +54,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cm-season", type=str, default=None, help="Season (spring/summer/autumn/winter or 1..4)")
     parser.add_argument("--cm-course-id", type=int, default=None, help="Exact CM course_id")
     parser.add_argument("--cm-mates", type=str, default=None, help="Comma-separated trained_chara_ids or JSON path")
+    parser.add_argument("--parent-preset", type=str, default=None, help="Parent Farmer race schedule preset slug")
+    parser.add_argument("--parent-config", type=str, default=None, help="Path to Parent Farmer config JSON")
     return parser
 
 
@@ -168,6 +173,25 @@ def _run_headless_once_cli(config: RuntimeConfig, args: argparse.Namespace | Non
         )
         if cm_options is not None:
             req_mode = "ace_factory"
+        parent_options = None
+        if req_mode == "parent_farmer":
+            if not any_parent_farmer_unlocked():
+                raise ModeSealedError("Parent Farmer is sealed")
+            catalog = Catalog()
+            valid_map = catalog.valid_parent_turn_programs() or None
+            parent_cfg = dict(settings.get("parent_config") or {})
+            if args is not None and getattr(args, "parent_config", None):
+                loaded_p = json.loads(Path(args.parent_config).read_text(encoding="utf-8"))
+                if isinstance(loaded_p, dict):
+                    parent_cfg.update(loaded_p)
+            if args is not None and getattr(args, "parent_preset", None):
+                p_slug = str(args.parent_preset).strip().lower()
+                for preset in catalog.parent_metadata().get("schedule_presets") or []:
+                    if str(preset.get("slug") or "").strip().lower() == p_slug:
+                        parent_cfg["race_schedule"] = dict(preset.get("schedule") or {})
+                        parent_cfg["schedule_preset"] = p_slug
+                        break
+            parent_options = build_parent_brain_options(parent_cfg, valid_turn_programs=valid_map)
         if req_scen is not None and not is_model_unlocked(req_scen, req_mode):
             raise ModeSealedError(f"{model_label(req_mode)} is sealed for {scenario_label(req_scen)}")
         runner = MacroCareerRunner(account_salt=config.account_salt(), runtime_dir=config.runtime_dir)
@@ -176,6 +200,7 @@ def _run_headless_once_cli(config: RuntimeConfig, args: argparse.Namespace | Non
             brain,
             burn_clocks=bool(settings["burn_clocks"]),
             cm_options=cm_options,
+            parent_options=parent_options,
             scenario_id=req_scen,
             mode=req_mode,
             account_data=raw_data or None,

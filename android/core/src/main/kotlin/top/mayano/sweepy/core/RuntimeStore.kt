@@ -13,6 +13,182 @@ import kotlin.math.round
 
 object AppConstants {
     const val CM_ENABLED = false
+    const val DEFAULT_SCENARIO_ID = 5
+    const val DEFAULT_MODEL_MODE = "scoremaxxer"
+}
+
+const val DEFAULT_SCENARIO_ID = AppConstants.DEFAULT_SCENARIO_ID
+const val DEFAULT_MODEL_MODE = AppConstants.DEFAULT_MODEL_MODE
+
+val MODEL_MODES: List<String> = listOf("scoremaxxer", "parent_farmer", "ace_factory")
+
+data class ModelMeta(
+    val code: String,
+    val label: String,
+    val description: String,
+)
+
+val MODEL_METADATA: Map<String, ModelMeta> = linkedMapOf(
+    "scoremaxxer" to ModelMeta("01", "Scoremaxxer", "Highest final rank score"),
+    "parent_farmer" to ModelMeta("02", "Parent Farmer", "Sparks, affinity & white factors"),
+    "ace_factory" to ModelMeta("03", "Ace Factory", "Champions Meeting specialist"),
+)
+
+data class ScenarioSpec(
+    val id: Int,
+    val slug: String,
+    val roman: String,
+    val label: String,
+    val models: Map<String, Boolean>,
+)
+
+val SCENARIO_REGISTRY: Map<Int, ScenarioSpec> = linkedMapOf(
+    3 to ScenarioSpec(
+        id = 3,
+        slug = "grand_live",
+        roman = "I",
+        label = "Grand Live",
+        models = linkedMapOf(
+            "scoremaxxer" to true,
+            "parent_farmer" to false,
+            "ace_factory" to false,
+        ),
+    ),
+    5 to ScenarioSpec(
+        id = 5,
+        slug = "grand_masters",
+        roman = "II",
+        label = "Grand Masters",
+        models = linkedMapOf(
+            "scoremaxxer" to true,
+            "parent_farmer" to true,
+            "ace_factory" to false,
+        ),
+    ),
+)
+
+private val SCENARIO_ALIASES: Map<String, Int> = mapOf(
+    "3" to 3,
+    "gl" to 3,
+    "grand_live" to 3,
+    "grand-live" to 3,
+    "grandlive" to 3,
+    "5" to 5,
+    "gm" to 5,
+    "venus" to 5,
+    "grand_masters" to 5,
+    "grand-masters" to 5,
+    "grandmasters" to 5,
+)
+
+private val MODEL_ALIASES: Map<String, String> = mapOf(
+    "scoremaxxer" to "scoremaxxer",
+    "score" to "scoremaxxer",
+    "scoremax" to "scoremaxxer",
+    "parent_farmer" to "parent_farmer",
+    "parent-farmer" to "parent_farmer",
+    "parent" to "parent_farmer",
+    "parents" to "parent_farmer",
+    "ace_factory" to "ace_factory",
+    "ace-factory" to "ace_factory",
+    "ace" to "ace_factory",
+    "cm" to "ace_factory",
+)
+
+class ModeSealedException(message: String) : RuntimeException(message)
+
+fun supportedScenarioIds(): List<Int> = SCENARIO_REGISTRY.keys.toList()
+
+fun isScenarioSupported(scenarioId: Any?): Boolean {
+    if (scenarioId == null || scenarioId is Boolean) return false
+    val iv = when (scenarioId) {
+        is Number -> scenarioId.toInt()
+        is String -> scenarioId.trim().toIntOrNull() ?: return false
+        else -> return false
+    }
+    return iv in SCENARIO_REGISTRY
+}
+
+fun normalizeScenarioId(raw: Any?, default: Int = DEFAULT_SCENARIO_ID): Int {
+    if (raw == null || raw is Boolean) return default
+    val iv = when (raw) {
+        is String -> {
+            val key = raw.trim().lowercase()
+            if (key.isEmpty()) return default
+            SCENARIO_ALIASES[key] ?: key.toIntOrNull() ?: return default
+        }
+        is Number -> raw.toInt()
+        else -> return default
+    }
+    return if (iv in SCENARIO_REGISTRY) iv else default
+}
+
+fun normalizeModelMode(raw: Any?, default: String = DEFAULT_MODEL_MODE): String {
+    if (raw == null || raw is Boolean) return default
+    val key = raw.toString().trim().lowercase()
+    if (key.isEmpty()) return default
+    return MODEL_ALIASES[key] ?: default
+}
+
+fun scenarioLabel(scenarioId: Any?): String {
+    if (isScenarioSupported(scenarioId)) {
+        val iv = when (scenarioId) {
+            is Number -> scenarioId.toInt()
+            is String -> scenarioId.trim().toInt()
+            else -> -1
+        }
+        SCENARIO_REGISTRY[iv]?.let { return it.label }
+    }
+    return "Scenario $scenarioId"
+}
+
+fun modelLabel(mode: Any?): String {
+    val norm = normalizeModelMode(mode)
+    return MODEL_METADATA[norm]?.label ?: norm
+}
+
+fun isModelUnlocked(scenarioId: Int, mode: String): Boolean {
+    if (!isScenarioSupported(scenarioId)) return false
+    val entry = SCENARIO_REGISTRY[scenarioId] ?: return false
+    val norm = normalizeModelMode(mode, default = "")
+    if (norm !in MODEL_MODES) return false
+    if (norm == "ace_factory") {
+        return (entry.models["ace_factory"] == true) || AppConstants.CM_ENABLED
+    }
+    return entry.models[norm] == true
+}
+
+fun anyAceFactoryUnlocked(): Boolean = SCENARIO_REGISTRY.keys.any { isModelUnlocked(it, "ace_factory") }
+
+fun anyParentFarmerUnlocked(): Boolean = SCENARIO_REGISTRY.keys.any { isModelUnlocked(it, "parent_farmer") }
+
+fun scenarioCapabilities(): List<LinkedHashMap<String, Any?>> {
+    val out = mutableListOf<LinkedHashMap<String, Any?>>()
+    for (sid in SCENARIO_REGISTRY.keys.sorted()) {
+        val entry = SCENARIO_REGISTRY[sid] ?: continue
+        val modelsOut = MODEL_MODES.map { modeId ->
+            val meta = MODEL_METADATA[modeId]!!
+            linkedMapOf<String, Any?>(
+                "id" to modeId,
+                "code" to meta.code,
+                "index" to meta.code,
+                "label" to meta.label,
+                "description" to meta.description,
+                "unlocked" to isModelUnlocked(sid, modeId),
+            )
+        }
+        out.add(
+            linkedMapOf(
+                "id" to entry.id,
+                "scenario_id" to entry.id,
+                "slug" to entry.slug,
+                "roman" to entry.roman,
+                "label" to entry.label,
+                "models" to modelsOut,
+            )
+        )
+    }
+    return out
 }
 
 val CM_ROLE_ALIASES: Map<String, Int> = mapOf(
@@ -293,8 +469,118 @@ data class RuntimeSettings(
     val apiKey: String,
     val turnDelay: TurnDelayConfig,
     val burnClocks: Boolean,
+    val selectedScenario: Int = DEFAULT_SCENARIO_ID,
+    val selectedMode: String = DEFAULT_MODEL_MODE,
     val cmConfig: LinkedHashMap<String, Any?>,
+    val parentConfig: LinkedHashMap<String, Any?> = defaultParentConfigMap(),
 )
+
+val PARENT_FILTER_ROW_WIDTHS: List<Int> = listOf(14, 4, 2, 4, 2, 4, 4, 4, 2)
+val PARENT_FILTER_FULL_MASKS: List<Int> = PARENT_FILTER_ROW_WIDTHS.map { (1 shl it) - 1 }
+const val PARENT_SCHEDULE_TURN_MIN = 13
+const val PARENT_SCHEDULE_TURN_MAX = 72
+
+fun defaultParentConfigMap(): LinkedHashMap<String, Any?> = linkedMapOf(
+    "filter_masks" to ArrayList(PARENT_FILTER_FULL_MASKS),
+    "race_schedule" to LinkedHashMap<String, Int>(),
+    "schedule_preset" to "none",
+    "filter_preset" to "all",
+)
+
+fun normalizeParentConfig(
+    raw: Any?,
+    validTurnPrograms: Map<Int, Set<Int>>? = null,
+): LinkedHashMap<String, Any?> {
+    val src = JsonCodec.asMap(raw) ?: emptyMap()
+    val rawMasks = JsonCodec.asList(src["filter_masks"])
+    val filterMasks = PARENT_FILTER_FULL_MASKS.toMutableList()
+    if (rawMasks != null) {
+        for (rIdx in PARENT_FILTER_ROW_WIDTHS.indices) {
+            if (rIdx >= rawMasks.size) break
+            val full = (1 shl PARENT_FILTER_ROW_WIDTHS[rIdx]) - 1
+            val v = rawMasks[rIdx]
+            if (v == null || v is Boolean) continue
+            val iv = JsonCodec.asLongOrNull(v)?.toInt() ?: continue
+            val masked = iv and full
+            filterMasks[rIdx] = if (masked > 0) masked else full
+        }
+    }
+
+    val rawSchedObj = src["race_schedule"]
+    val rawSchedMap = JsonCodec.asMap(rawSchedObj)
+    val rawSchedList = JsonCodec.asList(rawSchedObj)
+    val parsedSched = linkedMapOf<Int, Int>()
+    if (rawSchedMap != null) {
+        for ((k, v) in rawSchedMap) {
+            if (v == null || v is Boolean) continue
+            val turn = k.toIntOrNull() ?: continue
+            val pid = JsonCodec.asLongOrNull(v)?.toInt() ?: continue
+            if (turn !in PARENT_SCHEDULE_TURN_MIN..PARENT_SCHEDULE_TURN_MAX || pid <= 0) continue
+            if (validTurnPrograms != null) {
+                val allowed = validTurnPrograms[turn]
+                if (allowed == null || pid !in allowed) continue
+            }
+            parsedSched[turn] = pid
+        }
+    } else if (rawSchedList != null && rawSchedList.size >= PARENT_SCHEDULE_TURN_MAX + 1) {
+        for (turn in PARENT_SCHEDULE_TURN_MIN..PARENT_SCHEDULE_TURN_MAX) {
+            val v = rawSchedList[turn]
+            if (v == null || v is Boolean) continue
+            val pid = JsonCodec.asLongOrNull(v)?.toInt() ?: continue
+            if (pid <= 0) continue
+            if (validTurnPrograms != null) {
+                val allowed = validTurnPrograms[turn]
+                if (allowed == null || pid !in allowed) continue
+            }
+            parsedSched[turn] = pid
+        }
+    }
+
+    val orderedSched = linkedMapOf<String, Int>()
+    for (t in parsedSched.keys.sorted()) {
+        orderedSched[t.toString()] = parsedSched.getValue(t)
+    }
+
+    var rawSp = (src["schedule_preset"] ?: (if (orderedSched.isEmpty()) "none" else "custom")).toString().trim()
+    if (rawSp.isEmpty()) rawSp = "custom"
+    if (orderedSched.isEmpty() && rawSp == "custom") rawSp = "none"
+
+    val allFull = PARENT_FILTER_FULL_MASKS.indices.all { filterMasks[it] == PARENT_FILTER_FULL_MASKS[it] }
+    var rawFp = (src["filter_preset"] ?: (if (allFull) "all" else "custom")).toString().trim()
+    if (rawFp.isEmpty()) rawFp = "custom"
+    if (allFull && rawFp == "custom") rawFp = "all"
+
+    return linkedMapOf(
+        "filter_masks" to filterMasks,
+        "race_schedule" to orderedSched,
+        "schedule_preset" to rawSp,
+        "filter_preset" to rawFp,
+    )
+}
+
+fun buildParentBrainOptions(
+    raw: Any?,
+    validTurnPrograms: Map<Int, Set<Int>>? = null,
+): LinkedHashMap<String, Any?> {
+    val cfg = normalizeParentConfig(raw, validTurnPrograms = validTurnPrograms)
+    @Suppress("UNCHECKED_CAST")
+    val filterMasks = (cfg["filter_masks"] as? List<Int>) ?: PARENT_FILTER_FULL_MASKS
+    @Suppress("UNCHECKED_CAST")
+    val raceSched = (cfg["race_schedule"] as? Map<String, Int>) ?: emptyMap()
+    val schedPids79 = MutableList(79) { 0 }
+    for ((turnStr, pid) in raceSched) {
+        val turn = turnStr.toIntOrNull() ?: continue
+        if (turn in PARENT_SCHEDULE_TURN_MIN..PARENT_SCHEDULE_TURN_MAX) {
+            schedPids79[turn] = pid
+        }
+    }
+    return linkedMapOf(
+        "parent_mode" to true,
+        "parent_filter_masks" to ArrayList(filterMasks),
+        "parent_race_schedule" to LinkedHashMap(raceSched),
+        "parent_sched_pids79" to schedPids79,
+    )
+}
 
 class RuntimeStore(runtimeDir: Path) {
     val runtimeDir: Path = PrivateFiles.ensurePrivateDir(runtimeDir)
@@ -326,14 +612,20 @@ class RuntimeStore(runtimeDir: Path) {
         apiKey = memoryApiKey,
         turnDelay = TurnDelayConfig(),
         burnClocks = false,
+        selectedScenario = DEFAULT_SCENARIO_ID,
+        selectedMode = DEFAULT_MODEL_MODE,
         cmConfig = defaultCmConfigMap(),
+        parentConfig = defaultParentConfigMap(),
     )
 
     private fun diskPayload(settings: RuntimeSettings): LinkedHashMap<String, Any?> = linkedMapOf(
         "api_url" to settings.apiUrl,
         "turn_delay" to settings.turnDelay.toMap(),
         "burn_clocks" to settings.burnClocks,
+        "selected_scenario" to normalizeScenarioId(settings.selectedScenario),
+        "selected_mode" to normalizeModelMode(settings.selectedMode),
         "cm_config" to normalizeCmConfig(settings.cmConfig),
+        "parent_config" to normalizeParentConfig(settings.parentConfig),
     )
 
     private fun ensureDefaults() {
@@ -386,24 +678,40 @@ class RuntimeStore(runtimeDir: Path) {
         }
         val rawApiUrl = (raw["api_url"] ?: "").toString().trim().trimEnd('/').ifEmpty { defaults.apiUrl }
         val apiUrl = runCatching { validateBrainUrl(rawApiUrl) }.getOrElse { defaults.apiUrl }
+        val selScen = normalizeScenarioId(raw["selected_scenario"], DEFAULT_SCENARIO_ID)
+        var selMode = normalizeModelMode(raw["selected_mode"], DEFAULT_MODEL_MODE)
+        if (!isModelUnlocked(selScen, selMode)) {
+            selMode = DEFAULT_MODEL_MODE
+        }
         RuntimeSettings(
             apiUrl = apiUrl,
             apiKey = memoryApiKey,
             turnDelay = normalizeTurnDelay(raw["turn_delay"]),
             burnClocks = JsonCodec.asBool(raw["burn_clocks"], false),
+            selectedScenario = selScen,
+            selectedMode = selMode,
             cmConfig = normalizeCmConfig(raw["cm_config"]),
+            parentConfig = normalizeParentConfig(raw["parent_config"]),
         )
     }
 
     fun saveSettings(settings: RuntimeSettings, persistApiKey: Boolean = true): RuntimeSettings = synchronized(lock) {
         val validUrl = validateBrainUrl(settings.apiUrl.ifBlank { defaultApiUrl() })
         val cleanKey = settings.apiKey.trim()
+        val selScen = normalizeScenarioId(settings.selectedScenario, DEFAULT_SCENARIO_ID)
+        var selMode = normalizeModelMode(settings.selectedMode, DEFAULT_MODEL_MODE)
+        if (!isModelUnlocked(selScen, selMode)) {
+            selMode = DEFAULT_MODEL_MODE
+        }
         val normalized = RuntimeSettings(
             apiUrl = validUrl,
             apiKey = cleanKey,
             turnDelay = normalizeTurnDelay(settings.turnDelay.toMap()),
             burnClocks = settings.burnClocks,
+            selectedScenario = selScen,
+            selectedMode = selMode,
             cmConfig = normalizeCmConfig(settings.cmConfig),
+            parentConfig = normalizeParentConfig(settings.parentConfig),
         )
         memoryApiKey = cleanKey
         if (persistApiKey) {
@@ -475,6 +783,39 @@ class RuntimeStore(runtimeDir: Path) {
         val cur = loadSettings()
         val merged = LinkedHashMap<String, Any?>(cur.cmConfig).apply { putAll(patch) }
         saveSettings(cur.copy(cmConfig = normalizeCmConfig(merged))).cmConfig
+    }
+
+    fun setParentConfig(
+        patch: Map<String, Any?>,
+        validTurnPrograms: Map<Int, Set<Int>>? = null,
+    ): LinkedHashMap<String, Any?> = synchronized(lock) {
+        val cur = loadSettings()
+        val merged = LinkedHashMap<String, Any?>(cur.parentConfig).apply { putAll(patch) }
+        val normalized = normalizeParentConfig(merged, validTurnPrograms = validTurnPrograms)
+        val payload = diskPayload(cur.copy(parentConfig = normalized))
+        PrivateFiles.atomicWriteUtf8(settingsFile, JsonCodec.encodePretty(payload))
+        normalized
+    }
+
+    fun setSelection(scenarioId: Any?, mode: Any? = DEFAULT_MODEL_MODE): LinkedHashMap<String, Any?> = synchronized(lock) {
+        val normScen = normalizeScenarioId(scenarioId, -1)
+        if (!isScenarioSupported(normScen)) {
+            throw IllegalArgumentException("Unsupported scenario: $scenarioId")
+        }
+        val rawMode = mode ?: DEFAULT_MODEL_MODE
+        val normMode = normalizeModelMode(rawMode, default = "")
+        if (normMode !in MODEL_MODES) {
+            throw IllegalArgumentException("Unsupported model mode: $mode")
+        }
+        if (!isModelUnlocked(normScen, normMode)) {
+            throw ModeSealedException("${modelLabel(normMode)} is sealed for ${scenarioLabel(normScen)}")
+        }
+        val cur = loadSettings()
+        val saved = saveSettings(cur.copy(selectedScenario = normScen, selectedMode = normMode))
+        linkedMapOf(
+            "scenario_id" to saved.selectedScenario,
+            "mode" to saved.selectedMode,
+        )
     }
 
     fun accountSalt(): String = synchronized(lock) {

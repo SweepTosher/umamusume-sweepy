@@ -3,6 +3,7 @@
 
 Grand masters demo out. parent farmer prob tmr  and ace maker next week.
 
+testing new architecture brb current parent farmer is just a placeholder i bodged in 2hrs lol actual one coming soon trust
 
 Just a taste of what's to come. I need to increase the speed of my race sim before this can be tuned for CMS. (Prob mid GM depends on my working hours/free time)
 

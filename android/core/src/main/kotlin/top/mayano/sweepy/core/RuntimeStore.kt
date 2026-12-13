@@ -479,13 +479,38 @@ val PARENT_FILTER_ROW_WIDTHS: List<Int> = listOf(14, 4, 2, 4, 2, 4, 4, 4, 2)
 val PARENT_FILTER_FULL_MASKS: List<Int> = PARENT_FILTER_ROW_WIDTHS.map { (1 shl it) - 1 }
 const val PARENT_SCHEDULE_TURN_MIN = 13
 const val PARENT_SCHEDULE_TURN_MAX = 72
+const val PARENT_MAX_TARGET_SKILLS = 64
+const val PARENT_MAX_EVENT_LOCKS = 256
 
 fun defaultParentConfigMap(): LinkedHashMap<String, Any?> = linkedMapOf(
     "filter_masks" to ArrayList(PARENT_FILTER_FULL_MASKS),
     "race_schedule" to LinkedHashMap<String, Int>(),
     "schedule_preset" to "none",
     "filter_preset" to "all",
+    "target_skills" to ArrayList<Int>(),
+    "event_locks" to LinkedHashMap<String, Int>(),
 )
+
+private fun normalizeEventLockKey(rawKey: Any?): String {
+    val text = (rawKey ?: "").toString().trim()
+    if (text.isEmpty()) return ""
+    val colon = text.indexOf(':')
+    if (colon >= 0) {
+        val left = text.substring(0, colon)
+        val right = text.substring(colon + 1)
+        val sid = left.toIntOrNull()
+        val oid = right.toIntOrNull()
+        if (sid != null && oid != null && sid > 0 && oid > 0 && left.all(Char::isDigit) && right.all(Char::isDigit)) {
+            return "$sid:$oid"
+        }
+        return ""
+    }
+    val sid = text.toIntOrNull()
+    if (sid != null && sid > 0 && text.all(Char::isDigit)) {
+        return sid.toString()
+    }
+    return ""
+}
 
 fun normalizeParentConfig(
     raw: Any?,
@@ -550,11 +575,43 @@ fun normalizeParentConfig(
     if (rawFp.isEmpty()) rawFp = "custom"
     if (allFull && rawFp == "custom") rawFp = "all"
 
+    val rawTs = JsonCodec.asList(src["target_skills"])
+    val targetSkills = ArrayList<Int>()
+    val seenTs = linkedSetOf<Int>()
+    if (rawTs != null) {
+        for (item in rawTs) {
+            if (item == null || item is Boolean) continue
+            val sid = JsonCodec.asLongOrNull(item)?.toInt() ?: continue
+            if (sid <= 0 || sid in seenTs) continue
+            seenTs.add(sid)
+            targetSkills.add(sid)
+            if (targetSkills.size >= PARENT_MAX_TARGET_SKILLS) break
+        }
+    }
+
+    val rawEl = JsonCodec.asMap(src["event_locks"])
+    val parsedLocks = linkedMapOf<String, Int>()
+    if (rawEl != null) {
+        for ((k, v) in rawEl) {
+            val key = normalizeEventLockKey(k)
+            if (key.isEmpty() || v == null || v is Boolean) continue
+            val ci = JsonCodec.asLongOrNull(v)?.toInt() ?: continue
+            if (ci !in 0..4) continue
+            parsedLocks[key] = ci
+        }
+    }
+    val orderedLocks = linkedMapOf<String, Int>()
+    for (k in parsedLocks.keys.sorted().take(PARENT_MAX_EVENT_LOCKS)) {
+        orderedLocks[k] = parsedLocks.getValue(k)
+    }
+
     return linkedMapOf(
         "filter_masks" to filterMasks,
         "race_schedule" to orderedSched,
         "schedule_preset" to rawSp,
         "filter_preset" to rawFp,
+        "target_skills" to targetSkills,
+        "event_locks" to orderedLocks,
     )
 }
 
@@ -562,11 +619,18 @@ fun buildParentBrainOptions(
     raw: Any?,
     validTurnPrograms: Map<Int, Set<Int>>? = null,
 ): LinkedHashMap<String, Any?> {
-    val cfg = normalizeParentConfig(raw, validTurnPrograms = validTurnPrograms)
+    val cfg = normalizeParentConfig(
+        raw,
+        validTurnPrograms = validTurnPrograms,
+    )
     @Suppress("UNCHECKED_CAST")
     val filterMasks = (cfg["filter_masks"] as? List<Int>) ?: PARENT_FILTER_FULL_MASKS
     @Suppress("UNCHECKED_CAST")
     val raceSched = (cfg["race_schedule"] as? Map<String, Int>) ?: emptyMap()
+    @Suppress("UNCHECKED_CAST")
+    val targetSkills = (cfg["target_skills"] as? List<Int>) ?: emptyList()
+    @Suppress("UNCHECKED_CAST")
+    val eventLocks = (cfg["event_locks"] as? Map<String, Int>) ?: emptyMap()
     val schedPids79 = MutableList(79) { 0 }
     for ((turnStr, pid) in raceSched) {
         val turn = turnStr.toIntOrNull() ?: continue
@@ -579,6 +643,8 @@ fun buildParentBrainOptions(
         "parent_filter_masks" to ArrayList(filterMasks),
         "parent_race_schedule" to LinkedHashMap(raceSched),
         "parent_sched_pids79" to schedPids79,
+        "parent_target_skills" to ArrayList(targetSkills),
+        "parent_event_locks" to LinkedHashMap(eventLocks),
     )
 }
 
@@ -791,7 +857,10 @@ class RuntimeStore(runtimeDir: Path) {
     ): LinkedHashMap<String, Any?> = synchronized(lock) {
         val cur = loadSettings()
         val merged = LinkedHashMap<String, Any?>(cur.parentConfig).apply { putAll(patch) }
-        val normalized = normalizeParentConfig(merged, validTurnPrograms = validTurnPrograms)
+        val normalized = normalizeParentConfig(
+            merged,
+            validTurnPrograms = validTurnPrograms,
+        )
         val payload = diskPayload(cur.copy(parentConfig = normalized))
         PrivateFiles.atomicWriteUtf8(settingsFile, JsonCodec.encodePretty(payload))
         normalized

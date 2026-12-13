@@ -285,8 +285,21 @@ class SweepyAppState:
                 merged = dict(latest)
                 merged["trained_chara_array"] = self._raw_account_data["trained_chara_array"]
                 latest = merged
+            prev_dash = self._dashboard if isinstance(self._dashboard, dict) else None
             self._raw_account_data = latest
-            self._dashboard = self.catalog.format_account_status(latest)
+            next_dash = self.catalog.format_account_status(latest)
+            if isinstance(prev_dash, dict) and isinstance(next_dash, dict):
+                prev_car = prev_dash.get("career")
+                next_car = next_dash.get("career")
+                if (
+                    isinstance(prev_car, dict)
+                    and isinstance(next_car, dict)
+                    and str(prev_car.get("card_id") or "") == str(next_car.get("card_id") or "")
+                ):
+                    for keep_k in ("aptitudes", "mandatory_turns", "race_history", "support_card_ids", "gm"):
+                        if prev_car.get(keep_k) and not next_car.get(keep_k):
+                            next_car[keep_k] = prev_car[keep_k]
+            self._dashboard = next_dash
 
     def _account_view(self, runner_snapshot: dict[str, Any]) -> dict[str, Any] | None:
         with self._lock:
@@ -306,6 +319,12 @@ class SweepyAppState:
                 live_rh = runner_snapshot.get("race_history")
                 if isinstance(live_rh, list) and live_rh:
                     updated_career["race_history"] = [dict(r) for r in live_rh]
+                live_sups = runner_snapshot.get("support_card_ids")
+                if isinstance(live_sups, list) and live_sups:
+                    updated_career["support_card_ids"] = list(live_sups)
+                live_cid = str(runner_snapshot.get("card_id") or "")
+                if live_cid and not str(updated_career.get("card_id") or ""):
+                    updated_career["card_id"] = live_cid
                 account["career"] = updated_career
         return account
 
@@ -740,7 +759,10 @@ class SweepyAppState:
         current = dict(settings.get("parent_config") or {})
         merged = {**current, **patch}
         valid_map = self.catalog.valid_parent_turn_programs() or None
-        normalized = self.config.set_parent_config(merged, valid_turn_programs=valid_map)
+        normalized = self.config.set_parent_config(
+            merged,
+            valid_turn_programs=valid_map,
+        )
         return {
             "ok": True,
             "parent_enabled": True,
@@ -898,12 +920,15 @@ class SweepyAppState:
                 )
                 if isinstance(body, dict):
                     merged_parent = dict(raw_parent or {})
-                    for pk in ("filter_masks", "race_schedule", "schedule_preset", "filter_preset"):
+                    for pk in ("filter_masks", "race_schedule", "schedule_preset", "filter_preset", "target_skills", "event_locks"):
                         if pk in body:
                             merged_parent[pk] = body[pk]
                     raw_parent = merged_parent
                 valid_map = self.catalog.valid_parent_turn_programs() or None
-                parent_options = build_parent_brain_options(raw_parent, valid_turn_programs=valid_map)
+                parent_options = build_parent_brain_options(
+                    raw_parent,
+                    valid_turn_programs=valid_map,
+                )
 
             brain = self._brain_factory(settings["api_url"], settings["api_key"])
             brain.on_key_refresh = self._save_rotated_key
@@ -1115,6 +1140,9 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                 return
             if path == "/data/parent_races.json":
                 self._send_file(app_state.public_dir / "data" / "parent_races.json")
+                return
+            if path == "/data/parent_events.json":
+                self._send_file(app_state.public_dir / "data" / "parent_events.json")
                 return
             if path in ("/sweepy2.png", "/favicon.ico"):
                 self._send_file(app_state.public_dir / "sweepy2.png")

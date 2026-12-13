@@ -19,6 +19,7 @@ const state = {
     delayTimer: null,
     disconnected: false,
     keyMask: "",
+    keyEditorOpen: false,
     historySig: "",
     pendingTempt: null,
     pendingBurn: null,
@@ -29,8 +30,10 @@ const state = {
     cmCatalog: null,
     cmConfig: null,
     parentSeq: 0,
+    parentPendingSaves: 0,
     parentCatalog: null,
     parentConfig: null,
+    parentFolio: "schedule",
     parentYearView: "classic",
     parentMinApt: 7,
     parentAptOverride: null,
@@ -38,6 +41,16 @@ const state = {
     parentModalTurn: null,
     parentModalGrade: 0,
     parentModalCompatOnly: false,
+    parentEventsCatalog: null,
+    parentEventsLoading: false,
+    parentDeckSkillsOpen: false,
+    parentEvTab: "deck",
+    parentEvSkillOnly: true,
+    parentSkillSearch: "",
+    parentSkillFocused: false,
+    parentEvSearch: "",
+    parentEvLimit: 24,
+    parentEvRenderSig: "",
     veterans: [],
     mateQuery: "",
     scenarios: [],
@@ -58,7 +71,7 @@ const state = {
 
 const TOTAL_TURNS = 78;
 const CONNECTION_LOST = "Connection lost. Reconnecting...";
-const STATUS_NO_CAREER = "No active career. Start one in-game.";
+const STATUS_NO_CAREER = "Start a career in-game to begin.";
 const STATUS_FINISHED = "Career finished. Start a new one in-game.";
 const CAREER_STATUS_MESSAGES = [STATUS_NO_CAREER, STATUS_FINISHED];
 const DEFAULT_SCENARIOS = [
@@ -609,6 +622,8 @@ function defaultParentConfig() {
         race_schedule: {},
         schedule_preset: "none",
         filter_preset: "all",
+        target_skills: [],
+        event_locks: {},
     };
 }
 
@@ -635,11 +650,38 @@ function getParentConfig(session) {
             }
         }
     }
+    const targetSkills = [];
+    const seenTs = new Set();
+    if (Array.isArray(raw.target_skills)) {
+        for (const item of raw.target_skills) {
+            const sid = Number(item);
+            if (Number.isInteger(sid) && sid > 0 && !seenTs.has(sid)) {
+                seenTs.add(sid);
+                targetSkills.push(sid);
+                if (targetSkills.length >= 64) break;
+            }
+        }
+    }
+    const eventLocks = {};
+    if (raw.event_locks && typeof raw.event_locks === "object") {
+        const parsedLocks = {};
+        for (const [k, v] of Object.entries(raw.event_locks)) {
+            const ci = Number(v);
+            if (/^\d+(:\d+)?$/.test(String(k)) && Number.isInteger(ci) && ci >= 0 && ci <= 4) {
+                parsedLocks[String(k)] = ci;
+            }
+        }
+        for (const k of Object.keys(parsedLocks).sort().slice(0, 256)) {
+            eventLocks[k] = parsedLocks[k];
+        }
+    }
     return {
         filter_masks: masks,
         race_schedule: sched,
         schedule_preset: Object.keys(sched).length ? "custom" : "none",
         filter_preset: masks.every((m, idx) => Number(m) === PARENT_FULL_MASKS[idx]) ? "all" : "custom",
+        target_skills: targetSkills,
+        event_locks: eventLocks,
     };
 }
 
@@ -708,15 +750,15 @@ function getParentMandatoryTurns(session, catalog) {
     return {};
 }
 
-function getParentRaceHistoryByTurn(session) {
+function getParentRaceHistoryByProgram(session) {
     const out = new Map();
     const career = session && session.account && session.account.career;
     const rh = (career && Array.isArray(career.race_history) && career.race_history.length)
         ? career.race_history
         : ((session && session.runner && Array.isArray(session.runner.race_history)) ? session.runner.race_history : []);
     for (const row of rh) {
-        if (row && Number(row.turn) > 0) {
-            out.set(Number(row.turn), row);
+        if (row && Number(row.turn) > 0 && Number(row.program_id) > 0) {
+            out.set(`${Number(row.turn)}:${Number(row.program_id)}`, row);
         }
     }
     return out;
@@ -804,7 +846,14 @@ function autoSelectParentRaces(maxGrade) {
 
 function summarizeParentConfig(cfg) {
     const nSched = Object.keys(cfg.race_schedule || {}).length;
-    return nSched === 0 ? "Free Train" : `${nSched} race${nSched === 1 ? "" : "s"}`;
+    const nSkills = (cfg.target_skills || []).length;
+    const nLocks = Object.keys(cfg.event_locks || {}).length;
+    const base = nSched === 0 ? "Free Train" : `${nSched} race${nSched === 1 ? "" : "s"}`;
+    const totalEv = nSkills + nLocks;
+    if (totalEv === 0) {
+        return base;
+    }
+    return `${base} · ${totalEv} lock${totalEv === 1 ? "" : "s"}`;
 }
 
 async function saveParentConfig(patch) {
@@ -814,16 +863,20 @@ async function saveParentConfig(patch) {
         ...patch,
         filter_masks: patch.filter_masks ? [...patch.filter_masks] : [...prev.filter_masks],
         race_schedule: patch.race_schedule ? { ...patch.race_schedule } : { ...prev.race_schedule },
+        target_skills: patch.target_skills ? [...patch.target_skills] : [...(prev.target_skills || [])],
+        event_locks: patch.event_locks ? { ...patch.event_locks } : { ...(prev.event_locks || {}) },
     };
     next.schedule_preset = Object.keys(next.race_schedule).length === 0 ? "none" : "custom";
     next.filter_preset = next.filter_masks.every((m, idx) => Number(m) === PARENT_FULL_MASKS[idx]) ? "all" : "custom";
     state.parentConfig = next;
+    state.parentEvRenderSig = "";
     if (state.session) {
         state.session.parent_config = next;
     }
     renderParentPanel(state.session);
     renderRunner((state.session || {}).runner);
     const seq = ++state.parentSeq;
+    state.parentPendingSaves += 1;
     try {
         const res = await api("/api/settings/parent", "POST", next);
         if (seq !== state.parentSeq) {
@@ -841,6 +894,8 @@ async function saveParentConfig(patch) {
         if (seq === state.parentSeq) {
             setStatus(`Parent config failed: ${error.message}`, "error");
         }
+    } finally {
+        state.parentPendingSaves = Math.max(0, state.parentPendingSaves - 1);
     }
 }
 
@@ -911,7 +966,7 @@ function renderParentTurnModal(session) {
             { id: 400, label: "OP" },
         ]) {
             const active = Number(state.parentModalGrade) === gi.id;
-            const btn = make("button", `btn cm-pill ${active ? "btn-brass" : "btn-quiet"}`, gi.label);
+            const btn = make("button", `ink-opt${active ? " is-selected" : ""}`, gi.label);
             btn.type = "button";
             btn.setAttribute("aria-pressed", String(active));
             btn.addEventListener("click", () => {
@@ -988,17 +1043,15 @@ function renderParentTurnModal(session) {
             img.loading = "lazy";
             thumb.append(img);
         } else {
-            thumb.append(make("span", "parent-slot-fallback", r.name));
+            thumb.append(make("span", "parent-banner-fallback", r.name));
         }
         card.append(thumb);
 
         const body = make("div", "parent-pick-body");
         const top = make("div", "parent-pick-top");
-        const gImg = document.createElement("img");
-        gImg.className = "parent-pick-grade";
-        gImg.src = parentGradeIcon(r.grade);
-        gImg.alt = r.grade_label || "OP";
-        top.append(gImg);
+        const gNum = Number(r.grade || 400);
+        const gCls = gNum === 100 ? "is-g1" : (gNum === 200 ? "is-g2" : (gNum === 300 ? "is-g3" : ""));
+        top.append(make("span", `parent-grade-seal ${gCls}`.trim(), r.grade_label || "OP"));
         top.append(make("span", "parent-pick-name", r.name));
         body.append(top);
 
@@ -1059,7 +1112,7 @@ function renderParentPanel(session) {
     const apts = getEffectiveParentAptitudes(session);
     const minApt = Number(state.parentMinApt || 7);
     const mandatoryTurns = getParentMandatoryTurns(session, catalog);
-    const raceHistory = getParentRaceHistoryByTurn(session);
+    const raceHistory = getParentRaceHistoryByProgram(session);
     const career = session && session.account && session.account.career;
     const curTurn = Number((career && career.turn) || (session && session.runner && session.runner.turn) || 0);
 
@@ -1128,6 +1181,7 @@ function renderParentPanel(session) {
     const aptBar = $("parent-apt-bar");
     if (aptBar) {
         aptBar.innerHTML = "";
+        const wireApts = getLiveWireAptitudes(session);
 
         const cycleApt = (kind, idx) => {
             const cur = getEffectiveParentAptitudes(state.session);
@@ -1139,10 +1193,14 @@ function renderParentPanel(session) {
             renderParentPanel(state.session);
         };
 
+        aptBar.append(make("span", "label parent-apt-label", "Aptitudes"));
+
         const addChip = (label, val, kind, idx) => {
-            const chip = make("button", "parent-apt-chip");
+            const baseArr = wireApts ? (kind === "ground" ? wireApts.ground : wireApts.distance) : null;
+            const isOver = Boolean(apts.source === "override" && baseArr && baseArr[idx] !== val);
+            const chip = make("button", `parent-apt-chip${isOver ? " is-override" : ""}`);
             chip.type = "button";
-            chip.title = `${label}: ${APT_GRADES[val] || "?"}`;
+            chip.title = `${label}: ${APT_GRADES[val] || "?"} (click to cycle)`;
             chip.append(make("span", "", label));
             chip.append(make("span", `parent-apt-grade ${parentAptTone(val)}`.trim(), APT_GRADES[val] || "~"));
             chip.addEventListener("click", () => cycleApt(kind, idx));
@@ -1177,7 +1235,7 @@ function renderParentPanel(session) {
             { id: 5, label: "C+" },
         ]) {
             const active = minApt === item.id;
-            const btn = make("button", `btn cm-pill ${active ? "btn-brass" : "btn-quiet"}`, item.label);
+            const btn = make("button", `ink-opt${active ? " is-selected" : ""}`, item.label);
             btn.type = "button";
             btn.setAttribute("aria-pressed", String(active));
             btn.addEventListener("click", () => {
@@ -1249,7 +1307,8 @@ function renderParentPanel(session) {
                     if (q && !`${activeRace.name} ${activeRace.track || ""} ${activeRace.distance}m ${activeRace.grade_label}`.toLowerCase().includes(q)) {
                         continue;
                     }
-                    items.push({ turn: t, tKey, schedInfo, goalInfo, activeRace, histRow: raceHistory.get(t) || null });
+                    const histRow = raceHistory.get(`${t}:${activeRace.program_id}`) || null;
+                    items.push({ turn: t, tKey, schedInfo, goalInfo, activeRace, histRow });
                 }
                 if (items.length === 0) continue;
                 renderedAny = true;
@@ -1333,8 +1392,9 @@ function renderParentPanel(session) {
                 const goalInfo = mandatoryTurns[tKey] || null;
                 const schedPid = Number(sched[tKey] || 0);
                 const schedInfo = schedPid > 0 ? lookup.get(`${tKey}:${schedPid}`) : null;
-                const histRow = raceHistory.get(t) || null;
+                const histRow = raceHistory.get(`${t}:${schedPid || goalInfo?.program_id}`) || null;
                 const isPast = curTurn > 1 && t < curTurn;
+                const isCur = curTurn > 0 && t === curTurn;
                 if (!hasVolRaces && !goalInfo && !schedInfo) {
                     continue;
                 }
@@ -1346,10 +1406,10 @@ function renderParentPanel(session) {
                     isSearchHit = tRow.races.some((r) => `${r.name} ${r.track} ${r.distance}m ${r.grade_label}`.toLowerCase().includes(q));
                 }
 
-                const cell = make("div", `parent-turn-cell${schedInfo ? " has-race" : ""}`);
+                const cell = make("div", `parent-turn-cell${schedInfo ? " has-race" : ""}${isCur ? " is-current" : ""}`);
                 const btn = make(
                     "button",
-                    `parent-turn-btn${isPast ? " is-past" : ""}${schedInfo ? " has-race" : ""}${isGoal ? " is-goal" : ""}${streakTurns.has(t) && schedInfo ? " is-streak" : ""}${isSearchHit ? " is-search-hit" : ""}`
+                    `parent-turn-btn${isPast ? " is-past" : ""}${isCur ? " is-current" : ""}${schedInfo ? " has-race" : ""}${isGoal ? " is-goal" : ""}${streakTurns.has(t) && schedInfo ? " is-streak" : ""}${isSearchHit ? " is-search-hit" : ""}`
                 );
                 btn.type = "button";
                 btn.disabled = isGoal;
@@ -1362,7 +1422,7 @@ function renderParentPanel(session) {
                     const rid = Number(activeRace.race_id);
                     const sc = raceAptGrades(activeRace, apts);
                     const surfTxt = Number(activeRace.ground) === 2 ? "Dirt" : "Turf";
-                    btn.title = `T${t} ${parentFullTurnLabel(t)} — ${activeRace.name} (${activeRace.grade_label} ${activeRace.distance}m ${surfTxt})`;
+                    btn.title = `T${t} ${parentFullTurnLabel(t)} · ${activeRace.name} (${activeRace.grade_label} ${activeRace.distance}m ${surfTxt})`;
 
                     if (bannerSet.size === 0 || bannerSet.has(rid)) {
                         const img = document.createElement("img");
@@ -1370,6 +1430,8 @@ function renderParentPanel(session) {
                         img.alt = activeRace.name;
                         img.loading = "lazy";
                         btn.append(img);
+                    } else {
+                        btn.append(make("span", "parent-banner-fallback", activeRace.name || activeRace.grade_label || "RACE"));
                     }
 
                     const tagText = isGoal
@@ -1393,9 +1455,12 @@ function renderParentPanel(session) {
                         });
                     }
                 } else {
-                    btn.title = `T${t} ${parentFullTurnLabel(t)} — Pick voluntary race`;
+                    btn.title = `T${t} ${parentFullTurnLabel(t)} · Pick voluntary race`;
                     btn.append(make("span", "parent-turn-plus", "+"));
                     btn.addEventListener("click", () => openParentTurnModal(t));
+                    if (isCur) {
+                        foot.append(make("span", "parent-turn-tag is-now", "NOW"));
+                    }
                 }
 
                 cell.append(btn);
@@ -1439,86 +1504,769 @@ function renderParentPanel(session) {
     const rowsHost = $("parent-filter-rows");
     if (rowsHost) {
         rowsHost.innerHTML = "";
-        const layoutGroups = [
-            [4, 1, 3],       // Surface, Distance, Running Style
-            [5, 6, 7],       // Season, Weather, Ground Condition
-            [8, 2],          // Rotation, Basis Distance
-            [0],             // Track (single clean row)
-        ];
+        const orderedIndices = [4, 1, 3, 5, 6, 7, 8, 2, 0];
 
-        for (const groupIndices of layoutGroups) {
-            const grp = make("div", "parent-filter-row-group");
-            for (const rIdx of groupIndices) {
-                const row = rowByIdx.get(rIdx);
-                if (!row) {
-                    continue;
+        for (const rIdx of orderedIndices) {
+            const row = rowByIdx.get(rIdx);
+            if (!row) {
+                continue;
+            }
+            const width = Number(row.width || PARENT_ROW_WIDTHS[rIdx] || 1);
+            const full = (1 << width) - 1;
+            const curMask = Number(cfg.filter_masks[rIdx] || full);
+            const isAll = curMask === full;
+            const opts = Array.isArray(row.options) ? row.options : [];
+
+            const rowEl = make("div", `parent-filter-row${rIdx === 0 ? " is-wide" : ""}`);
+            rowEl.append(make("span", "label", row.label || row.key));
+
+            const optsEl = make("div", "parent-filter-opts");
+
+            const anyBtn = make("button", `ink-opt is-any${isAll ? " is-selected" : ""}`, "Any");
+            anyBtn.type = "button";
+            anyBtn.disabled = running;
+            anyBtn.setAttribute("aria-pressed", String(isAll));
+            anyBtn.addEventListener("click", () => {
+                if (running || isAll) {
+                    return;
                 }
-                const width = Number(row.width || PARENT_ROW_WIDTHS[rIdx] || 1);
-                const full = (1 << width) - 1;
-                const curMask = Number(cfg.filter_masks[rIdx] || full);
-                const isAll = curMask === full;
-                const opts = Array.isArray(row.options) ? row.options : [];
+                const nextMasks = [...cfg.filter_masks];
+                nextMasks[rIdx] = full;
+                saveParentConfig({ filter_masks: nextMasks });
+            });
+            optsEl.append(anyBtn);
 
-                const field = make("div", `parent-filter-field${rIdx === 0 ? " is-wide" : ""}`);
-                field.append(make("span", "label", row.label || row.key));
-
-                const pills = make("div", `cm-pills parent-filter-pills${rIdx === 0 ? " is-tracks" : ""}`);
-
-                const anyBtn = make("button", `btn cm-pill ${isAll ? "btn-brass" : "btn-quiet"}`, "Any");
-                anyBtn.type = "button";
-                anyBtn.disabled = running;
-                anyBtn.setAttribute("aria-pressed", String(isAll));
-                anyBtn.addEventListener("click", () => {
-                    if (running || isAll) {
+            for (const opt of opts) {
+                const bit = 1 << Number(opt.bit);
+                const on = !isAll && (curMask & bit) !== 0;
+                const btn = make("button", `ink-opt${on ? " is-selected" : ""}`, opt.label);
+                btn.type = "button";
+                btn.disabled = running;
+                btn.setAttribute("aria-pressed", String(on));
+                btn.addEventListener("click", () => {
+                    if (running) {
                         return;
                     }
                     const nextMasks = [...cfg.filter_masks];
-                    nextMasks[rIdx] = full;
+                    let nm;
+                    if (isAll) {
+                        nm = bit;
+                    } else if (on) {
+                        nm = curMask & ~bit;
+                        if (nm === 0) {
+                            nm = full;
+                        }
+                    } else {
+                        nm = curMask | bit;
+                        if (nm === full) {
+                            nm = full;
+                        }
+                    }
+                    nextMasks[rIdx] = nm;
                     saveParentConfig({ filter_masks: nextMasks });
                 });
-                pills.append(anyBtn);
-
-                for (const opt of opts) {
-                    const bit = 1 << Number(opt.bit);
-                    const on = !isAll && (curMask & bit) !== 0;
-                    const btn = make("button", `btn cm-pill ${on ? "btn-brass" : "btn-quiet"}`, opt.label);
-                    btn.type = "button";
-                    btn.disabled = running;
-                    btn.setAttribute("aria-pressed", String(on));
-                    btn.addEventListener("click", () => {
-                        if (running) {
-                            return;
-                        }
-                        const nextMasks = [...cfg.filter_masks];
-                        let nm;
-                        if (isAll) {
-                            nm = bit;
-                        } else if (on) {
-                            nm = curMask & ~bit;
-                            if (nm === 0) {
-                                nm = full;
-                            }
-                        } else {
-                            nm = curMask | bit;
-                            if (nm === full) {
-                                nm = full;
-                            }
-                        }
-                        nextMasks[rIdx] = nm;
-                        saveParentConfig({ filter_masks: nextMasks });
-                    });
-                    pills.append(btn);
-                }
-
-                field.append(pills);
-                grp.append(field);
+                optsEl.append(btn);
             }
-            rowsHost.append(grp);
+
+            rowEl.append(optsEl);
+            rowsHost.append(rowEl);
         }
     }
 
+    const folioTabsHost = $("parent-folio-tabs");
+    const nEvActive = (cfg.target_skills || []).length + Object.keys(cfg.event_locks || {}).length;
+    if (folioTabsHost) {
+        folioTabsHost.innerHTML = "";
+        const folios = [
+            {
+                id: "schedule",
+                roman: "I",
+                label: "Race Schedule",
+                meta: schedKeys.length > 0 ? String(schedKeys.length) : "Free",
+            },
+            {
+                id: "filters",
+                roman: "II",
+                label: "Skill Filters",
+                meta: narrowedRows > 0 ? String(narrowedRows) : "All",
+            },
+            {
+                id: "events",
+                roman: "III",
+                label: "Event Choices",
+                meta: nEvActive > 0 ? String(nEvActive) : "Bot",
+            },
+        ];
+        for (const f of folios) {
+            const isAct = state.parentFolio === f.id;
+            const tab = make("button", `parent-folio-tab${isAct ? " is-active" : ""}`);
+            tab.type = "button";
+            tab.setAttribute("role", "tab");
+            tab.setAttribute("aria-selected", String(isAct));
+            tab.append(make("span", "parent-folio-roman", f.roman));
+            tab.append(make("span", "parent-folio-label", f.label));
+            tab.append(make("span", "parent-folio-meta", f.meta));
+            tab.addEventListener("click", () => {
+                if (state.parentFolio === f.id) return;
+                state.parentFolio = f.id;
+                state.parentEvRenderSig = "";
+                renderParentPanel(state.session);
+            });
+            folioTabsHost.append(tab);
+        }
+    }
+
+    const fSched = $("parent-folio-schedule");
+    const fFilt = $("parent-folio-filters");
+    const fEv = $("parent-events-block");
+    if (fSched) fSched.hidden = state.parentFolio !== "schedule";
+    if (fFilt) fFilt.hidden = state.parentFolio !== "filters";
+    if (fEv) fEv.hidden = state.parentFolio !== "events";
+
     if (state.parentModalTurn) {
         renderParentTurnModal(session);
+    }
+
+    if (state.parentFolio === "events") {
+        renderParentEventsBlock(session, cfg, running);
+    } else if (nEvActive > 0 && !state.parentEventsCatalog) {
+        ensureParentEventsCatalog();
+    }
+}
+
+async function ensureParentEventsCatalog() {
+    if (state.parentEventsCatalog || state.parentEventsLoading) {
+        return;
+    }
+    state.parentEventsLoading = true;
+    try {
+        const res = await fetch("/data/parent_events.json", { cache: "no-store" });
+        if (res.ok) {
+            const data = await res.json();
+            if (data && typeof data === "object" && data.events) {
+                state.parentEventsCatalog = data;
+                state.parentEvRenderSig = "";
+                if (state.session) {
+                    renderParentPanel(state.session);
+                }
+            }
+        }
+    } catch (_e) {
+    } finally {
+        state.parentEventsLoading = false;
+    }
+}
+
+function parentEventSkillMatches(skillsMap, targetSid, grantedSid) {
+    const ts = Number(targetSid || 0);
+    const gs = Number(grantedSid || 0);
+    if (ts <= 0 || gs <= 0) return false;
+    if (ts === gs) return true;
+    const tm = skillsMap[String(ts)];
+    if (!tm || Number(tm.r || 1) !== 1 || Number(tm.g || 0) <= 0) return false;
+    const gm = skillsMap[String(gs)];
+    if (!gm) return false;
+    return Number(gm.g || 0) === Number(tm.g || 0) && Number(gm.r || 1) === 2;
+}
+
+function cmpScoreTuple(a, b) {
+    for (let i = 0; i < a.length; i += 1) {
+        if (a[i] !== b[i]) return a[i] - b[i];
+    }
+    return 0;
+}
+
+function resolveParentEventLockClient(evCatalog, ev, evKey, targetSkills, eventLocks) {
+    if (!ev || !Array.isArray(ev.ch) || ev.ch.length < 2) {
+        return null;
+    }
+    const baseKey = String(ev.sid || evKey);
+    if (eventLocks && typeof eventLocks === "object") {
+        const pinned = Object.prototype.hasOwnProperty.call(eventLocks, evKey)
+            ? Number(eventLocks[evKey])
+            : (Object.prototype.hasOwnProperty.call(eventLocks, baseKey) ? Number(eventLocks[baseKey]) : -1);
+        if (Number.isInteger(pinned) && pinned >= 0 && pinned < ev.ch.length) {
+            return { idx: pinned, tier: "event", label: `Choice ${pinned + 1}` };
+        }
+    }
+    const skillsMap = (evCatalog && evCatalog.skills) || {};
+    if (!Array.isArray(targetSkills) || !targetSkills.length) {
+        return null;
+    }
+    const choices = ev.ch;
+    const downList = Array.isArray(ev.down) ? ev.down : [];
+    const hasAnyCe = choices.some((c) => c && Number(c.ce || 0) > 0);
+    const isPalUnlock = Boolean(ev.pal_unlock);
+    let candidates = choices.map((_c, idx) => idx);
+    let topLabel = "";
+
+    for (const rawTs of targetSkills) {
+        const tSid = Number(rawTs || 0);
+        const tMeta = skillsMap[String(tSid)];
+        if (!tMeta) continue;
+        const tName = String(tMeta.n || `Skill ${tSid}`);
+        const tGid = Number(tMeta.g || 0);
+        const tRar = Number(tMeta.r || 1);
+
+        const downMatches = hasAnyCe && downList.some((d) => Array.isArray(d) && d.length >= 1 && parentEventSkillMatches(skillsMap, tSid, d[0]));
+        const scored = [];
+        for (const ci of candidates) {
+            const ch = choices[ci];
+            if (!ch) continue;
+            const ce = Number(ch.ce || 0);
+            const negPen = Number(ch.neg || 0) > 0 ? -1 : 0;
+            const skRows = Array.isArray(ch.sk) ? ch.sk : [];
+            const fgRows = Array.isArray(ch.fg) ? ch.fg : [];
+            const matchedRows = [];
+            for (const row of skRows) {
+                if (!Array.isArray(row) || row.length < 3) continue;
+                const gsid = Number(row[0] || 0);
+                if (!parentEventSkillMatches(skillsMap, tSid, gsid)) continue;
+                const guar = Number(row[1] || 0) > 0 ? 1 : 0;
+                const lv = Number(row[2] || 0);
+                const gRar = Number((skillsMap[String(gsid)] || {}).r || 1);
+                matchedRows.push([guar, gRar === 2 ? 1 : 0, lv]);
+            }
+            const fgHit = tRar === 1 && tGid > 0 && fgRows.some((g) => Number(g) === tGid);
+            if (matchedRows.length || fgHit) {
+                if (isPalUnlock && downMatches && ce === 2) continue;
+                const bestGuar = (fgHit || matchedRows.some((r) => r[0] === 1)) ? 1 : 0;
+                const tierRows = matchedRows.some((r) => r[0] === bestGuar)
+                    ? matchedRows.filter((r) => r[0] === bestGuar)
+                    : matchedRows;
+                const bestGold = tierRows.reduce((m, r) => Math.max(m, r[1]), 0);
+                const bestLv = tierRows.reduce((m, r) => Math.max(m, r[2]), 0);
+                scored.push([ci, [2, bestGuar, bestGold, bestLv, negPen]]);
+            } else if (downMatches) {
+                const survTier = 2 - ce;
+                if (survTier > 0) {
+                    scored.push([ci, [1, survTier, 0, 0, negPen]]);
+                }
+            }
+        }
+        if (!scored.length) continue;
+        let topRank = scored[0][1];
+        for (const [, sc] of scored) {
+            if (cmpScoreTuple(sc, topRank) > 0) topRank = sc;
+        }
+        const winners = scored.filter(([, sc]) => cmpScoreTuple(sc, topRank) === 0).map(([ci]) => ci);
+        if (winners.length < candidates.length) {
+            candidates = winners;
+            if (!topLabel) {
+                topLabel = `${tName}${topRank[0] === 1 ? " (chain)" : ""}`;
+            }
+            if (candidates.length === 1) break;
+        }
+    }
+    if (!candidates.length || candidates.length >= choices.length) {
+        return null;
+    }
+    if (candidates.length === 1) {
+        return { idx: candidates[0], allowed: candidates, tier: "skill", label: topLabel || "Target skill" };
+    }
+    return { idx: -1, allowed: candidates, tier: "skill", label: `${topLabel || "Target"} · Safe` };
+}
+
+function getActiveDeckInfo(session) {
+    const career = session && session.account && session.account.career;
+    const runner = session && session.runner;
+    const cardId = String((career && career.card_id) || (runner && runner.card_id) || "");
+    const rawSups = (career && Array.isArray(career.support_card_ids) && career.support_card_ids.length)
+        ? career.support_card_ids
+        : ((runner && Array.isArray(runner.support_card_ids)) ? runner.support_card_ids : []);
+    const supportIds = rawSups.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0);
+    return { cardId, supportIds };
+}
+
+function collectDeckEventRecords(evCatalog, deck) {
+    const out = [];
+    const seen = new Set();
+    const lookupEv = (k) => (evCatalog.overrides && evCatalog.overrides[k]) || (evCatalog.events && evCatalog.events[k]) || null;
+
+    for (const scid of deck.supportIds) {
+        const sup = evCatalog.supports && evCatalog.supports[String(scid)];
+        if (!sup || !Array.isArray(sup.ev)) continue;
+        for (const evKey of sup.ev) {
+            const ev = lookupEv(evKey);
+            if (!ev || seen.has(evKey)) continue;
+            seen.add(evKey);
+            const stepTag = ev.sec === "chain" && ev.step > 0 ? ` · Chain ${ev.step}` : (ev.sec === "date" && ev.step > 0 ? ` · Date ${ev.step}` : "");
+            out.push({ key: evKey, ev, ownerLabel: `${sup.n}${stepTag}`, group: "deck" });
+        }
+    }
+    if (deck.cardId) {
+        const tr = evCatalog.trainees && evCatalog.trainees[deck.cardId];
+        if (tr && Array.isArray(tr.ev)) {
+            for (const evKey of tr.ev) {
+                const ev = lookupEv(evKey);
+                if (!ev || seen.has(evKey)) continue;
+                seen.add(evKey);
+                out.push({ key: evKey, ev, ownerLabel: tr.n, group: "deck" });
+            }
+        }
+    }
+    const leg = evCatalog.events && evCatalog.events["400005105"];
+    if (leg && !seen.has("400005105")) {
+        out.push({ key: "400005105", ev: leg, ownerLabel: "Grand Masters · T78", group: "scenario" });
+    }
+    return out;
+}
+
+function eventHasPositiveSkill(ev) {
+    if (!ev || !Array.isArray(ev.ch)) return false;
+    if (ev.ch.some((c) => c && Array.isArray(c.sk) && c.sk.length > 0)) return true;
+    if (Array.isArray(ev.down) && ev.down.length > 0) return true;
+    return false;
+}
+
+function ownerLabelForEvent(evCatalog, evKey, ev, deck) {
+    if (!ev) return "";
+    if (ev.kind === "scenario") return "Grand Masters · T78";
+    const stepTag = ev.sec === "chain" && ev.step > 0 ? ` · Chain ${ev.step}` : (ev.sec === "date" && ev.step > 0 ? ` · Date ${ev.step}` : "");
+    if (evKey.includes(":")) {
+        const oid = evKey.split(":")[1];
+        const o = (evCatalog.supports && evCatalog.supports[oid]) || (evCatalog.trainees && evCatalog.trainees[oid]);
+        if (o && o.n) return `${o.n}${stepTag}`;
+    }
+    const owners = Array.isArray(ev.owners) ? ev.owners : [];
+    if (owners.length) {
+        const deckSet = new Set([
+            ...((deck && Array.isArray(deck.supportIds)) ? deck.supportIds.map(String) : []),
+            ...(deck && deck.cardId ? [String(deck.cardId)] : []),
+        ]);
+        const preferredId = owners.map(String).find((id) => deckSet.has(id)) || String(owners[0]);
+        const o = ev.kind === "support"
+            ? (evCatalog.supports && evCatalog.supports[preferredId])
+            : (evCatalog.trainees && evCatalog.trainees[preferredId]);
+        if (o && o.n) {
+            const extra = owners.length > 1 && !deckSet.has(preferredId) ? ` (+${owners.length - 1})` : "";
+            return `${o.n}${extra}${stepTag}`;
+        }
+    }
+    return ev.kind === "support" ? "Support" : "Trainee";
+}
+
+function renderParentEventsBlock(session, cfg, running) {
+    const block = $("parent-events-block");
+    if (!block) return;
+    if (!state.parentEventsCatalog) {
+        ensureParentEventsCatalog();
+        const list = $("parent-event-list");
+        if (list && !list.childElementCount) {
+            list.innerHTML = "";
+            list.append(make("div", "parent-pick-empty", "Loading event catalog..."));
+        }
+        return;
+    }
+
+    const evCatalog = state.parentEventsCatalog;
+    const skillsMap = evCatalog.skills || {};
+    const targetSkills = cfg.target_skills || [];
+    const eventLocks = cfg.event_locks || {};
+    const deck = getActiveDeckInfo(session);
+    const hasDeck = deck.supportIds.length > 0 || Boolean(deck.cardId);
+
+    const sig = JSON.stringify({
+        ts: targetSkills,
+        el: eventLocks,
+        deck,
+        tab: state.parentEvTab,
+        so: state.parentEvSkillOnly,
+        sq: state.parentSkillSearch,
+        sf: state.parentSkillFocused,
+        eq: state.parentEvSearch,
+        dkOpen: state.parentDeckSkillsOpen,
+        lim: state.parentEvLimit,
+        running,
+    });
+    if (sig === state.parentEvRenderSig) {
+        return;
+    }
+    state.parentEvRenderSig = sig;
+
+    const nSkills = targetSkills.length;
+    const nLocks = Object.keys(eventLocks).length;
+    const statsEl = $("parent-ev-stats");
+    if (statsEl) {
+        const bits = [];
+        if (nSkills > 0) bits.push(`${nSkills} skill${nSkills === 1 ? "" : "s"}`);
+        if (nLocks > 0) bits.push(`${nLocks} pinned`);
+        statsEl.textContent = bits.join(" · ");
+    }
+    const clearBtn = $("parent-ev-clear-btn");
+    if (clearBtn) {
+        clearBtn.disabled = running || (nSkills === 0 && nLocks === 0);
+    }
+
+    const deckRecords = collectDeckEventRecords(evCatalog, deck);
+    const scopedKeys = new Map();
+    for (const rec of deckRecords) {
+        if (rec.ev.kind !== "support" || rec.key.includes(":")) continue;
+        const owner = deck.supportIds.find(id => (rec.ev.owners || []).includes(Number(id)));
+        const scoped = `${rec.key}:${owner}`;
+        if (owner && Object.prototype.hasOwnProperty.call(eventLocks, scoped)) {
+            scopedKeys.set(rec.key, scoped);
+            rec.key = scoped;
+        }
+    }
+    const deckSkillIds = new Set();
+    for (const rec of deckRecords) {
+        for (const ch of rec.ev.ch || []) {
+            for (const row of ch.sk || []) {
+                if (Array.isArray(row) && row[0]) deckSkillIds.add(Number(row[0]));
+            }
+        }
+        for (const d of rec.ev.down || []) {
+            if (Array.isArray(d) && d[0]) deckSkillIds.add(Number(d[0]));
+        }
+    }
+
+    const suggestHost = $("parent-skill-suggest");
+    const sq = String(state.parentSkillSearch || "").trim().toLowerCase();
+    if (suggestHost) {
+        suggestHost.innerHTML = "";
+        if (sq || state.parentSkillFocused) {
+            const targetSet = new Set(targetSkills);
+            const matches = [];
+            for (const [sidStr, meta] of Object.entries(skillsMap)) {
+                const sid = Number(sidStr);
+                if (targetSet.has(sid)) continue;
+                const nm = String(meta.n || "");
+                if (sq && !nm.toLowerCase().includes(sq)) continue;
+                const inDeck = deckSkillIds.has(sid) ? 1 : 0;
+                matches.push({ sid, nm, r: Number(meta.r || 1), inDeck });
+            }
+            matches.sort((a, b) => (b.inDeck - a.inDeck) || (b.r - a.r) || a.nm.localeCompare(b.nm));
+            const top = matches.slice(0, sq ? 18 : 10);
+            if (top.length) {
+                suggestHost.hidden = false;
+                for (const m of top) {
+                    const btn = make("button", `parent-ev-skill-btn${m.r === 2 ? " is-gold" : ""}`);
+                    btn.type = "button";
+                    btn.disabled = running;
+                    btn.append(make("span", "", m.nm));
+                    if (m.inDeck) {
+                        btn.append(make("span", "parent-ev-tag", "Deck"));
+                    }
+                    btn.addEventListener("mousedown", (e) => e.preventDefault());
+                    btn.addEventListener("click", () => {
+                        if (running) return;
+                        state.parentSkillSearch = "";
+                        const inp = $("parent-skill-search");
+                        if (inp) {
+                            inp.value = "";
+                            inp.blur();
+                        }
+                        saveParentConfig({ target_skills: [...targetSkills, m.sid] });
+                    });
+                    suggestHost.append(btn);
+                }
+            } else {
+                suggestHost.hidden = true;
+            }
+        } else {
+            suggestHost.hidden = true;
+        }
+    }
+
+    const tsHost = $("parent-target-skills-list");
+    if (tsHost) {
+        tsHost.innerHTML = "";
+        for (let idx = 0; idx < targetSkills.length; idx += 1) {
+            const sid = targetSkills[idx];
+            const meta = skillsMap[String(sid)] || { n: `Skill ${sid}`, r: 1 };
+            const chip = make("div", `parent-skill-chip${Number(meta.r || 1) === 2 ? " is-gold" : ""}`);
+            chip.append(make("span", "parent-skill-rank", String(idx + 1)));
+            chip.append(make("span", "parent-skill-name", String(meta.n || sid)));
+            if (targetSkills.length > 1) {
+                const upBtn = make("button", "parent-chip-act", "↑");
+                upBtn.type = "button";
+                upBtn.disabled = running || idx === 0;
+                upBtn.setAttribute("aria-label", "Move up");
+                upBtn.addEventListener("click", () => {
+                    if (running || idx === 0) return;
+                    const next = [...targetSkills];
+                    [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                    saveParentConfig({ target_skills: next });
+                });
+                const dnBtn = make("button", "parent-chip-act", "↓");
+                dnBtn.type = "button";
+                dnBtn.disabled = running || idx === targetSkills.length - 1;
+                dnBtn.setAttribute("aria-label", "Move down");
+                dnBtn.addEventListener("click", () => {
+                    if (running || idx === targetSkills.length - 1) return;
+                    const next = [...targetSkills];
+                    [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+                    saveParentConfig({ target_skills: next });
+                });
+                chip.append(upBtn, dnBtn);
+            }
+            const rmBtn = make("button", "parent-chip-act is-rm", "×");
+            rmBtn.type = "button";
+            rmBtn.disabled = running;
+            rmBtn.setAttribute("aria-label", `Remove ${meta.n}`);
+            rmBtn.addEventListener("click", () => {
+                if (running) return;
+                saveParentConfig({ target_skills: targetSkills.filter((x) => x !== sid) });
+            });
+            chip.append(rmBtn);
+            tsHost.append(chip);
+        }
+    }
+
+    const deckToggleWrap = $("parent-deck-skills-toggle-wrap");
+    const deckToggleBtn = $("parent-deck-skills-toggle");
+    const deckSkillsWrap = $("parent-deck-skills-wrap");
+    const deckSkillsList = $("parent-deck-skills-list");
+    if (deckSkillsWrap && deckSkillsList) {
+        deckSkillsList.innerHTML = "";
+        const targetSet = new Set(targetSkills);
+        const availDeckSkills = [...deckSkillIds]
+            .filter((sid) => !targetSet.has(sid) && skillsMap[String(sid)])
+            .map((sid) => ({ sid, n: String(skillsMap[String(sid)].n || ""), r: Number(skillsMap[String(sid)].r || 1) }))
+            .sort((a, b) => (b.r - a.r) || a.n.localeCompare(b.n));
+        if (hasDeck && availDeckSkills.length) {
+            if (deckToggleWrap) deckToggleWrap.hidden = false;
+            if (deckToggleBtn) {
+                deckToggleBtn.textContent = state.parentDeckSkillsOpen
+                    ? `Hide deck skills (${availDeckSkills.length})`
+                    : `From deck (${availDeckSkills.length})`;
+                deckToggleBtn.setAttribute("aria-expanded", String(state.parentDeckSkillsOpen));
+            }
+            deckSkillsWrap.hidden = !state.parentDeckSkillsOpen;
+            if (state.parentDeckSkillsOpen) {
+                for (const item of availDeckSkills) {
+                    const btn = make("button", `parent-ev-skill-btn${item.r === 2 ? " is-gold" : ""}`, `+ ${item.n}`);
+                    btn.type = "button";
+                    btn.disabled = running;
+                    btn.addEventListener("click", () => {
+                        if (running) return;
+                        saveParentConfig({ target_skills: [...targetSkills, item.sid] });
+                    });
+                    deckSkillsList.append(btn);
+                }
+            }
+        } else {
+            if (deckToggleWrap) deckToggleWrap.hidden = true;
+            deckSkillsWrap.hidden = true;
+        }
+    }
+
+    const activeTab = (!hasDeck && state.parentEvTab === "deck" && !state.parentEvSearch)
+        ? (nLocks > 0 || nSkills > 0 ? "locked" : "all")
+        : state.parentEvTab;
+
+    const allEventsLookup = (k) => {
+        if (evCatalog.overrides?.[k]) return evCatalog.overrides[k];
+        const [sid, owner] = k.split(":");
+        const ev = evCatalog.events?.[sid];
+        if (owner && !ev?.owners?.includes(Number(owner))) return null;
+        return ev;
+    };
+    const ovSids = new Set(Object.keys(evCatalog.overrides || {}).map((k) => k.split(":")[0]));
+
+    const deckKeySet = new Set(deckRecords.map((r) => r.key));
+    const lockedRecords = [];
+    const seenLocked = new Set();
+    for (const evKey of Object.keys(eventLocks)) {
+        const ev = allEventsLookup(evKey);
+        if (!ev || seenLocked.has(evKey)) continue;
+        seenLocked.add(evKey);
+        lockedRecords.push({
+            key: evKey,
+            ev,
+            ownerLabel: ownerLabelForEvent(evCatalog, evKey, ev, deck),
+            prio: deckKeySet.has(evKey) ? 0 : 1,
+        });
+    }
+    if (targetSkills.length) {
+        for (const rec of deckRecords) {
+            if (seenLocked.has(rec.key)) continue;
+            const res = resolveParentEventLockClient(evCatalog, rec.ev, rec.key, targetSkills, eventLocks);
+            if (res && res.tier === "skill") {
+                seenLocked.add(rec.key);
+                lockedRecords.push({ key: rec.key, ev: rec.ev, ownerLabel: rec.ownerLabel, prio: 2 });
+            }
+        }
+        const scanPool = [];
+        for (const [k, ev] of Object.entries(evCatalog.overrides || {})) scanPool.push([k, ev]);
+        for (const [k, ev] of Object.entries(evCatalog.events || {})) {
+            if (ovSids.has(k)) continue;
+            scanPool.push([scopedKeys.get(k) || k, ev]);
+        }
+        for (const [evKey, ev] of scanPool) {
+            if (seenLocked.has(evKey)) continue;
+            const res = resolveParentEventLockClient(evCatalog, ev, evKey, targetSkills, eventLocks);
+            if (res && res.tier === "skill") {
+                seenLocked.add(evKey);
+                lockedRecords.push({
+                    key: evKey,
+                    ev,
+                    ownerLabel: ownerLabelForEvent(evCatalog, evKey, ev, deck),
+                    prio: 3,
+                });
+            }
+        }
+    }
+    lockedRecords.sort((a, b) => a.prio - b.prio);
+
+    const tabsHost = $("parent-ev-tabs");
+    if (tabsHost) {
+        tabsHost.innerHTML = "";
+        const tabs = [
+            { id: "deck", label: "Deck", count: hasDeck ? deckRecords.length : 0 },
+            { id: "locked", label: "Active", count: lockedRecords.length },
+            { id: "all", label: "All", count: 0 },
+        ];
+        for (const t of tabs) {
+            const isAct = activeTab === t.id;
+            const btn = make("button", `folio-tab${isAct ? " is-active" : ""}`);
+            btn.type = "button";
+            btn.setAttribute("role", "tab");
+            btn.setAttribute("aria-selected", String(isAct));
+            btn.append(make("span", "folio-name", t.label));
+            if (t.count > 0) {
+                btn.append(make("span", "parent-tab-num", String(t.count)));
+            }
+            btn.addEventListener("click", () => {
+                state.parentEvTab = t.id;
+                state.parentEvLimit = 24;
+                renderParentPanel(state.session);
+            });
+            tabsHost.append(btn);
+        }
+    }
+
+    if ($("parent-ev-skill-only-btn")) {
+        setToggle("parent-ev-skill-only-btn", Boolean(state.parentEvSkillOnly));
+    }
+
+    const eq = String(state.parentEvSearch || "").trim().toLowerCase();
+    let rows = [];
+    if (activeTab === "deck") {
+        rows = deckRecords;
+    } else if (activeTab === "locked") {
+        rows = lockedRecords;
+    } else {
+        const pool = [];
+        for (const [k, ev] of Object.entries(evCatalog.overrides || {})) {
+            pool.push({ key: k, ev, ownerLabel: ownerLabelForEvent(evCatalog, k, ev, deck) });
+        }
+        for (const [k, ev] of Object.entries(evCatalog.events || {})) {
+            if (ovSids.has(k)) continue;
+            const key = scopedKeys.get(k) || k;
+            pool.push({ key, ev, ownerLabel: ownerLabelForEvent(evCatalog, key, ev, deck) });
+        }
+        rows = pool;
+    }
+
+    const filtered = rows.filter((rec) => {
+        const ev = rec.ev;
+        const isPinned = Object.prototype.hasOwnProperty.call(eventLocks, rec.key) ||
+            Object.prototype.hasOwnProperty.call(eventLocks, String(ev.sid));
+        if (state.parentEvSkillOnly && activeTab !== "locked" && !isPinned && !eventHasPositiveSkill(ev)) {
+            return false;
+        }
+        if (eq) {
+            const hay = `${ev.title || ""} ${rec.ownerLabel || ""} ${(ev.ch || []).map((c) => c.s || "").join(" ")}`.toLowerCase();
+            if (!hay.includes(eq)) return false;
+        }
+        return true;
+    });
+
+    const limit = eq ? Math.max(40, state.parentEvLimit) : state.parentEvLimit;
+    const listHost = $("parent-event-list");
+    if (listHost) {
+        listHost.innerHTML = "";
+        if (!filtered.length) {
+            const emptyMsg = activeTab === "deck" && !hasDeck
+                ? "No active career deck."
+                : (activeTab === "locked" ? "No active locks." : "No matching events.");
+            listHost.append(make("div", "parent-pick-empty", emptyMsg));
+            return;
+        }
+        const visible = filtered.slice(0, limit);
+        for (const rec of visible) {
+            const ev = rec.ev;
+            const resolved = resolveParentEventLockClient(evCatalog, ev, rec.key, targetSkills, eventLocks);
+            const hasExactPin = Object.prototype.hasOwnProperty.call(eventLocks, rec.key);
+            const hasBasePin = !hasExactPin && Object.prototype.hasOwnProperty.call(eventLocks, String(ev.sid));
+            const hasManual = hasExactPin || hasBasePin;
+            const manualIdx = hasExactPin
+                ? Number(eventLocks[rec.key])
+                : (hasBasePin ? Number(eventLocks[String(ev.sid)]) : -1);
+
+            const rowEl = make("div", `parent-ev-row${hasManual ? " is-pinned" : (resolved ? " is-auto" : "")}`);
+            const headEl = make("div", "parent-ev-row-head");
+            const titlesEl = make("div", "parent-ev-titles");
+            titlesEl.append(make("span", "parent-ev-owner", rec.ownerLabel));
+            titlesEl.append(make("span", "parent-ev-title", String(ev.title || `Event ${ev.sid}`)));
+            headEl.append(titlesEl);
+            if (hasManual) {
+                headEl.append(make("span", "parent-ev-badge is-pinned", `Pinned · C${manualIdx + 1}`));
+            } else if (resolved && resolved.tier === "skill") {
+                headEl.append(make("span", "parent-ev-badge is-auto", resolved.label));
+            }
+            rowEl.append(headEl);
+
+            const choicesEl = make("div", "parent-ev-choices");
+            const botBtn = make("button", `parent-ev-ch-btn parent-ev-bot-btn${!hasManual && !resolved ? " is-active" : ""}`, "Bot");
+            botBtn.type = "button";
+            botBtn.disabled = running || !hasManual;
+            botBtn.title = hasManual
+                ? "Unpin and let Bot decide"
+                : (resolved ? "Controlled by Target Skill" : "Bot chooses automatically");
+            botBtn.addEventListener("click", () => {
+                if (running || !hasManual) return;
+                const nextLocks = { ...eventLocks };
+                if (hasExactPin) delete nextLocks[rec.key];
+                else if (hasBasePin) delete nextLocks[String(ev.sid)];
+                saveParentConfig({ event_locks: nextLocks });
+            });
+            choicesEl.append(botBtn);
+
+            for (let ci = 0; ci < (ev.ch || []).length; ci += 1) {
+                const ch = ev.ch[ci];
+                const isPinCh = hasManual && manualIdx === ci;
+                const isAutoCh = !hasManual && resolved && (
+                    resolved.idx === ci || (Array.isArray(resolved.allowed) && resolved.allowed.includes(ci))
+                );
+                const cls = `parent-ev-ch-btn${isPinCh ? " is-pinned" : (isAutoCh ? " is-auto-pick" : "")}`;
+                const chBtn = make("button", cls);
+                chBtn.type = "button";
+                chBtn.disabled = running;
+                chBtn.title = isPinCh ? "Click to unpin" : `Pin Choice ${ci + 1}`;
+                chBtn.setAttribute("aria-pressed", String(isPinCh));
+                chBtn.append(make("span", "parent-ev-ch-num", String(ci + 1)));
+                chBtn.append(make("span", "parent-ev-ch-text", String(ch.s || `Choice ${ci + 1}`)));
+                chBtn.addEventListener("click", () => {
+                    if (running) return;
+                    const nextLocks = { ...eventLocks };
+                    if (isPinCh) {
+                        if (hasExactPin) delete nextLocks[rec.key];
+                        else if (hasBasePin) delete nextLocks[String(ev.sid)];
+                    } else {
+                        nextLocks[rec.key] = ci;
+                    }
+                    saveParentConfig({ event_locks: nextLocks });
+                });
+                choicesEl.append(chBtn);
+            }
+            rowEl.append(choicesEl);
+            listHost.append(rowEl);
+        }
+        if (filtered.length > visible.length) {
+            const foot = make("div", "parent-ev-more-row");
+            foot.append(make("span", "parent-ev-count-note", `Showing ${visible.length} of ${filtered.length}`));
+            const moreBtn = make("button", "ink-action-btn", "Show more");
+            moreBtn.type = "button";
+            moreBtn.addEventListener("click", () => {
+                state.parentEvLimit += 36;
+                renderParentPanel(state.session);
+            });
+            foot.append(moreBtn);
+            listHost.append(foot);
+        }
     }
 }
 
@@ -2010,12 +2758,12 @@ function computePortraitMetrics(img) {
 
 function targetShowcaseRem() {
     if (window.innerWidth <= 960) {
-        return 13.8;
+        return 14.4;
     }
     const rows = Math.max(0, Number(state.historyCount || 0));
-    const bannerDrop = state.hasBanner ? 2.1 : 0;
-    const base = rows === 0 ? 17.8 : Math.max(14.4, 17.5 - Math.min(rows, 5) * 0.65);
-    return Math.max(13.6, base - bannerDrop);
+    const bannerDrop = state.hasBanner ? 2.0 : 0;
+    const base = rows === 0 ? 19.0 : Math.max(15.6, 18.8 - Math.min(rows, 5) * 0.52);
+    return Math.max(14.8, base - bannerDrop);
 }
 
 function fitPortraitToStage() {
@@ -2056,7 +2804,7 @@ function fitPortraitToStage() {
 
     if (desktop) {
         const subRatio = upperPx / Math.max(bhPx * displayFrac, 1);
-        const colRem = Math.max(10.8, Math.min(16.6, hRem * subRatio * 1.06 + 1.05));
+        const colRem = Math.max(12.2, Math.min(17.4, hRem * subRatio * 1.12 + 1.35));
         showcase.style.setProperty("--folio-col", `${colRem.toFixed(2)}rem`);
     }
 
@@ -2199,11 +2947,13 @@ function syncScenarioArt(scenarioId) {
     const runnerTurn = Number(pick(runner.turn, 0));
     const turn = careerInView ? Math.max(runnerTurn, Number(career.turn || 0)) : 0;
 
-    setFolioText("folio-kicker", "Active Trainee");
+    setFolioText("folio-kicker", careerInView ? "Active Trainee" : "Standby Familiar");
     setFolioText("folio-chara-name", displayName);
     if (careerInView) {
         const prefix = variant ? `${variant} · ` : "";
-        setFolioText("folio-chara-sub", `${prefix}${scenLabel} · Turn ${turn} / ${TOTAL_TURNS}`);
+        const dateTag = turn > 72 ? "Finals" : (turn > 0 ? parentFullTurnLabel(turn) : "");
+        const datePrefix = dateTag ? `${dateTag} · ` : "";
+        setFolioText("folio-chara-sub", `${prefix}${datePrefix}${scenLabel}`);
     } else {
         setFolioText("folio-chara-sub", `${scenLabel} · ${standbyRole}`);
     }
@@ -2355,6 +3105,9 @@ function selectScenario(scenarioId) {
     renderRunner((state.session || {}).runner);
     updateCareerStatusLine(state.session);
     persistModeSelection(state.selectedScenario, state.selectedMode);
+    if (window.SweepyArt && typeof window.SweepyArt.triggerFlare === "function") {
+        window.SweepyArt.triggerFlare(0.5, 0.14);
+    }
 }
 
 function selectModel(modeId) {
@@ -2395,7 +3148,7 @@ function updateCareerStatusLine(session) {
     if (activeScen !== Number(state.selectedScenario)) {
         const meta = getScenarioMeta(activeScen, session);
         const chapName = meta ? `${meta.roman} · ${meta.label}` : `Scenario ${activeScen}`;
-        setStatus(`Active career is in ${chapName} — switch to that chapter to resume.`, "error");
+        setStatus(`Active career is in ${chapName}. Switch to that chapter to resume.`, "error");
         return;
     }
     const statusNode = $("exec-status-line");
@@ -2444,6 +3197,17 @@ function renderKeyStatus(session) {
         badge.textContent = !hasKey ? "NO KEY" : online ? "ONLINE" : "OFFLINE";
         badge.className = `runner-state ${hasKey && online ? "is-running" : "is-idle"}`;
     }
+    const showEditor = !hasKey || !online || state.keyEditorOpen;
+    const editor = $("keybar-editor");
+    if (editor) {
+        editor.hidden = !showEditor;
+    }
+    const toggleBtn = $("key-toggle-btn");
+    if (toggleBtn) {
+        toggleBtn.hidden = !(hasKey && online);
+        toggleBtn.setAttribute("aria-expanded", String(showEditor));
+        toggleBtn.textContent = showEditor ? "Hide key" : "Key";
+    }
     const feedback = $("key-feedback");
     const staleUnreachable = Boolean(feedback && feedback.textContent.trim() === "Unreachable.");
     if (hasKey && !online) {
@@ -2464,7 +3228,8 @@ function renderCareer(session) {
     const nameNode = $("career-name");
     if (nameNode) {
         const fallbackName = career.scenario_label ? `${career.scenario_label} CAREER` : "ACTIVE CAREER";
-        nameNode.textContent = career.active ? String(career.name || fallbackName).toUpperCase() : "NO ACTIVE CAREER";
+        const label = career.active ? String(career.name || fallbackName).toUpperCase() : "No Active Career";
+        nameNode.textContent = label;
         nameNode.classList.toggle("is-placeholder", career.active !== true);
     }
 }
@@ -2576,7 +3341,11 @@ function renderRunner(runner) {
     const turn = $("hud-turn-val");
     if (turn) {
         const displayTurn = runnerTurn > 0 ? runnerTurn : idleCareerTurn;
-        turn.textContent = displayTurn > 0 ? `${displayTurn} / ${TOTAL_TURNS}` : `~ / ${TOTAL_TURNS}`;
+        turn.innerHTML = "";
+        const curSpan = make("span", "turn-cur", displayTurn > 0 ? String(displayTurn) : "~");
+        const sepSpan = make("span", "turn-sep", " / ");
+        const maxSpan = make("span", "turn-max", String(TOTAL_TURNS));
+        turn.append(curSpan, sepSpan, maxSpan);
     }
     const stats = runner.stats || {};
     const hpText = $("hud-hp-text");
@@ -2610,7 +3379,23 @@ function renderRunner(runner) {
     for (const [key, field] of Object.entries(mapping)) {
         const node = $(`stat-val-${key}`);
         if (node) {
-            node.textContent = shown(pick(stats[field], 0));
+            const rawVal = pick(stats[field], 0);
+            if (!hasData) {
+                node.textContent = "~";
+            } else if (key === "fans" || key === "sp") {
+                const num = Number(rawVal);
+                node.textContent = Number.isFinite(num) ? num.toLocaleString("en-US") : String(rawVal);
+            } else {
+                node.textContent = String(rawVal);
+            }
+        }
+        const barNode = $(`stat-bar-${key}`);
+        if (barNode) {
+            const num = hasData ? Math.max(0, Number(pick(stats[field], 0)) || 0) : 0;
+            const pct = Math.min(100, (num / 1200) * 100);
+            barNode.style.setProperty("--stat-pct", `${pct.toFixed(1)}%`);
+            barNode.classList.toggle("is-tier1", num >= 600 && num < 1100);
+            barNode.classList.toggle("is-tier2", num >= 1100);
         }
     }
     const tokens = runner.tokens || {};
@@ -2921,8 +3706,12 @@ function renderHistory(history) {
     ]);
     for (const entry of history) {
         const row = document.createElement("tr");
+        const kindStr = String(pick(entry.kind, ""));
+        if (kindStr) {
+            row.dataset.kind = kindStr.toLowerCase();
+        }
         row.append(make("td", "col-turn", pick(entry.turn, "")));
-        row.append(make("td", "col-kind", pick(entry.kind, "")));
+        row.append(make("td", "col-kind", kindStr));
         const action = pick(lessonLabels.get(entry.kind), pick(entry.action, ""));
         row.append(make("td", "col-action", action));
         body.append(row);
@@ -3269,7 +4058,7 @@ async function pollCredentials() {
         }
         if (String(res.status || "").toLowerCase() === "expired") {
             resetCredentialsUi();
-            showAuthError("Sign-in session expired — enter your credentials again.");
+            showAuthError("Sign-in session expired. Enter your credentials again.");
             return;
         }
         if (res.had_remote_interaction === true) {
@@ -3467,6 +4256,9 @@ async function startCareer() {
     if (!activeCareerMatchesSelection(state.session)) {
         return;
     }
+    if (window.SweepyArt && typeof window.SweepyArt.triggerFlare === "function") {
+        window.SweepyArt.triggerFlare(0.24, 0.34);
+    }
     try {
         const payload = {
             scenario_id: Number(state.selectedScenario),
@@ -3484,6 +4276,7 @@ async function startCareer() {
             state.session.runner = response.runner;
         }
         renderGrimoireNav(state.session);
+        renderParentPanel(state.session);
         renderRunner(response.runner);
         startRunnerPolling();
     } catch (error) {
@@ -3497,6 +4290,7 @@ async function stopCareer() {
         const response = await api("/api/career/runner/stop", "POST", {});
         if (state.session) {
             state.session.runner = response.runner;
+            renderParentPanel(state.session);
         }
         renderRunner(response.runner);
     } catch (error) {
@@ -3621,7 +4415,7 @@ function applySession(session) {
     if (session.cm_config && state.pendingCmMode === null) {
         state.cmConfig = session.cm_config;
     }
-    if (session.parent_config) {
+    if (session.parent_config && state.parentPendingSaves === 0) {
         state.parentConfig = session.parent_config;
     }
     if (state.pendingTempt !== null && session.turn_delay) {
@@ -3725,6 +4519,12 @@ function startRunnerPolling() {
                 state.session.account = response.account || state.session.account;
                 renderAccountStrip(state.session);
                 renderCareer(state.session);
+                if (state.selectedMode === "parent_farmer" &&
+                    (runner.turn !== response.runner.turn ||
+                     runner.race_history?.length !== response.runner.race_history?.length ||
+                     runner.support_card_ids?.length !== response.runner.support_card_ids?.length)) {
+                    renderParentPanel(state.session);
+                }
             }
         } catch (_e) {
             markDisconnected();
@@ -3777,8 +4577,16 @@ function bindStatic() {
     $("burn-clocks-btn").addEventListener("mousedown", suppressPointerFocus);
     $("tempt-fate-btn").addEventListener("click", toggleTemptFate);
     $("burn-clocks-btn").addEventListener("click", toggleBurnClocks);
-    if ($("cm-mode-btn")) {
-        $("cm-mode-btn").addEventListener("click", toggleCmMode);
+    const keyToggleBtn = $("key-toggle-btn");
+    if (keyToggleBtn) {
+        keyToggleBtn.addEventListener("click", () => {
+            state.keyEditorOpen = !state.keyEditorOpen;
+            renderKeyStatus(state.session);
+            if (state.keyEditorOpen) {
+                const inp = $("key-input");
+                if (inp) inp.focus();
+            }
+        });
     }
 
     $("cm-preset-select").addEventListener("change", (event) => {
@@ -3909,6 +4717,51 @@ function bindStatic() {
             renderParentPanel(state.session);
         });
     }
+    const parentSkillSearch = $("parent-skill-search");
+    if (parentSkillSearch) {
+        parentSkillSearch.addEventListener("input", (event) => {
+            state.parentSkillSearch = event.target.value || "";
+            renderParentPanel(state.session);
+        });
+        parentSkillSearch.addEventListener("focus", () => {
+            state.parentSkillFocused = true;
+            renderParentPanel(state.session);
+        });
+        parentSkillSearch.addEventListener("blur", (event) => {
+            state.parentSkillFocused = false;
+            if (event.relatedTarget?.closest("button")) return;
+            renderParentPanel(state.session);
+        });
+    }
+    const parentDeckToggle = $("parent-deck-skills-toggle");
+    if (parentDeckToggle) {
+        parentDeckToggle.addEventListener("click", () => {
+            state.parentDeckSkillsOpen = !state.parentDeckSkillsOpen;
+            renderParentPanel(state.session);
+        });
+    }
+    const parentEvSearch = $("parent-event-search");
+    if (parentEvSearch) {
+        parentEvSearch.addEventListener("input", (event) => {
+            state.parentEvSearch = event.target.value || "";
+            state.parentEvLimit = 24;
+            renderParentPanel(state.session);
+        });
+    }
+    const parentEvSkillOnly = $("parent-ev-skill-only-btn");
+    if (parentEvSkillOnly) {
+        parentEvSkillOnly.addEventListener("mousedown", suppressPointerFocus);
+        parentEvSkillOnly.addEventListener("click", () => {
+            state.parentEvSkillOnly = !state.parentEvSkillOnly;
+            renderParentPanel(state.session);
+        });
+    }
+    const parentEvClear = $("parent-ev-clear-btn");
+    if (parentEvClear) {
+        parentEvClear.addEventListener("click", () => {
+            saveParentConfig({ target_skills: [], event_locks: {} });
+        });
+    }
     const parentModalBackdrop = $("parent-turn-modal");
     if (parentModalBackdrop) {
         parentModalBackdrop.addEventListener("click", (event) => {
@@ -4015,7 +4868,7 @@ async function init() {
         markDisconnected();
         showAuthError(`Session load failed: ${error.message}`);
     } finally {
-        const remaining = 2500 - (Date.now() - startedAt);
+        const remaining = 350 - (Date.now() - startedAt);
         if (remaining > 0) {
             await new Promise((resolve) => setTimeout(resolve, remaining));
         }

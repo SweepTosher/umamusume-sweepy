@@ -112,6 +112,7 @@ class LocalHttpServerTest {
                     "/sweepy-gl.webp",
                     "/data/portrait_manifest.json",
                     "/data/parent_races.json",
+                    "/data/parent_events.json",
                     "/assets/parent/icons/grade_5.webp",
                     "/assets/parent/races/1001.webp",
                     "/fonts/cinzel-latin.woff2",
@@ -1186,5 +1187,35 @@ class LocalHttpServerTest {
         assertEquals(true, seenOptions[0]["parent_mode"])
         assertEquals(listOf(1L, 2L, 1L, 1L, 1L, 1L, 1L, 1L, 1L), JsonCodec.asList(seenOptions[0]["parent_filter_masks"])!!.map { JsonCodec.asLong(it) })
         assertEquals(163L, JsonCodec.asLong(JsonCodec.asMap(seenOptions[0]["parent_race_schedule"])!!["31"]))
+    }
+
+    @Test
+    fun parentEventConfigNormalizationAndForwardingParityMatchesPython() {
+        val rawLocks = linkedMapOf<String, Any?>()
+        for (i in 300 downTo 1) rawLocks[(830000000 + i).toString()] = i % 3
+        rawLocks["bad_key"] = 0
+        rawLocks["830017001"] = 9
+        val cfg = normalizeParentConfig(
+            mapOf(
+                "target_skills" to listOf(201601, 200462, 201601, -5, true),
+                "event_locks" to rawLocks,
+            )
+        )
+        assertEquals(listOf(201601, 200462), cfg["target_skills"])
+        @Suppress("UNCHECKED_CAST")
+        val locks = cfg["event_locks"] as Map<String, Int>
+        assertEquals(256, locks.size)
+        assertEquals(locks.keys.sorted(), locks.keys.toList())
+        assertEquals(false, locks.containsKey("bad_key"))
+        assertEquals(false, locks.containsKey("830017001"))
+
+        val brainOpts = buildParentBrainOptions(
+            mapOf(
+                "target_skills" to listOf(201601, 200462),
+                "event_locks" to mapOf("830080001:30080" to 1, "400005105" to 1),
+            )
+        )
+        assertEquals(listOf(201601, 200462), brainOpts["parent_target_skills"])
+        assertEquals(mapOf("400005105" to 1, "830080001:30080" to 1), brainOpts["parent_event_locks"])
     }
 }

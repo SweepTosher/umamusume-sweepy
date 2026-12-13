@@ -79,6 +79,10 @@ class CareerRunner(
     private var telemetryTokens = defaultTokens()
     private var telemetrySongs = defaultSongs()
     private var telemetryGm = defaultGm()
+    private var telemetryAptitudes: LinkedHashMap<String, Any?>? = null
+    private var telemetryRaceHistory = mutableListOf<LinkedHashMap<String, Int>>()
+    private var telemetryCardId: String = ""
+    private var telemetrySupportCardIds = mutableListOf<Int>()
 
     private data class SquareBoardSig(
         val turn: Int,
@@ -181,6 +185,10 @@ class CareerRunner(
                 "gm_race_wins" to JsonCodec.asInt(telemetryGm["gm_race_wins"], 0),
                 "gm_race_total" to JsonCodec.asInt(telemetryGm["gm_race_total"], 0),
             ),
+            "aptitudes" to telemetryAptitudes?.let { LinkedHashMap(it) },
+            "race_history" to telemetryRaceHistory.map { LinkedHashMap(it) },
+            "card_id" to telemetryCardId,
+            "support_card_ids" to telemetrySupportCardIds.toList(),
             "api_calls" to apiCalls,
             "clocks_used" to clocksUsed,
             "trainings_failed" to trainingsFailed,
@@ -228,7 +236,7 @@ class CareerRunner(
         if (brain.apiKey.trim().isEmpty()) {
             throw BrainApiException("Brain API key is required to run a career")
         }
-        val resolvedMode = resolveModeArg(mode, cmOptions)
+        val resolvedMode = resolveModeArg(mode, cmOptions, parentOptions)
         val expectedScen = validateRequestedSelection(scenarioId, resolvedMode)
         val latch: CountDownLatch
         lock.withLock {
@@ -286,7 +294,7 @@ class CareerRunner(
         if (brain.apiKey.trim().isEmpty()) {
             throw BrainApiException("Brain API key is required to run a career")
         }
-        val resolvedMode = resolveModeArg(mode, cmOptions)
+        val resolvedMode = resolveModeArg(mode, cmOptions, parentOptions)
         val expectedScen = validateRequestedSelection(scenarioId, resolvedMode)
         val latch = CountDownLatch(1)
         lock.withLock {
@@ -317,9 +325,16 @@ class CareerRunner(
         return snapshot()
     }
 
-    private fun resolveModeArg(mode: String?, cmOptions: Map<String, Any?>?): String {
+    private fun resolveModeArg(
+        mode: String?,
+        cmOptions: Map<String, Any?>?,
+        parentOptions: Map<String, Any?>? = null,
+    ): String {
         if (!mode.isNullOrBlank()) {
             return normalizeModelMode(mode, DEFAULT_MODEL_MODE)
+        }
+        if (parentOptions != null && JsonCodec.asBool(parentOptions["parent_mode"], false)) {
+            return "parent_farmer"
         }
         if (cmOptions != null && JsonCodec.asBool(cmOptions["cm_mode"], false)) {
             return "ace_factory"
@@ -393,6 +408,10 @@ class CareerRunner(
         telemetryTokens = defaultTokens()
         telemetrySongs = defaultSongs()
         telemetryGm = defaultGm()
+        telemetryAptitudes = null
+        telemetryRaceHistory.clear()
+        telemetryCardId = ""
+        telemetrySupportCardIds.clear()
     }
 
     private fun checkStop() {
@@ -597,6 +616,24 @@ class CareerRunner(
                 }
                 telemetryTurn = turnVal
                 telemetryPlayingState = JsonCodec.asInt(chara["playing_state"], 0)
+                val cidInt = JsonCodec.asInt(chara["card_id"], 0)
+                if (cidInt > 0) telemetryCardId = cidInt.toString()
+                val rawSups = JsonCodec.asList(chara["support_card_array"])
+                if (!rawSups.isNullOrEmpty()) {
+                    val supPairs = mutableListOf<Pair<Int, Int>>()
+                    rawSups.forEachIndexed { idxS, item ->
+                        val row = JsonCodec.asMap(item)
+                        if (row != null) {
+                            val scid = JsonCodec.asInt(row["support_card_id"], 0)
+                            val pos = JsonCodec.asInt(row["position"], idxS + 1)
+                            if (scid > 0) supPairs.add(pos to scid)
+                        }
+                    }
+                    supPairs.sortBy { it.first }
+                    if (supPairs.isNotEmpty()) {
+                        telemetrySupportCardIds = supPairs.map { it.second }.toMutableList()
+                    }
+                }
                 telemetryStats = linkedMapOf(
                     "hp" to JsonCodec.asInt(chara["vital"], 0),
                     "max_hp" to JsonCodec.asInt(chara["max_vital"], 100),
@@ -609,6 +646,45 @@ class CareerRunner(
                     "sp" to JsonCodec.asInt(chara["skill_point"], 0),
                     "fans" to JsonCodec.asInt(chara["fans"], 0),
                 )
+                if (chara["proper_ground_turf"] != null || chara["proper_distance_short"] != null) {
+                    telemetryAptitudes = linkedMapOf(
+                        "ground" to listOf(
+                            JsonCodec.asInt(chara["proper_ground_turf"], 1),
+                            JsonCodec.asInt(chara["proper_ground_dirt"], 1),
+                        ),
+                        "distance" to listOf(
+                            JsonCodec.asInt(chara["proper_distance_short"], 1),
+                            JsonCodec.asInt(chara["proper_distance_mile"], 1),
+                            JsonCodec.asInt(chara["proper_distance_middle"], 1),
+                            JsonCodec.asInt(chara["proper_distance_long"], 1),
+                        ),
+                        "style" to listOf(
+                            JsonCodec.asInt(chara["proper_running_style_nige"], 1),
+                            JsonCodec.asInt(chara["proper_running_style_senko"], 1),
+                            JsonCodec.asInt(chara["proper_running_style_sashi"], 1),
+                            JsonCodec.asInt(chara["proper_running_style_oikomi"], 1),
+                        ),
+                        "source" to "wire",
+                    )
+                }
+            }
+            val rawRh = JsonCodec.asList(state["race_history"])
+            if (rawRh != null) {
+                val rhList = mutableListOf<LinkedHashMap<String, Int>>()
+                for (item in rawRh) {
+                    val row = JsonCodec.asMap(item) ?: continue
+                    val tR = JsonCodec.asInt(row["turn"], 0)
+                    if (tR > 0) {
+                        rhList.add(
+                            linkedMapOf(
+                                "turn" to tR,
+                                "program_id" to JsonCodec.asInt(row["program_id"], 0),
+                                "result_rank" to JsonCodec.asInt(row["result_rank"], 0),
+                            )
+                        )
+                    }
+                }
+                telemetryRaceHistory = rhList
             }
             if (live != null) {
                 val perf = JsonCodec.asMap(live["live_performance_info"])
@@ -763,8 +839,9 @@ class CareerRunner(
             val eventId = strictPositiveInt(ev["event_id"])
                 ?: throw IllegalStateException("Queued event has no usable event_id: ${ev["event_id"]}")
             val storyId = nonNegativeIntOrNull(ev["story_id"])
+            val storyInt = storyId ?: 0
             val choices = eventChoices(ev)
-            if (choices.size > 1 || eventId == LEGACY_EVENT_ID || storyId == LEGACY_STORY_ID) {
+            if (choices.size > 1 || eventId == LEGACY_EVENT_ID || storyInt == LEGACY_STORY_ID) {
                 return true
             }
             val turn = JsonCodec.asInt(JsonCodec.asMap(state["chara_info"])?.get("turn"), 1)
@@ -779,7 +856,7 @@ class CareerRunner(
                 ),
             )
             mergeCareerState(state, unwrapEnvelope(res))
-            if (storyId != null && storyId > 0) pendingDrainedStories.add(storyId)
+            if (storyInt > 0) pendingDrainedStories.add(storyInt)
             updateTelemetry(state)
         }
         throw IllegalStateException("64 undrained single-choice events in a row")

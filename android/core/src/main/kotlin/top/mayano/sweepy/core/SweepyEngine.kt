@@ -138,8 +138,23 @@ class SweepyEngine(
             if (existingVets != null && latest["trained_chara_array"] == null) {
                 latest["trained_chara_array"] = existingVets
             }
+            val prevDash = dashboard
             rawAccountData = latest
-            dashboard = catalog.formatAccountStatus(latest)
+            val nextDash = catalog.formatAccountStatus(latest)
+            val prevCar = JsonCodec.asMap(prevDash?.get("career"))
+            val nextCar = JsonCodec.asMutableMap(nextDash["career"])
+            if (
+                prevCar != null &&
+                nextCar != null &&
+                (prevCar["card_id"] ?: "").toString() == (nextCar["card_id"] ?: "").toString()
+            ) {
+                for (keepK in listOf("aptitudes", "mandatory_turns", "race_history", "support_card_ids", "gm")) {
+                    if (prevCar[keepK] != null && nextCar[keepK] == null) {
+                        nextCar[keepK] = JsonCodec.deepCopy(prevCar[keepK])
+                    }
+                }
+            }
+            dashboard = nextDash
         }
     }
 
@@ -150,9 +165,27 @@ class SweepyEngine(
         }
         if (!logged || dash == null) return null
         val career = JsonCodec.asMutableMap(dash["career"])
-        val liveTurn = JsonCodec.asInt(runnerSnap["turn"], 0)
-        if (career != null && liveTurn > JsonCodec.asInt(career["turn"], 0)) {
-            career["turn"] = liveTurn
+        if (career != null) {
+            val liveTurn = JsonCodec.asInt(runnerSnap["turn"], 0)
+            if (liveTurn > JsonCodec.asInt(career["turn"], 0)) {
+                career["turn"] = liveTurn
+            }
+            val liveApts = JsonCodec.asMap(runnerSnap["aptitudes"])
+            if (liveApts != null) {
+                career["aptitudes"] = LinkedHashMap(liveApts)
+            }
+            val liveRh = JsonCodec.asList(runnerSnap["race_history"])
+            if (!liveRh.isNullOrEmpty()) {
+                career["race_history"] = liveRh.mapNotNull { JsonCodec.asMap(it)?.let { m -> LinkedHashMap(m) } }
+            }
+            val liveSups = JsonCodec.asList(runnerSnap["support_card_ids"])
+            if (!liveSups.isNullOrEmpty()) {
+                career["support_card_ids"] = liveSups.mapNotNull { JsonCodec.asLongOrNull(it)?.toInt() }
+            }
+            val liveCid = (runnerSnap["card_id"] ?: "").toString()
+            if (liveCid.isNotEmpty() && (career["card_id"] ?: "").toString().isEmpty()) {
+                career["card_id"] = liveCid
+            }
             dash["career"] = career
         }
         return dash as? LinkedHashMap<String, Any?>
@@ -236,7 +269,10 @@ class SweepyEngine(
         if (!cmEnabled) cmCfg["cm_mode"] = false
         val parentEnabled = anyParentFarmerUnlocked()
         val validParentMap = catalog.validParentTurnPrograms().ifEmpty { null }
-        val parentCfg = normalizeParentConfig(settings.parentConfig, validTurnPrograms = validParentMap)
+        val parentCfg = normalizeParentConfig(
+            settings.parentConfig,
+            validTurnPrograms = validParentMap,
+        )
         var selScen = normalizeScenarioId(settings.selectedScenario, DEFAULT_SCENARIO_ID)
         var selMode = normalizeModelMode(settings.selectedMode, DEFAULT_MODEL_MODE)
         if (!isModelUnlocked(selScen, selMode)) {
@@ -555,7 +591,10 @@ class SweepyEngine(
         }
         val patch = JsonCodec.asMap(body["parent_config"]) ?: body
         val validMap = catalog.validParentTurnPrograms().ifEmpty { null }
-        val normalized = store.setParentConfig(patch, validTurnPrograms = validMap)
+        val normalized = store.setParentConfig(
+            patch,
+            validTurnPrograms = validMap,
+        )
         return linkedMapOf(
             "ok" to true,
             "parent_enabled" to true,
@@ -650,11 +689,14 @@ class SweepyEngine(
         }
         val parentOptions = if (reqMode == "parent_farmer" && isModelUnlocked(activeScen, "parent_farmer")) {
             val rawParent = LinkedHashMap(JsonCodec.asMap(body["parent_config"]) ?: settings.parentConfig)
-            for (pk in listOf("filter_masks", "race_schedule", "schedule_preset", "filter_preset")) {
+            for (pk in listOf("filter_masks", "race_schedule", "schedule_preset", "filter_preset", "target_skills", "event_locks")) {
                 if (body.containsKey(pk)) rawParent[pk] = body[pk]
             }
             val validMap = catalog.validParentTurnPrograms().ifEmpty { null }
-            buildParentBrainOptions(rawParent, validTurnPrograms = validMap)
+            buildParentBrainOptions(
+                rawParent,
+                validTurnPrograms = validMap,
+            )
         } else {
             null
         }
@@ -874,6 +916,7 @@ class LocalHttpServer(
                 path == "/sweepy-gl.webp" -> "sweepy-gl.webp" to "image/webp"
                 path == "/data/portrait_manifest.json" -> "data/portrait_manifest.json" to "application/json; charset=utf-8"
                 path == "/data/parent_races.json" -> "data/parent_races.json" to "application/json; charset=utf-8"
+                path == "/data/parent_events.json" -> "data/parent_events.json" to "application/json; charset=utf-8"
                 path == "/sweepy2.png" || path == "/favicon.ico" -> "sweepy2.png" to "image/png"
                 path.startsWith("/assets/parent/races/") -> {
                     val fname = path.substring(21)

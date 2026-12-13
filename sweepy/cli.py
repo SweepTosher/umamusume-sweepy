@@ -191,10 +191,16 @@ def _run_headless_once_cli(config: RuntimeConfig, args: argparse.Namespace | Non
                         parent_cfg["race_schedule"] = dict(preset.get("schedule") or {})
                         parent_cfg["schedule_preset"] = p_slug
                         break
-            parent_options = build_parent_brain_options(parent_cfg, valid_turn_programs=valid_map)
+            parent_options = build_parent_brain_options(
+                parent_cfg,
+                valid_turn_programs=valid_map,
+            )
         if req_scen is not None and not is_model_unlocked(req_scen, req_mode):
             raise ModeSealedError(f"{model_label(req_mode)} is sealed for {scenario_label(req_scen)}")
-        runner = MacroCareerRunner(account_salt=config.account_salt(), runtime_dir=config.runtime_dir)
+        runner = MacroCareerRunner(
+            account_salt=config.account_salt(),
+            runtime_dir=config.runtime_dir,
+        )
         snap = runner.run_sync(
             client,
             brain,

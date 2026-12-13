@@ -322,6 +322,8 @@ class MacroCareerRunner:
         }
         self._telemetry_aptitudes: dict[str, Any] | None = None
         self._telemetry_race_history: list[dict[str, int]] = []
+        self._telemetry_card_id: str = ""
+        self._telemetry_support_card_ids: list[int] = []
 
     @property
     def running(self) -> bool:
@@ -398,6 +400,8 @@ class MacroCareerRunner:
                 },
                 "aptitudes": dict(self._telemetry_aptitudes) if isinstance(self._telemetry_aptitudes, dict) else None,
                 "race_history": [dict(r) for r in self._telemetry_race_history],
+                "card_id": self._telemetry_card_id,
+                "support_card_ids": list(self._telemetry_support_card_ids),
                 "api_calls": self._api_calls,
                 "clocks_used": self._clocks_used,
                 "trainings_failed": int(self._trainings_failed),
@@ -618,6 +622,10 @@ class MacroCareerRunner:
             "gm_race_wins": 0,
             "gm_race_total": 0,
         }
+        self._telemetry_aptitudes = None
+        self._telemetry_race_history = []
+        self._telemetry_card_id = ""
+        self._telemetry_support_card_ids = []
 
     def _check_stop(self) -> None:
         if self._stop_event.is_set():
@@ -828,6 +836,20 @@ class MacroCareerRunner:
                     self._rejected_turn = turn_val
                 self._telemetry_turn = turn_val
                 self._telemetry_playing_state = int(chara.get("playing_state") or 0)
+                if int(chara.get("card_id") or 0) > 0:
+                    self._telemetry_card_id = str(int(chara.get("card_id") or 0))
+                raw_sups = chara.get("support_card_array")
+                if isinstance(raw_sups, list) and raw_sups:
+                    sup_pairs: list[tuple[int, int]] = []
+                    for idx_s, row in enumerate(raw_sups):
+                        if isinstance(row, dict):
+                            scid = int(row.get("support_card_id") or 0)
+                            pos = int(row.get("position") or (idx_s + 1))
+                            if scid > 0:
+                                sup_pairs.append((pos, scid))
+                    sup_pairs.sort(key=lambda item: item[0])
+                    if sup_pairs:
+                        self._telemetry_support_card_ids = [scid for _, scid in sup_pairs]
                 self._telemetry_stats = {
                     "hp": int(chara.get("vital") or 0),
                     "max_hp": int(chara.get("max_vital") or 100),

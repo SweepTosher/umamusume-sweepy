@@ -1442,6 +1442,7 @@ class UmaClient:
         difficulty: int = 0,
         is_boost: int = 0,
         boost_story_event_id: int = 0,
+        running_style: int | None = None,
     ) -> dict[str, Any]:
         self.set_scenario(scenario_id)
         resolved_tp = (
@@ -1484,6 +1485,15 @@ class UmaClient:
             "use_tp": int(use_tp),
             "current_succession_rank_point": int(succession_rank_point),
         }
+        if scenario_id == 5:
+            start_chara = start_payload["start_chara"]
+            start_chara["boost_factor_research_event_id"] = 0
+            start_chara["training_challenge_mode"] = 0
+            if running_style is not None:
+                start_chara["running_style"] = int(running_style)
+            start_payload["button_info"] = make_race_out_button_info(
+                self.viewer_id, scenario_id, dna=self.timing
+            )
         return self.call(self.scenario_endpoint("start"), start_payload)
 
     def load_career(self, scenario_id: int | None = None) -> dict[str, Any]:

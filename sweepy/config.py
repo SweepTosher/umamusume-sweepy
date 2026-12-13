@@ -218,11 +218,16 @@ PARENT_FILTER_FULL_MASKS: tuple[int, ...] = tuple((1 << w) - 1 for w in PARENT_F
 PARENT_SCHEDULE_TURN_MIN = 13
 PARENT_SCHEDULE_TURN_MAX = 72
 
+PARENT_MAX_TARGET_SKILLS = 64
+PARENT_MAX_EVENT_LOCKS = 256
+
 DEFAULT_PARENT_CONFIG: dict[str, Any] = {
     "filter_masks": list(PARENT_FILTER_FULL_MASKS),
     "race_schedule": {},
     "schedule_preset": "none",
     "filter_preset": "all",
+    "target_skills": [],
+    "event_locks": {},
 }
 
 
@@ -419,6 +424,25 @@ def _normalize_cm_config(raw: Any) -> dict[str, Any]:
     }
 
 
+def _normalize_event_lock_key(raw_key: Any) -> str:
+    text = str(raw_key or "").strip()
+    if not text:
+        return ""
+    if ":" in text:
+        parts = text.split(":", 1)
+        if parts[0].isdigit() and parts[1].isdigit():
+            sid = int(parts[0])
+            oid = int(parts[1])
+            if sid > 0 and oid > 0:
+                return f"{sid}:{oid}"
+        return ""
+    if text.isdigit():
+        sid = int(text)
+        if sid > 0:
+            return str(sid)
+    return ""
+
+
 def normalize_parent_config(
     raw: Any,
     *,
@@ -486,11 +510,48 @@ def normalize_parent_config(
     if all_full and raw_fp == "custom":
         raw_fp = "all"
 
+    raw_ts = src.get("target_skills")
+    target_skills: list[int] = []
+    seen_ts: set[int] = set()
+    if isinstance(raw_ts, (list, tuple)):
+        for item in raw_ts:
+            if isinstance(item, bool) or item is None:
+                continue
+            try:
+                sid = int(item)
+            except (TypeError, ValueError):
+                continue
+            if sid <= 0 or sid in seen_ts:
+                continue
+            seen_ts.add(sid)
+            target_skills.append(sid)
+            if len(target_skills) >= PARENT_MAX_TARGET_SKILLS:
+                break
+
+    raw_el = src.get("event_locks")
+    event_locks: dict[str, int] = {}
+    if isinstance(raw_el, dict):
+        for raw_k, raw_ci in raw_el.items():
+            key = _normalize_event_lock_key(raw_k)
+            if not key or isinstance(raw_ci, bool) or raw_ci is None:
+                continue
+            try:
+                ci = int(raw_ci)
+            except (TypeError, ValueError):
+                continue
+            if not (0 <= ci <= 4):
+                continue
+            event_locks[key] = ci
+
+    ordered_locks = {k: event_locks[k] for k in sorted(event_locks)[:PARENT_MAX_EVENT_LOCKS]}
+
     return {
         "filter_masks": filter_masks,
         "race_schedule": ordered_schedule,
         "schedule_preset": raw_sp,
         "filter_preset": raw_fp,
+        "target_skills": target_skills,
+        "event_locks": ordered_locks,
     }
 
 
@@ -499,7 +560,10 @@ def build_parent_brain_options(
     *,
     valid_turn_programs: dict[int, set[int]] | None = None,
 ) -> dict[str, Any]:
-    cfg = normalize_parent_config(raw, valid_turn_programs=valid_turn_programs)
+    cfg = normalize_parent_config(
+        raw,
+        valid_turn_programs=valid_turn_programs,
+    )
     sched_pids79 = [0] * 79
     for turn_str, pid in cfg["race_schedule"].items():
         turn = int(turn_str)
@@ -510,6 +574,8 @@ def build_parent_brain_options(
         "parent_filter_masks": list(cfg["filter_masks"]),
         "parent_race_schedule": dict(cfg["race_schedule"]),
         "parent_sched_pids79": sched_pids79,
+        "parent_target_skills": list(cfg["target_skills"]),
+        "parent_event_locks": dict(cfg["event_locks"]),
     }
 
 
@@ -856,7 +922,10 @@ class RuntimeConfig:
         valid_turn_programs: dict[int, set[int]] | None = None,
     ) -> dict[str, Any]:
         saved = self.update_settings(
-            parent_config=normalize_parent_config(parent_config, valid_turn_programs=valid_turn_programs)
+            parent_config=normalize_parent_config(
+                parent_config,
+                valid_turn_programs=valid_turn_programs,
+            )
         )
         return saved["parent_config"]
 

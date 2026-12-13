@@ -246,6 +246,12 @@ class Catalog:
         wire_race_history: list[dict[str, int]] = []
         if isinstance(career_data, dict):
             inner = unwrap_data(career_data)
+            if not isinstance(inner.get("chara_info"), dict):
+                for wrap_k in ("single_mode_load_common", "single_mode_start_common"):
+                    wrapped = inner.get(wrap_k)
+                    if isinstance(wrapped, dict) and isinstance(wrapped.get("chara_info"), dict):
+                        inner = wrapped
+                        break
             if isinstance(inner.get("chara_info"), dict):
                 career_src = inner["chara_info"]
             raw_rh = inner.get("race_history")
@@ -336,6 +342,18 @@ class Catalog:
             m_turns = self._parent_chara_routes.get(str(chara_id))
             if isinstance(m_turns, dict) and m_turns:
                 career_out["mandatory_turns"] = dict(m_turns)
+            raw_sups = career_src.get("support_card_array")
+            if isinstance(raw_sups, list) and raw_sups:
+                sup_pairs: list[tuple[int, int]] = []
+                for idx_s, row in enumerate(raw_sups):
+                    if isinstance(row, dict):
+                        scid = _as_int(row.get("support_card_id"), 0)
+                        pos = _as_int(row.get("position"), idx_s + 1)
+                        if scid > 0:
+                            sup_pairs.append((pos, scid))
+                sup_pairs.sort(key=lambda item: item[0])
+                if sup_pairs:
+                    career_out["support_card_ids"] = [scid for _, scid in sup_pairs]
             if wire_race_history:
                 career_out["race_history"] = wire_race_history
             if gm_preview is not None:

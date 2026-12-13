@@ -77,9 +77,35 @@ void main() {
     vec3 baseCol = texSample.rgb;
     float bookAlpha = texSample.a;
     vec3 hg = evalBookHeightAndGrad(uv, aspect);
-    vec3 N = normalize(vec3(-hg.y * 1.15, -hg.z * 0.90, 1.0));
+    vec3 N = normalize(vec3(-hg.y * 1.25, -hg.z * 0.95, 1.0));
 
-    vec3 col = baseCol;
+    float breathe = 0.95 + 0.05 * sin(uTime * 0.90);
+    vec3 candleDir = normalize(vec3(-0.34, -0.44, 0.84));
+    float keyDiff = max(dot(N, candleDir), 0.0);
+    vec3 halfVec = normalize(candleDir + vec3(0.0, 0.0, 1.0));
+    float spec = pow(max(dot(N, halfVec), 0.0), 20.0) * 0.032 * breathe;
+
+    vec2 keyAnchor = uSinglePage > 0.5 ? vec2(0.24, 0.16) : vec2(0.18, 0.18);
+    vec2 dKey = (uv - keyAnchor) * vec2(aspect * 0.62, 1.0);
+    float candlePool = exp(-dot(dKey, dKey) * 1.35) * breathe;
+
+    vec2 dMouse = (uv - uMouse) * vec2(aspect * 0.72, 1.0);
+    float lampGlow = exp(-dot(dMouse, dMouse) * 4.4) * uMouseActive;
+
+    float flareRing = 0.0;
+    if (uFlare > 0.002) {
+        vec2 dF = (uv - uFlarePos) * vec2(aspect * 0.62, 1.0);
+        float dist = length(dF);
+        float radius = (1.0 - uFlare) * 1.15;
+        flareRing = exp(-pow((dist - radius) * 7.5, 2.0)) * uFlare * 0.09;
+    }
+
+    float spineAO = uSinglePage > 0.5 ? 1.0 : (0.90 + 0.10 * smoothstep(0.0, 0.14, abs(uv.x - 0.5)));
+    vec3 warmCandle = vec3(0.92, 0.74, 0.44);
+
+    vec3 col = baseCol * (0.92 + 0.11 * keyDiff) * spineAO;
+    col += warmCandle * (candlePool * 0.038 + spec + lampGlow * 0.032 + flareRing);
+
     col += (hash21(gl_FragCoord.xy + fract(uTime * 11.3)) - 0.5) / 255.0;
     vec3 outCol = clamp(col, 0.0, 1.0) * bookAlpha;
     gl_FragColor = vec4(outCol, bookAlpha);
@@ -240,7 +266,6 @@ void main() {
         ctx.rotate(angle || 0);
         ctx.scale((flipX ? -1 : 1) * sc, sc);
 
-        // Tone-on-tone damson-soot pressed herbarium stem & leaves (0% resting wisteria)
         ctx.strokeStyle = "rgba(66, 48, 60, 0.55)";
         ctx.lineWidth = 1.35;
         ctx.lineCap = "round";
@@ -298,6 +323,9 @@ void main() {
         drawBlossom(-22, -12, 6.8);
         ctx.restore();
     }
+
+    const rebakeCallbacks = [];
+    const flareTargets = [];
 
     function paintSculptedGrimoireBase(canvas, cssW, cssH, dpr, single) {
         const w = Math.max(1, Math.round(cssW * dpr));
@@ -367,7 +395,7 @@ void main() {
             ctx.fillRect(0, 0, cssW, cssH);
 
             const mWash = ctx.createRadialGradient(cssW * 0.82, cssH * 0.14, 10, cssW * 0.82, cssH * 0.14, cssW * 0.65);
-            mWash.addColorStop(0, "rgba(212, 174, 106, 0.035)");
+            mWash.addColorStop(0, "rgba(212, 174, 106, 0.04)");
             mWash.addColorStop(1, "rgba(212, 174, 106, 0)");
             ctx.fillStyle = mWash;
             ctx.fillRect(0, 0, cssW, cssH);
@@ -458,13 +486,13 @@ void main() {
         ctx.fillStyle = vellumGrad;
         ctx.fillRect(0, 0, cssW, cssH);
 
-        const washA = ctx.createRadialGradient(cssW * 0.16, cssH * 0.84, 12, cssW * 0.16, cssH * 0.84, cssW * 0.28);
-        washA.addColorStop(0, "rgba(212, 174, 106, 0.035)");
+        const washA = ctx.createRadialGradient(cssW * 0.18, cssH * 0.24, 12, cssW * 0.18, cssH * 0.24, cssW * 0.36);
+        washA.addColorStop(0, "rgba(212, 174, 106, 0.048)");
         washA.addColorStop(1, "rgba(212, 174, 106, 0)");
         ctx.fillStyle = washA;
         ctx.fillRect(0, 0, cssW, cssH);
 
-        const washB = ctx.createRadialGradient(cssW * 0.86, cssH * 0.14, 12, cssW * 0.86, cssH * 0.14, cssW * 0.26);
+        const washB = ctx.createRadialGradient(cssW * 0.86, cssH * 0.16, 12, cssW * 0.86, cssH * 0.16, cssW * 0.28);
         washB.addColorStop(0, "rgba(66, 48, 60, 0.08)");
         washB.addColorStop(1, "rgba(66, 48, 60, 0)");
         ctx.fillStyle = washB;
@@ -483,7 +511,6 @@ void main() {
             ctx.fillRect(0, 0, cssW, cssH);
         }
 
-        // Subtle asymmetric page-curl specular catch-light rising out of the spine gutter
         const curlLeft = ctx.createLinearGradient(midX - 110 * u, 0, midX - 20 * u, 0);
         curlLeft.addColorStop(0, "rgba(244, 236, 232, 0)");
         curlLeft.addColorStop(0.55, "rgba(244, 236, 232, 0.028)");
@@ -594,6 +621,234 @@ void main() {
         ctx.stroke();
 
         ctx.restore();
+    }
+
+    let sharedGrainTile = null;
+    function getCompanionGrainPattern(ctx) {
+        if (!sharedGrainTile) {
+            const size = 96;
+            const tile = document.createElement("canvas");
+            tile.width = size;
+            tile.height = size;
+            const tctx = tile.getContext("2d");
+            if (!tctx) {
+                return null;
+            }
+            const img = tctx.createImageData(size, size);
+            const d = img.data;
+            let seed = 1337;
+            for (let i = 0; i < d.length; i += 4) {
+                seed = (seed * 1664525 + 1013904223) >>> 0;
+                const n = ((seed >>> 24) & 255) - 128;
+                const py = (i >> 2) / size | 0;
+                const laidLine = (py % 12 === 0) ? 5 : 0;
+                if (n > 0) {
+                    d[i] = 244;
+                    d[i + 1] = 236;
+                    d[i + 2] = 232;
+                    d[i + 3] = Math.min(16, Math.abs(n >> 3) + laidLine);
+                } else {
+                    d[i] = 15;
+                    d[i + 1] = 10;
+                    d[i + 2] = 13;
+                    d[i + 3] = Math.min(15, Math.abs(n >> 3));
+                }
+            }
+            tctx.putImageData(img, 0, 0);
+            sharedGrainTile = tile;
+        }
+        return ctx.createPattern(sharedGrainTile, "repeat");
+    }
+
+    function paintCompanionLeaf(canvas, cssW, cssH, dpr) {
+        const maxSide = Math.max(cssW, cssH, 1);
+        const effDpr = Math.min(dpr, 1.5, 4096 / maxSide);
+        const w = Math.max(1, Math.round(cssW * effDpr));
+        const h = Math.max(1, Math.round(cssH * effDpr));
+        if (canvas.width !== w || canvas.height !== h) {
+            canvas.width = w;
+            canvas.height = h;
+        }
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+            return;
+        }
+        ctx.save();
+        ctx.setTransform(w / cssW, 0, 0, h / cssH, 0, 0);
+        ctx.clearRect(0, 0, cssW, cssH);
+
+        const compact = cssW < 560;
+        const padX = compact ? 5.5 : 8.5;
+        const padY = compact ? 5.5 : 8.0;
+        const r = Math.min(compact ? 14 : 20, cssW * 0.08, cssH * 0.08);
+        const bowH = compact ? 2.2 : 3.6;
+        const bowV = compact ? 1.8 : 2.8;
+
+        const traceLeaf = (ins) => {
+            const lx = padX + ins;
+            const rx = cssW - padX - ins;
+            const ty = padY + ins;
+            const by = cssH - padY - ins;
+            const mx = cssW * 0.5;
+            const my = cssH * 0.5;
+            const cr = Math.max(4, r - ins * 0.4);
+            ctx.beginPath();
+            ctx.moveTo(lx + cr, ty);
+            ctx.quadraticCurveTo(mx, ty - bowH, rx - cr, ty);
+            ctx.quadraticCurveTo(rx, ty, rx, ty + cr);
+            ctx.quadraticCurveTo(rx + bowV, my, rx, by - cr);
+            ctx.quadraticCurveTo(rx, by, rx - cr, by);
+            ctx.quadraticCurveTo(mx, by + bowH, lx + cr, by);
+            ctx.quadraticCurveTo(lx, by, lx, by - cr);
+            ctx.quadraticCurveTo(lx - bowV, my, lx, ty + cr);
+            ctx.quadraticCurveTo(lx, ty, lx + cr, ty);
+            ctx.closePath();
+        };
+
+        const fan = [
+            { ins: -3.2, fill: "#140E12", stroke: "rgba(212, 174, 106, 0.30)" },
+            { ins: -1.6, fill: "#20171D", stroke: "rgba(212, 174, 106, 0.42)" },
+        ];
+        for (let i = 0; i < fan.length; i += 1) {
+            const f = fan[i];
+            traceLeaf(f.ins);
+            ctx.fillStyle = f.fill;
+            ctx.fill();
+            ctx.strokeStyle = f.stroke;
+            ctx.lineWidth = 0.85;
+            ctx.stroke();
+        }
+
+        ctx.save();
+        traceLeaf(0);
+        ctx.clip();
+
+        const baseGrad = ctx.createLinearGradient(0, 0, cssW, 0);
+        baseGrad.addColorStop(0.0, "#150F13");
+        baseGrad.addColorStop(0.14, "#191317");
+        baseGrad.addColorStop(0.50, "#1F171C");
+        baseGrad.addColorStop(0.86, "#191317");
+        baseGrad.addColorStop(1.0, "#150F13");
+        ctx.fillStyle = baseGrad;
+        ctx.fillRect(0, 0, cssW, cssH);
+
+        const topGlow = ctx.createRadialGradient(cssW * 0.5, 0, 12, cssW * 0.5, 0, Math.min(cssW * 0.72, 540));
+        topGlow.addColorStop(0, "rgba(212, 174, 106, 0.048)");
+        topGlow.addColorStop(1, "rgba(212, 174, 106, 0)");
+        ctx.fillStyle = topGlow;
+        ctx.fillRect(0, 0, cssW, Math.min(cssH, 420));
+
+        const cornerGlow = ctx.createRadialGradient(cssW * 0.9, cssH * 0.92, 10, cssW * 0.9, cssH * 0.92, Math.min(cssW * 0.5, 360));
+        cornerGlow.addColorStop(0, "rgba(212, 174, 106, 0.028)");
+        cornerGlow.addColorStop(1, "rgba(212, 174, 106, 0)");
+        ctx.fillStyle = cornerGlow;
+        ctx.fillRect(0, 0, cssW, cssH);
+
+        const vVig = ctx.createLinearGradient(0, 0, 0, cssH);
+        vVig.addColorStop(0, "rgba(17, 12, 15, 0.24)");
+        vVig.addColorStop(0.04, "rgba(17, 12, 15, 0)");
+        vVig.addColorStop(0.96, "rgba(17, 12, 15, 0)");
+        vVig.addColorStop(1, "rgba(17, 12, 15, 0.36)");
+        ctx.fillStyle = vVig;
+        ctx.fillRect(0, 0, cssW, cssH);
+
+        const grain = getCompanionGrainPattern(ctx);
+        if (grain) {
+            ctx.fillStyle = grain;
+            ctx.fillRect(0, 0, cssW, cssH);
+        }
+
+        const sprigSc = compact ? 0.62 : 0.86;
+        if (cssH > 220) {
+            drawPressedWitchSprig(ctx, cssW - (compact ? 28 : 42), compact ? 54 : 68, sprigSc, true, 2.86);
+            drawPressedWitchSprig(ctx, compact ? 28 : 42, cssH - (compact ? 44 : 58), sprigSc, false, 0.18);
+        }
+
+        traceLeaf(compact ? 5.5 : 7.5);
+        ctx.strokeStyle = "rgba(212, 174, 106, 0.15)";
+        ctx.lineWidth = 0.85;
+        ctx.stroke();
+
+        const fl = compact ? 18 : 26;
+        const fi = compact ? 9.5 : 13.5;
+        ctx.strokeStyle = "rgba(212, 174, 106, 0.50)";
+        ctx.lineWidth = 1.05;
+        ctx.lineCap = "round";
+        const drawCorner = (cx, cy, sx, sy) => {
+            ctx.beginPath();
+            ctx.moveTo(cx + sx * fl, cy);
+            ctx.quadraticCurveTo(cx + sx * 3.5, cy + sy * 2.0, cx, cy + sy * fl);
+            ctx.moveTo(cx + sx * (fl * 0.54), cy + sy * 1.6);
+            ctx.quadraticCurveTo(cx + sx * (fl * 0.22), cy + sy * (fl * 0.28), cx + sx * 1.4, cy + sy * (fl * 0.56));
+            ctx.stroke();
+        };
+        drawCorner(fi, fi, 1, 1);
+        drawCorner(cssW - fi, fi, -1, 1);
+        drawCorner(fi, cssH - fi, 1, -1);
+        drawCorner(cssW - fi, cssH - fi, -1, -1);
+        ctx.restore();
+
+        traceLeaf(0);
+        ctx.strokeStyle = "rgba(212, 174, 106, 0.34)";
+        ctx.lineWidth = 1.0;
+        ctx.stroke();
+
+        ctx.restore();
+    }
+
+    function initCompanionLeaves() {
+        const panels = document.querySelectorAll("#parent-panel, #cm-panel");
+        for (let i = 0; i < panels.length; i += 1) {
+            const panel = panels[i];
+            const canvas = panel.querySelector(".folio-leaf-canvas");
+            if (!canvas) {
+                continue;
+            }
+            let lastW = 0;
+            let lastH = 0;
+            let pending = false;
+            const repaint = () => {
+                pending = false;
+                const rect = panel.getBoundingClientRect();
+                const cssW = Math.round(rect.width);
+                const cssH = Math.round(rect.height);
+                if (cssW < 8 || cssH < 8) {
+                    return;
+                }
+                if (cssW === lastW && cssH === lastH) {
+                    return;
+                }
+                lastW = cssW;
+                lastH = cssH;
+                const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+                paintCompanionLeaf(canvas, cssW, cssH, dpr);
+            };
+            const schedule = () => {
+                if (pending) return;
+                pending = true;
+                nextFrame(repaint);
+            };
+            if (typeof ResizeObserver === "function") {
+                const ro = new ResizeObserver(schedule);
+                ro.observe(panel);
+            } else {
+                window.addEventListener("resize", schedule, { passive: true });
+            }
+            if (typeof MutationObserver === "function") {
+                const mo = new MutationObserver(schedule);
+                mo.observe(panel, { attributes: true, attributeFilter: ["style", "class"] });
+            }
+            const forceRepaint = () => {
+                lastW = 0;
+                lastH = 0;
+                schedule();
+            };
+            rebakeCallbacks.push(forceRepaint);
+            if (document.fonts && document.fonts.ready) {
+                document.fonts.ready.then(forceRepaint);
+            }
+            schedule();
+        }
     }
 
     function nowMs() {
@@ -754,25 +1009,28 @@ void main() {
         return motes;
     }
 
-    function initBookCanvas2DFallback(canvas, staticCanvas, state, reducedMotion) {
+    function initBookCanvas2DFallback(book, canvas, staticCanvas, state, reducedMotion) {
         const ctx = canvas.getContext("2d");
         if (!ctx) {
             canvas.style.display = "none";
             return;
         }
+        const isLoginBook = Boolean(book && book.id === "login-book");
         let lastDraw = 0;
         let lastSingle = null;
+        let forceRebake2d = false;
 
         function draw(now) {
             const dims = !document.hidden ? resizeCanvas(canvas, null, 1.25) : null;
             if (dims) {
                 const isActive = state.flareActive || (now - state.lastMoveAt) < 900;
-                if (reducedMotion || isActive || (now - lastDraw) >= 42) {
+                if (forceRebake2d || reducedMotion || isActive || (now - lastDraw) >= 42) {
                     lastDraw = now;
                     const single = window.innerWidth <= 960;
-                    if (dims.changed || single !== lastSingle) {
+                    if (forceRebake2d || dims.changed || single !== lastSingle) {
+                        forceRebake2d = false;
                         lastSingle = single;
-                        paintSculptedGrimoireBase(staticCanvas, dims.cssW, dims.cssH, dims.dpr, single);
+                        paintSculptedGrimoireBase(staticCanvas, dims.cssW, dims.cssH, dims.dpr, single, isLoginBook);
                     }
                     const w = canvas.width;
                     const h = canvas.height;
@@ -784,6 +1042,10 @@ void main() {
                 nextFrame(draw);
             }
         }
+        rebakeCallbacks.push(() => {
+            forceRebake2d = true;
+            draw(nowMs());
+        });
         if (typeof ResizeObserver === "function") {
             const ro = new ResizeObserver(() => {
                 if (reducedMotion) {
@@ -804,10 +1066,75 @@ void main() {
         }
     }
 
-    function initBookAtmosphereFx(fxCanvas) {
-        if (fxCanvas) {
-            fxCanvas.style.display = "none";
+    function initBookAtmosphereFx(book, fxCanvas, reducedMotion) {
+        if (!fxCanvas) {
+            return;
         }
+        if (reducedMotion) {
+            fxCanvas.style.display = "none";
+            return;
+        }
+        const ctx = fxCanvas.getContext("2d");
+        if (!ctx) {
+            fxCanvas.style.display = "none";
+            return;
+        }
+        fxCanvas.style.display = "block";
+        const isLogin = Boolean(book && book.id === "login-book");
+        const motes = createMotes(isLogin ? 22 : 14);
+        const start = nowMs();
+        let lastDraw = 0;
+
+        function draw(now) {
+            if (!document.hidden && (now - lastDraw) >= 42) {
+                const dims = resizeCanvas(fxCanvas, null, 1.25);
+                if (dims) {
+                    lastDraw = now;
+                    const w = fxCanvas.width;
+                    const h = fxCanvas.height;
+                    const dpr = dims.dpr;
+                    const t = (now - start) * 0.001;
+                    ctx.clearRect(0, 0, w, h);
+
+                    for (let i = 0; i < motes.length; i += 1) {
+                        const m = motes[i];
+                        const nx = (m.x + Math.sin(t * m.swayFreq + m.phase) * m.swayAmp + 1) % 1;
+                        const ny = ((m.y + t * m.vy) % 1 + 1) % 1;
+
+                        let edgeBias = 1.0;
+                        if (!isLogin) {
+                            const dx = Math.abs(nx - 0.5) * 2.0;
+                            const dy = Math.abs(ny - 0.5) * 2.0;
+                            const marginDist = Math.max(dx, dy);
+                            edgeBias = marginDist > 0.72 ? 1.0 : 0.24;
+                        } else if (nx > 0.52) {
+                            edgeBias = 0.35;
+                        }
+
+                        const twinkle = 0.28 + 0.72 * Math.pow(0.5 + 0.5 * Math.sin(t * (1.2 + m.z * 1.6) + m.phase), 1.6);
+                        const alpha = (isLogin ? 0.44 : 0.28) * twinkle * edgeBias * (0.45 + 0.55 * m.z);
+                        if (alpha < 0.015) {
+                            continue;
+                        }
+                        const px = nx * w;
+                        const py = ny * h;
+                        const r = Math.max(0.9, m.size * (isLogin ? 1.25 : 0.95) * dpr);
+                        const rgb = "232, 198, 130";
+
+                        const g = ctx.createRadialGradient(px, py, 0, px, py, r * 3.4);
+                        g.addColorStop(0, `rgba(${rgb}, ${alpha.toFixed(3)})`);
+                        g.addColorStop(0.35, `rgba(${rgb}, ${(alpha * 0.42).toFixed(3)})`);
+                        g.addColorStop(1, `rgba(${rgb}, 0)`);
+                        ctx.fillStyle = g;
+                        ctx.beginPath();
+                        ctx.arc(px, py, r * 3.4, 0, Math.PI * 2);
+                        ctx.fill();
+                    }
+                }
+            }
+            nextFrame(draw);
+        }
+        nextFrame(draw);
     }
 
     function attachBookShader(book, canvas, fxCanvas, reducedMotion) {
@@ -833,11 +1160,27 @@ void main() {
             sparks: [],
         };
 
-        initBookAtmosphereFx(fxCanvas);
+        initBookAtmosphereFx(book, fxCanvas, reducedMotion);
+
+        if (!reducedMotion) {
+            book.addEventListener("pointermove", (ev) => {
+                const rect = book.getBoundingClientRect();
+                if (rect.width < 8 || rect.height < 8) {
+                    return;
+                }
+                state.targetX = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+                state.targetY = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+                state.targetActive = 1.0;
+                state.lastMoveAt = nowMs();
+            }, { passive: true });
+            book.addEventListener("pointerleave", () => {
+                state.targetActive = 0.0;
+            }, { passive: true });
+        }
 
         const gl = getWebGLContext(canvas, true);
         if (!gl) {
-            initBookCanvas2DFallback(canvas, staticCanvas, state, reducedMotion);
+            initBookCanvas2DFallback(book, canvas, staticCanvas, state, reducedMotion);
             return;
         }
 
@@ -848,6 +1191,7 @@ void main() {
         let lastSingle = null;
         let lastBakedW = 0;
         let lastBakedH = 0;
+        let forceRebake = false;
 
         function setupGL() {
             prog = createProgram(gl, VS_SRC, BOOK_FS_SRC);
@@ -888,7 +1232,7 @@ void main() {
 
         if (!setupGL()) {
             const fallbackCanvas = replaceCanvasFor2D(canvas);
-            initBookCanvas2DFallback(fallbackCanvas, staticCanvas, state, reducedMotion);
+            initBookCanvas2DFallback(book, fallbackCanvas, staticCanvas, state, reducedMotion);
             return;
         }
 
@@ -901,81 +1245,110 @@ void main() {
             setupGL();
         }, false);
 
+        const isLoginBook = Boolean(book && book.id === "login-book");
         const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048;
         const start = nowMs();
         let lastDraw = 0;
+        let rafPending = false;
 
-        function draw(now) {
+        function draw(now, force) {
             const dims = !contextLost && !document.hidden ? resizeCanvas(canvas, gl, 1.25) : null;
-            if (dims) {
-                const single = window.innerWidth <= 960;
-                const needsBake = dims.cssW !== lastBakedW || dims.cssH !== lastBakedH || single !== lastSingle;
-                const isActive = state.flareActive || (now - state.lastMoveAt) < 900;
-
-                if (reducedMotion || needsBake || isActive || (now - lastDraw) >= 42) {
-                    lastDraw = now;
-                    if (needsBake) {
-                        lastBakedW = dims.cssW;
-                        lastBakedH = dims.cssH;
-                        lastSingle = single;
-                        const maxSide = Math.max(dims.cssW, dims.cssH, 1);
-                        const bakeDpr = Math.min(dims.dpr, 1.5, maxTex / maxSide);
-                        paintSculptedGrimoireBase(staticCanvas, dims.cssW, dims.cssH, bakeDpr, single);
-                        gl.activeTexture(gl.TEXTURE0);
-                        gl.bindTexture(gl.TEXTURE_2D, bookTex);
-                        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, staticCanvas);
-                    }
-
-                    state.mouseX += (state.targetX - state.mouseX) * 0.14;
-                    state.mouseY += (state.targetY - state.mouseY) * 0.14;
-                    state.active += (state.targetActive - state.active) * 0.12;
-                    state.velX *= 0.84;
-                    state.velY *= 0.84;
-
-                    let flareVal = 0.0;
-                    if (state.flareActive) {
-                        const age = (now - state.flareStart) / 650;
-                        if (age >= 1.0) {
-                            state.flareActive = false;
-                        } else {
-                            flareVal = Math.pow(1.0 - age, 1.85);
-                        }
-                    }
-
-                    const acc = readLiveAccent();
-                    gl.uniform2f(locs.uCssSize, dims.cssW, dims.cssH);
-                    gl.uniform1f(locs.uTime, (now - start) * 0.001);
-                    gl.uniform2f(locs.uMouse, state.mouseX, state.mouseY);
-                    gl.uniform1f(locs.uMouseActive, state.active);
-                    gl.uniform1f(locs.uSingle, single ? 1.0 : 0.0);
-                    gl.uniform3f(locs.uAccent, acc[0], acc[1], acc[2]);
-                    gl.uniform2f(locs.uFlarePos, state.flareX, state.flareY);
-                    gl.uniform1f(locs.uFlare, flareVal);
-                    gl.clearColor(0, 0, 0, 0);
-                    gl.clear(gl.COLOR_BUFFER_BIT);
-                    gl.drawArrays(gl.TRIANGLES, 0, 3);
+            if (!dims) {
+                return;
+            }
+            const single = window.innerWidth <= 960;
+            const needsBake = forceRebake || dims.cssW !== lastBakedW || dims.cssH !== lastBakedH || single !== lastSingle;
+            if (!force && !needsBake && !state.flareActive && (now - lastDraw) < 38) {
+                return;
+            }
+            lastDraw = now;
+            if (needsBake) {
+                forceRebake = false;
+                lastBakedW = dims.cssW;
+                lastBakedH = dims.cssH;
+                lastSingle = single;
+                const maxSide = Math.max(dims.cssW, dims.cssH, 1);
+                const bakeDpr = Math.min(dims.dpr, 1.5, maxTex / maxSide);
+                paintSculptedGrimoireBase(staticCanvas, dims.cssW, dims.cssH, bakeDpr, single, isLoginBook);
+                gl.activeTexture(gl.TEXTURE0);
+                gl.bindTexture(gl.TEXTURE_2D, bookTex);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, staticCanvas);
+            }
+            state.mouseX += (state.targetX - state.mouseX) * 0.12;
+            state.mouseY += (state.targetY - state.mouseY) * 0.12;
+            state.active += (state.targetActive - state.active) * 0.08;
+            let flareVal = 0.0;
+            if (state.flareActive) {
+                const elapsed = (now - state.flareStart) * 0.001;
+                if (elapsed >= 1.05) {
+                    state.flareActive = false;
+                } else {
+                    flareVal = Math.max(0, 1.0 - elapsed / 1.05);
                 }
             }
+            const acc = readLiveAccent();
+            gl.uniform2f(locs.uCssSize, dims.cssW, dims.cssH);
+            gl.uniform1f(locs.uTime, (now - start) * 0.001);
+            gl.uniform2f(locs.uMouse, state.mouseX, state.mouseY);
+            gl.uniform1f(locs.uMouseActive, state.active);
+            gl.uniform1f(locs.uSingle, single ? 1.0 : 0.0);
+            gl.uniform3f(locs.uAccent, acc[0], acc[1], acc[2]);
+            gl.uniform2f(locs.uFlarePos, state.flareX, state.flareY);
+            gl.uniform1f(locs.uFlare, flareVal);
+            gl.clearColor(0, 0, 0, 0);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+        }
+
+        function scheduleDraw() {
+            if (rafPending) return;
+            rafPending = true;
+            nextFrame((now) => {
+                rafPending = false;
+                draw(now, true);
+            });
+        }
+
+        function tick(now) {
+            draw(now, false);
             if (!reducedMotion) {
-                nextFrame(draw);
+                nextFrame(tick);
             }
+        }
+
+        rebakeCallbacks.push(() => {
+            forceRebake = true;
+            scheduleDraw();
+        });
+        flareTargets.push((nx, ny) => {
+            state.flareX = typeof nx === "number" ? nx : 0.5;
+            state.flareY = typeof ny === "number" ? ny : 0.45;
+            state.flareStart = nowMs();
+            state.flareActive = true;
+            scheduleDraw();
+        });
+
+        if (document.fonts && document.fonts.ready) {
+            document.fonts.ready.then(() => {
+                forceRebake = true;
+                scheduleDraw();
+            });
         }
 
         if (typeof ResizeObserver === "function") {
-            const ro = new ResizeObserver(() => {
-                if (reducedMotion) {
-                    draw(nowMs());
-                }
-            });
+            const ro = new ResizeObserver(() => scheduleDraw());
             ro.observe(canvas);
         } else {
-            window.addEventListener("resize", () => {
-                if (reducedMotion) {
-                    draw(nowMs());
-                }
-            }, { passive: true });
+            window.addEventListener("resize", () => scheduleDraw(), { passive: true });
         }
-        nextFrame(draw);
+        document.addEventListener("visibilitychange", () => {
+            if (!document.hidden) scheduleDraw();
+        });
+        canvas.addEventListener("webglcontextrestored", () => scheduleDraw(), false);
+        scheduleDraw();
+        if (!reducedMotion) {
+            nextFrame(tick);
+        }
     }
 
     function initBookShader(reducedMotion) {
@@ -1169,10 +1542,19 @@ void main() {
         }
     }
 
+    window.SweepyArt = {
+        triggerFlare: function (nx, ny) {
+            for (let i = 0; i < flareTargets.length; i += 1) {
+                flareTargets[i](nx, ny);
+            }
+        },
+    };
+
     function boot() {
         const reduced = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
         initLoadingShader(reduced);
         initBookShader(reduced);
+        initCompanionLeaves();
     }
 
     if (document.readyState === "loading") {

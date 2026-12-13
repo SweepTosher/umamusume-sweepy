@@ -215,9 +215,32 @@ class Catalog(assets: AssetSource) {
         val items = data["item_list"] ?: data["user_item_array"]
         var careerSrc = JsonCodec.asMap(data["single_mode_chara_light"] ?: data["single_mode_chara"])
         var gmPreview: LinkedHashMap<String, Any?>? = null
+        val wireRaceHistory = mutableListOf<LinkedHashMap<String, Int>>()
         if (careerData != null) {
-            val inner = StateStripper.unwrapData(careerData)
+            var inner: Map<String, Any?> = StateStripper.unwrapData(careerData)
+            if (JsonCodec.asMap(inner["chara_info"]) == null) {
+                for (wrapKey in listOf("single_mode_load_common", "single_mode_start_common")) {
+                    val wrapped = JsonCodec.asMap(inner[wrapKey])
+                    if (wrapped != null && JsonCodec.asMap(wrapped["chara_info"]) != null) {
+                        inner = wrapped
+                        break
+                    }
+                }
+            }
             JsonCodec.asMap(inner["chara_info"])?.let { careerSrc = it }
+            for (item in JsonCodec.asList(inner["race_history"]) ?: emptyList()) {
+                val row = JsonCodec.asMap(item) ?: continue
+                val tR = JsonCodec.asInt(row["turn"], 0)
+                if (tR > 0) {
+                    wireRaceHistory.add(
+                        linkedMapOf(
+                            "turn" to tR,
+                            "program_id" to JsonCodec.asInt(row["program_id"], 0),
+                            "result_rank" to JsonCodec.asInt(row["result_rank"], 0),
+                        )
+                    )
+                }
+            }
             val venus = JsonCodec.asMap(inner["venus_data_set"])
             if (venus != null) {
                 val vMap = mutableMapOf<Int, Int>()
@@ -271,16 +294,67 @@ class Catalog(assets: AssetSource) {
             ) > 0L
         ) {
             val cid = (careerSrc["card_id"] ?: "").toString()
+            val cidInt = JsonCodec.asInt(careerSrc["card_id"], 0)
+            val charaId = if (cidInt >= 100000) cidInt / 100 else cidInt
             val scenId = JsonCodec.asInt(careerSrc["scenario_id"], 0)
             linkedMapOf<String, Any?>(
                 "active" to true,
                 "single_mode_chara_id" to JsonCodec.asLong(careerSrc["single_mode_chara_id"], 0L),
                 "card_id" to cid,
+                "chara_id" to charaId,
                 "name" to charaName(cid),
                 "turn" to JsonCodec.asInt(careerSrc["turn"], 0),
+                "fans" to JsonCodec.asInt(careerSrc["fans"], 0),
                 "scenario_id" to scenId,
                 "scenario_label" to if (scenId > 0) scenarioLabel(scenId) else "",
             ).apply {
+                if (careerSrc["proper_ground_turf"] != null || careerSrc["proper_distance_short"] != null) {
+                    put(
+                        "aptitudes",
+                        linkedMapOf<String, Any?>(
+                            "ground" to listOf(
+                                JsonCodec.asInt(careerSrc["proper_ground_turf"], 1),
+                                JsonCodec.asInt(careerSrc["proper_ground_dirt"], 1),
+                            ),
+                            "distance" to listOf(
+                                JsonCodec.asInt(careerSrc["proper_distance_short"], 1),
+                                JsonCodec.asInt(careerSrc["proper_distance_mile"], 1),
+                                JsonCodec.asInt(careerSrc["proper_distance_middle"], 1),
+                                JsonCodec.asInt(careerSrc["proper_distance_long"], 1),
+                            ),
+                            "style" to listOf(
+                                JsonCodec.asInt(careerSrc["proper_running_style_nige"], 1),
+                                JsonCodec.asInt(careerSrc["proper_running_style_senko"], 1),
+                                JsonCodec.asInt(careerSrc["proper_running_style_sashi"], 1),
+                                JsonCodec.asInt(careerSrc["proper_running_style_oikomi"], 1),
+                            ),
+                            "source" to "wire",
+                        )
+                    )
+                }
+                val mTurns = parentCharaRoutes[charaId.toString()]
+                if (!mTurns.isNullOrEmpty()) {
+                    put("mandatory_turns", LinkedHashMap(mTurns))
+                }
+                val rawSups = JsonCodec.asList(careerSrc["support_card_array"])
+                if (!rawSups.isNullOrEmpty()) {
+                    val supPairs = mutableListOf<Pair<Int, Int>>()
+                    rawSups.forEachIndexed { idxS, item ->
+                        val row = JsonCodec.asMap(item)
+                        if (row != null) {
+                            val scid = JsonCodec.asInt(row["support_card_id"], 0)
+                            val pos = JsonCodec.asInt(row["position"], idxS + 1)
+                            if (scid > 0) supPairs.add(pos to scid)
+                        }
+                    }
+                    supPairs.sortBy { it.first }
+                    if (supPairs.isNotEmpty()) {
+                        put("support_card_ids", supPairs.map { it.second })
+                    }
+                }
+                if (wireRaceHistory.isNotEmpty()) {
+                    put("race_history", wireRaceHistory)
+                }
                 if (gmPreview != null) {
                     put("gm", gmPreview)
                 }

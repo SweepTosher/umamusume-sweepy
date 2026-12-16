@@ -1,3 +1,5 @@
+bugged rn server sees turns 3 turns late brb
+
 # The actual original umamusume headless bot
 
 

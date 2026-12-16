@@ -3,7 +3,7 @@
 
 Swapped to generalist model ts can technically be wired up to play Tetris lol.
 
-Modes
+#Modes     
 Scoremaxxer: Just demo to test if the simulator works not much use lol unless apart from posting UE on twitter or smth.   
 
 Parent Farmer: Aims for 3500 gross SP then tries to hit 600/1100 on as many stat as possible + skill hunting and all the stuff u expect from a parent farmer.        

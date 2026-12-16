@@ -1,11 +1,14 @@
 # The actual original umamusume headless bot
 
 
-Grand masters demo out. parent farmer prob tmr  and ace maker next week.
+Swapped to generalist model ts can technically be wired up to play Tetris lol.
 
-testing new architecture brb current parent farmer is just a placeholder i bodged in 2hrs lol actual one coming soon trust
+Modes
+Scoremaxxer: Just demo to test if the simulator works not much use lol unless apart from posting UE on twitter or smth.   
 
-Just a taste of what's to come. I need to increase the speed of my race sim before this can be tuned for CMS. (Prob mid GM depends on my working hours/free time)
+Parent Farmer: Aims for 3500 gross SP then tries to hit 600/1100 on as many stat as possible + skill hunting and all the stuff u expect from a parent farmer.        
+
+Ace factory: In progress still speeding up my race sim.      
 
 Keys are infinite for now. Might cut back if my laptop gets stressed too much.
 

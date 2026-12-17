@@ -1,9 +1,7 @@
-bugged rn server sees turns 3 turns late brb
-
 # The actual original umamusume headless bot
 
 
-Swapped to generalist model ts can technically be wired up to play Tetris lol.
+Swapped to generalist model ts can technically be wired up to play Tetris/Snake lol.
 
 #Modes     
 Scoremaxxer: Just demo to test if the simulator works not much use lol unless apart from posting UE on twitter or smth.   

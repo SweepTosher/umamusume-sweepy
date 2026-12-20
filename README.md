@@ -1,7 +1,7 @@
 # The actual original umamusume headless bot
 
 
-Swapped to generalist model ts can technically be wired up to play Tetris/Snake lol.
+Fixed scoremaxxer using the wrong critic for the past 3 days on accident 
 
 #Modes     
 Scoremaxxer: Just demo to test if the simulator works not much use lol unless apart from posting UE on twitter or smth.   

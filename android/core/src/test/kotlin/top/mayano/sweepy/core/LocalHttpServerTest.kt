@@ -1218,4 +1218,161 @@ class LocalHttpServerTest {
         assertEquals(listOf(201601, 200462), brainOpts["parent_target_skills"])
         assertEquals(mapOf("400005105" to 1, "830080001:30080" to 1), brainOpts["parent_event_locks"])
     }
+
+    @Test
+    fun gmClawMachineWinsWithGreatSuccessAndDrainsOutcomeEvent(@TempDir tmp: Path) {
+        val store = RuntimeStore(tmp.resolve("rt"))
+        val viewerId = 123456789L
+        val udid = "749cc182-4824-4f40-bbee-63639c60aaca"
+        val udidRaw = UmaCrypto.getRawUdid(udid)
+        val authHex = "ab".repeat(48)
+        val authBytes = UmaCrypto.hexToBytes(authHex)
+
+        val calledEndpoints = mutableListOf<String>()
+        var capturedMinigameReq: Map<String, Any?>? = null
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            if (url.startsWith(UmaClient.BASE_URL)) {
+                val ep = url.removePrefix(UmaClient.BASE_URL)
+                calledEndpoints.add(ep)
+                val buf = okio.Buffer()
+                req.body?.writeTo(buf)
+                val unpackedReq = JsonCodec.asMap(UmaCrypto.unpack(buf.readByteArray(), udid).payload) ?: emptyMap()
+                if (ep == "single_mode_venus/minigame_end") {
+                    capturedMinigameReq = unpackedReq
+                    val respData = linkedMapOf<String, Any?>(
+                        "response_code" to 1,
+                        "data" to linkedMapOf(
+                            "chara_info" to linkedMapOf(
+                                "single_mode_chara_id" to 9102L,
+                                "scenario_id" to 5,
+                                "card_id" to 103201,
+                                "turn" to 33,
+                                "playing_state" to 5,
+                            ),
+                            "unchecked_event_array" to listOf(
+                                linkedMapOf(
+                                    "event_id" to 6003,
+                                    "chara_id" to 1032,
+                                    "story_id" to 501032727,
+                                    "event_contents_info" to linkedMapOf(
+                                        "choice_array" to listOf(linkedMapOf("select_index" to 1)),
+                                    ),
+                                    "minigame_result" to unpackedReq["result"],
+                                ),
+                            ),
+                        ),
+                    )
+                    val packed = UmaCrypto.pack(UmaCrypto.makeSid(viewerId.toString(), udid), udidRaw, authBytes, respData, udid)
+                    return@Interceptor Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(packed.toResponseBody("application/x-msgpack".toMediaType()))
+                        .build()
+                }
+                if (ep == "single_mode_venus/check_event") {
+                    val respData = linkedMapOf<String, Any?>(
+                        "response_code" to 1,
+                        "data" to linkedMapOf(
+                            "chara_info" to linkedMapOf(
+                                "single_mode_chara_id" to 9102L,
+                                "scenario_id" to 5,
+                                "card_id" to 103201,
+                                "turn" to 34,
+                                "playing_state" to 1,
+                            ),
+                            "unchecked_event_array" to emptyList<Any>(),
+                        ),
+                    )
+                    val packed = UmaCrypto.pack(UmaCrypto.makeSid(viewerId.toString(), udid), udidRaw, authBytes, respData, udid)
+                    return@Interceptor Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(packed.toResponseBody("application/x-msgpack".toMediaType()))
+                        .build()
+                }
+            }
+            if (url == "https://brain.test.invalid/sweepy/v1/gm/decide") {
+                return@Interceptor Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(409)
+                    .message("Conflict")
+                    .body("""{"detail":"Career finished","code":"career_complete"}""".toResponseBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            }
+            if (url == "https://brain.test.invalid/sweepy/v1/gm/close") {
+                return@Interceptor Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("""{"ok":true}""".toResponseBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            }
+            error("Unexpected URL: $url")
+        }
+
+        val offlineHttp = OkHttpClient.Builder().addInterceptor(interceptor).build()
+        val umaClient = UmaClient(
+            http = offlineHttp,
+            udidStr = udid,
+            deviceId = "ef".repeat(20),
+            deviceName = "Windows PC",
+            graphicsDevice = "Direct3D 11",
+            ipAddress = "127.0.0.1",
+            platformOs = DeviceIdentity.PORTABLE_WINDOWS_OS,
+            viewerId = viewerId,
+            authKeyHex = authHex,
+            steamId = "76561198000000002",
+            steamTicket = "",
+            appVer = UmaClient.DEFAULT_APP_VER,
+            resVer = "10008795",
+            provider = null,
+            timing = TimingDna(store.timingSeedFile, disabled = true),
+        )
+        val brain = BrainClient("https://brain.test.invalid/sweepy", "gm-crane-key", offlineHttp)
+        val runner = CareerRunner(fastSleep = true, accountSalt = store.accountSalt(), runtimeDir = store.runtimeDir)
+        val initialState = linkedMapOf<String, Any?>(
+            "chara_info" to linkedMapOf(
+                "single_mode_chara_id" to 9102L,
+                "scenario_id" to 5,
+                "card_id" to 103201,
+                "turn" to 33,
+                "playing_state" to 6,
+            ),
+            "home_info" to linkedMapOf("available_continue_num" to 3, "command_info_array" to emptyList<Any?>()),
+            "venus_data_set" to linkedMapOf<String, Any?>(),
+            "unchecked_event_array" to emptyList<Any?>(),
+        )
+        val snap = runner.runSync(
+            umaClient,
+            brain,
+            scenarioId = 5,
+            mode = "scoremaxxer",
+            initialState = initialState,
+            maxSteps = 5,
+        )
+        assertEquals(true, snap["finished"])
+        assertEquals(listOf("single_mode_venus/minigame_end", "single_mode_venus/check_event"), calledEndpoints)
+        val reqMap = capturedMinigameReq!!
+        assertEquals(33, JsonCodec.asInt(reqMap["current_turn"]))
+        val resMap = JsonCodec.asMap(reqMap["result"])!!
+        assertEquals(3, JsonCodec.asInt(resMap["result_state"]))
+        val rv = JsonCodec.asInt(resMap["result_value"])
+        assertTrue(rv in 6..13)
+        val details = JsonCodec.asList(resMap["result_detail_array"])!!
+        assertEquals(rv, details.size)
+        val first = JsonCodec.asMap(details[0])!!
+        assertEquals(1, JsonCodec.asInt(first["get_id"]))
+        assertEquals(1032, JsonCodec.asInt(first["chara_id"]))
+        assertEquals(2, JsonCodec.asInt(first["dress_id"]))
+        assertEquals("Catch01", first["motion"])
+        assertTrue(first["face"] in listOf("WaraiB", "WaraiC", "WaraiD"))
+    }
 }

@@ -862,6 +862,99 @@ class CareerRunner(
         throw IllegalStateException("64 undrained single-choice events in a row")
     }
 
+    private fun sampleCranePlushieCount(): Int {
+        val values = intArrayOf(6, 7, 8, 9, 10, 11, 12, 13)
+        val weights = intArrayOf(234, 189, 153, 124, 100, 81, 66, 53)
+        var r = kotlin.random.Random.nextInt(1000)
+        for (i in values.indices) {
+            r -= weights[i]
+            if (r < 0) return values[i]
+        }
+        return values.last()
+    }
+
+    private fun buildCraneResult(chara: Map<String, Any?>?, count: Int = sampleCranePlushieCount()): LinkedHashMap<String, Any?> {
+        if (count <= 0) {
+            return linkedMapOf(
+                "result_state" to 1,
+                "result_value" to 0,
+                "result_detail_array" to null,
+            )
+        }
+        val cardId = JsonCodec.asInt(chara?.get("card_id"), 0)
+        val charaId = if (cardId >= 100000) {
+            cardId / 100
+        } else {
+            val rawCid = JsonCodec.asInt(chara?.get("chara_id"), 0)
+            if (rawCid >= 1000) rawCid else 1001
+        }
+        val faces = arrayOf("WaraiB", "WaraiC", "WaraiD")
+        val details = ArrayList<LinkedHashMap<String, Any?>>(count)
+        for (i in 0 until count) {
+            details.add(
+                linkedMapOf(
+                    "get_id" to (i + 1),
+                    "chara_id" to charaId,
+                    "dress_id" to 2,
+                    "motion" to "Catch01",
+                    "face" to faces[kotlin.random.Random.nextInt(faces.size)],
+                ),
+            )
+        }
+        return linkedMapOf(
+            "result_state" to 3,
+            "result_value" to count,
+            "result_detail_array" to details,
+        )
+    }
+
+    private fun completeMinigameIfActive(state: LinkedHashMap<String, Any?>): Boolean {
+        val chara = JsonCodec.asMap(state["chara_info"]) ?: emptyMap()
+        if (JsonCodec.asInt(chara["playing_state"], 0) != 6) return false
+        val events = JsonCodec.asList(state["unchecked_event_array"])
+        if (events != null && events.isNotEmpty()) return false
+        val firstCount = sampleCranePlushieCount()
+        val retryCounts = if (firstCount > 6) intArrayOf(firstCount, 6, 0) else intArrayOf(firstCount, 0)
+        val turnInit = JsonCodec.asInt(chara["turn"], 1).coerceAtLeast(1)
+        val endpoint = scenarioEp("minigame_end")
+        for (attempt in retryCounts.indices) {
+            checkStop()
+            val charaNow = JsonCodec.asMap(state["chara_info"]) ?: chara
+            if (JsonCodec.asInt(charaNow["playing_state"], 0) != 6) return true
+            val turnNow = JsonCodec.asInt(charaNow["turn"], turnInit).coerceAtLeast(1)
+            val mgResult = buildCraneResult(charaNow, retryCounts[attempt])
+            val res = try {
+                rpc(
+                    endpoint,
+                    linkedMapOf(
+                        "result" to mgResult,
+                        "current_turn" to turnNow,
+                    ),
+                )
+            } catch (exc: StateRecoveryException) {
+                if (attempt + 1 >= retryCounts.size) throw exc
+                val gotTry = JsonCodec.asInt(mgResult["result_value"], 0)
+                val nextCount = retryCounts[attempt + 1]
+                recordHistory(
+                    turnNow,
+                    "Recovery",
+                    "Claw machine ($gotTry plushies) rejected; retrying with $nextCount",
+                    "minigame_fallback",
+                )
+                reloadCareerState(state, updateTelemetryFlag = false)
+                updateTelemetry(state)
+                continue
+            }
+            mergeCareerState(state, unwrapEnvelope(res))
+            updateTelemetry(state)
+            val got = JsonCodec.asInt(mgResult["result_value"], 0)
+            val label = if (got > 0) "Won claw machine ($got plushies)" else "Completed claw machine"
+            recordHistory(turnNow, "Minigame", label, "Turn $turnNow")
+            return true
+        }
+        return false
+    }
+
     private fun setViewerHash(c: UmaClient) {
         val rawVid = c.viewerId.toString().trim()
         if (rawVid.isEmpty() || rawVid == "0") {
@@ -1707,20 +1800,26 @@ class CareerRunner(
         }
 
         if (endpoint.endsWith("/check_event") || endpoint.endsWith("/live_start") || endpoint.endsWith("/minigame_end")) {
-            val res = rpc(endpoint, payload)
+            val reqPayload = LinkedHashMap<String, Any?>(payload)
+            if (endpoint.endsWith("/minigame_end") && JsonCodec.asMap(reqPayload["result"]) == null) {
+                reqPayload["result"] = buildCraneResult(JsonCodec.asMap(state["chara_info"]))
+            }
+            val res = rpc(endpoint, reqPayload)
             mergeCareerState(state, unwrapEnvelope(res))
             updateTelemetry(state)
             when {
                 endpoint.endsWith("/check_event") -> {
-                    val choiceNum = payload["choice_number"] ?: 0
-                    recordHistory(turn, "Choice", "Event ${payload["event_id"]} -> choice $choiceNum", "Brain choice")
+                    val choiceNum = reqPayload["choice_number"] ?: 0
+                    recordHistory(turn, "Choice", "Event ${reqPayload["event_id"]} -> choice $choiceNum", "Brain choice")
                 }
                 endpoint.endsWith("/live_start") -> {
                     val mastered = lock.withLock { telemetrySongs["mastered"] ?: 0 }
                     recordHistory(turn, "Concert", "Started Grand Live concert", "Songs: $mastered")
                 }
                 else -> {
-                    recordHistory(turn, "Minigame", "Completed minigame", "Turn $turn")
+                    val got = JsonCodec.asInt(JsonCodec.asMap(reqPayload["result"])?.get("result_value"), 0)
+                    val label = if (got > 0) "Won claw machine ($got plushies)" else "Completed minigame"
+                    recordHistory(turn, "Minigame", label, "Turn $turn")
                 }
             }
             return
@@ -1878,6 +1977,11 @@ class CareerRunner(
                 try {
                     drainSingleChoiceEvents(state)
                     checkStop()
+                    if (completeMinigameIfActive(state)) {
+                        checkStop()
+                        drainSingleChoiceEvents(state)
+                        checkStop()
+                    }
                     if (autobuySkillsEnabled() && !_terminalSkillsBought && !isCmActive() && modelMode != "parent_farmer") {
                         buyTerminalSkills(state)
                     }

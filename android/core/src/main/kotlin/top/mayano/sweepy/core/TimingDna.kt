@@ -137,7 +137,7 @@ class TimingDna(
             "recovery_trainer_point" to Triple(0.62, 4.55, 1.06),
             "multi_item_exchange" to Triple(4.20, 13.79, 8.29),
             "multi_item_use" to Triple(2.99, 9.87, 5.67),
-            "minigame_end" to Triple(1.11, 3.90, 1.88),
+            "minigame_end" to Triple(22.0, 48.0, 32.0),
             "race_end" to Triple(1.85, 3.90, 2.01),
             "race_entry" to Triple(0.73, 4.94, 0.78),
             "change_running_style" to Triple(0.73, 4.94, 0.78),

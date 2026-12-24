@@ -28,7 +28,7 @@ _BASE_DELAYS: dict[str, tuple[float, float, float]] = {
     "recovery_trainer_point": (0.62, 4.55, 1.06),
     "multi_item_exchange": (4.20, 13.79, 8.29),
     "multi_item_use": (2.99, 9.87, 5.67),
-    "minigame_end": (1.11, 3.90, 1.88),
+    "minigame_end": (22.0, 48.0, 32.0),
     "race_end": (1.85, 3.90, 2.01),
     "race_entry": (0.73, 4.94, 0.78),
     "change_running_style": (0.73, 4.94, 0.78),

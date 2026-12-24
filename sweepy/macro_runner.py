@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import random
 import threading
 import time
 from pathlib import Path
@@ -225,6 +226,54 @@ def _event_choices(event: dict[str, Any]) -> list[Any]:
     if isinstance(direct, list):
         return direct
     return []
+
+
+_CRANE_PRIZE_FACES = ("WaraiB", "WaraiC", "WaraiD")
+_CRANE_DEFAULT_DRESS_ID = 2
+_CRANE_NORMAL_MOTION = "Catch01"
+_CRANE_COUNT_VALUES = (6, 7, 8, 9, 10, 11, 12, 13)
+_CRANE_COUNT_WEIGHTS = (234, 189, 153, 124, 100, 81, 66, 53)
+
+
+def _sample_crane_plushie_count() -> int:
+    return random.choices(_CRANE_COUNT_VALUES, weights=_CRANE_COUNT_WEIGHTS, k=1)[0]
+
+
+def _crane_retry_ladder(first_count: int) -> tuple[int, ...]:
+    if first_count > 6:
+        return (first_count, 6, 0)
+    return (first_count, 0)
+
+
+def _build_crane_result(chara: Any, *, count: int | None = None) -> dict[str, Any]:
+    resolved = _sample_crane_plushie_count() if count is None else int(count)
+    if resolved <= 0:
+        return {
+            "result_state": 1,
+            "result_value": 0,
+            "result_detail_array": None,
+        }
+    chara_map = chara if isinstance(chara, dict) else {}
+    card_id = int(chara_map.get("card_id") or 0)
+    if card_id >= 100000:
+        chara_id = card_id // 100
+    else:
+        raw_cid = int(chara_map.get("chara_id") or 0)
+        chara_id = raw_cid if raw_cid >= 1000 else 1001
+    return {
+        "result_state": 3,
+        "result_value": resolved,
+        "result_detail_array": [
+            {
+                "get_id": i + 1,
+                "chara_id": chara_id,
+                "dress_id": _CRANE_DEFAULT_DRESS_ID,
+                "motion": _CRANE_NORMAL_MOTION,
+                "face": random.choice(_CRANE_PRIZE_FACES),
+            }
+            for i in range(resolved)
+        ],
+    }
 
 
 class MacroCareerRunner:
@@ -1064,6 +1113,50 @@ class MacroCareerRunner:
             self._update_telemetry(state)
         raise RuntimeError("64 undrained single-choice events in a row")
 
+    def _complete_minigame_if_active(self, state: dict[str, Any]) -> bool:
+        chara = state.get("chara_info") if isinstance(state.get("chara_info"), dict) else {}
+        if int(chara.get("playing_state") or 0) != 6:
+            return False
+        events = state.get("unchecked_event_array") or []
+        if isinstance(events, list) and events:
+            return False
+        rec_err_cls = _state_recovery_error_cls()
+        turn = max(1, int(chara.get("turn") or 1))
+        endpoint = self._scenario_ep("minigame_end")
+        ladder = _crane_retry_ladder(_sample_crane_plushie_count())
+        for idx, count in enumerate(ladder):
+            self._check_stop()
+            chara_now = state.get("chara_info") if isinstance(state.get("chara_info"), dict) else chara
+            if int(chara_now.get("playing_state") or 0) != 6:
+                return True
+            turn_now = max(1, int(chara_now.get("turn") or turn))
+            mg_result = _build_crane_result(chara_now, count=count)
+            try:
+                res = self._rpc(
+                    endpoint,
+                    {"result": mg_result, "current_turn": turn_now},
+                )
+            except rec_err_cls:
+                if idx + 1 >= len(ladder):
+                    raise
+                next_count = ladder[idx + 1]
+                self._record_history(
+                    turn_now,
+                    "Recovery",
+                    f"Claw machine ({mg_result['result_value']} plushies) rejected; retrying with {next_count}",
+                    "minigame_fallback",
+                )
+                self._reload_career_state(state, update_telemetry=False)
+                self._update_telemetry(state)
+                continue
+            _merge_career_state(state, _unwrap_envelope(res))
+            self._update_telemetry(state)
+            got = int(mg_result["result_value"])
+            label = f"Won claw machine ({got} plushies)" if got > 0 else "Completed claw machine"
+            self._record_history(turn_now, "Minigame", label, f"Turn {turn_now}")
+            return True
+        return False
+
     def _set_viewer_hash(self, client: Any) -> None:
         raw_vid = str(getattr(client, "viewer_id", "") or "").strip()
         if not raw_vid or raw_vid == "0":
@@ -1884,16 +1977,22 @@ class MacroCareerRunner:
             return
 
         if endpoint.endswith(("/check_event", "/live_start", "/minigame_end")):
-            res = self._rpc(endpoint, payload)
+            req_payload = dict(payload)
+            if endpoint.endswith("/minigame_end") and not isinstance(req_payload.get("result"), dict):
+                req_payload["result"] = _build_crane_result(state.get("chara_info"))
+            res = self._rpc(endpoint, req_payload)
             _merge_career_state(state, _unwrap_envelope(res))
             self._update_telemetry(state)
             if endpoint.endswith("/check_event"):
-                choice_num = payload.get("choice_number", 0)
-                self._record_history(turn, "Choice", f"Event {payload.get('event_id')} -> choice {choice_num}", "Brain choice")
+                choice_num = req_payload.get("choice_number", 0)
+                self._record_history(turn, "Choice", f"Event {req_payload.get('event_id')} -> choice {choice_num}", "Brain choice")
             elif endpoint.endswith("/live_start"):
                 self._record_history(turn, "Concert", "Started Grand Live concert", f"Songs: {self._telemetry_songs['mastered']}")
             else:
-                self._record_history(turn, "Minigame", "Completed minigame", f"Turn {turn}")
+                mg_res = req_payload.get("result") if isinstance(req_payload.get("result"), dict) else {}
+                got = int(mg_res.get("result_value") or 0)
+                label = f"Won claw machine ({got} plushies)" if got > 0 else "Completed minigame"
+                self._record_history(turn, "Minigame", label, f"Turn {turn}")
             return
 
         if endpoint.endswith("/race_entry"):
@@ -2056,6 +2155,10 @@ class MacroCareerRunner:
                 try:
                     self._drain_single_choice_events(state)
                     self._check_stop()
+                    if self._complete_minigame_if_active(state):
+                        self._check_stop()
+                        self._drain_single_choice_events(state)
+                        self._check_stop()
                     if (
                         _autobuy_skills_enabled(self._runtime_dir)
                         and not self._terminal_skills_bought

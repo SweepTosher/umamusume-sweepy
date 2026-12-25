@@ -327,33 +327,6 @@ a:focus-visible,
   pointer-events: auto;
 }
 
-body[data-running="1"] .topbar::after {
-  content: "";
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 2px;
-  z-index: 60;
-  pointer-events: none;
-  background: linear-gradient(
-    90deg,
-    rgba(226, 160, 74, 0.14) 0%,
-    rgba(226, 160, 74, 0.56) 34%,
-    #fce0a6 50%,
-    rgba(226, 160, 74, 0.56) 66%,
-    rgba(226, 160, 74, 0.14) 100%
-  );
-  background-size: 200% 100%;
-  box-shadow: 0 0 12px rgba(226, 160, 74, 0.48);
-  animation: oikomiScan 2.2s linear infinite;
-}
-
-@keyframes oikomiScan {
-  0% { background-position: 100% 0; }
-  100% { background-position: -100% 0; }
-}
-
 body.pre-login .topbar,
 body.pre-login #keybar-editor {
   display: none;
@@ -1739,8 +1712,6 @@ body[data-running="1"] #stop-career-btn:hover:not(:disabled) {
   background: #ffe2a2;
   box-shadow: 0 0 9px #ffb04f;
 }
-body[data-running="1"] .milestone-fill::after { animation: career-pulse 1.6s ease-in-out infinite alternate; }
-@keyframes career-pulse { to { box-shadow: 0 0 12px 4px #ff99288a; } }
 [data-standby="1"] .milestone-rail, [data-mode="parent_farmer"] .milestone-rail { display:none; }
 
 .run-modifiers {
@@ -4851,11 +4822,6 @@ body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
   .loading-edge-fill {
     animation: none;
     width: 100%;
-  }
-
-  body[data-running="1"] .topbar::after {
-    animation: none;
-    background-size: 100% 100%;
   }
 
   *,

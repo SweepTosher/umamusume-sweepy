@@ -78,8 +78,9 @@ const state = {
 const TOTAL_TURNS = 78;
 const CONNECTION_LOST = "Connection lost. Reconnecting...";
 const STATUS_NO_CAREER = "Start a career in-game to begin.";
-const STATUS_FINISHED = "Career finished. Start a new one in-game.";
-const CAREER_STATUS_MESSAGES = [STATUS_NO_CAREER, STATUS_FINISHED];
+const STATUS_FINISHED = "Start a new career in-game to run again.";
+const STATUS_FINISHED_ACTIVE = "Career complete. Buy skills and finish in-game.";
+const CAREER_STATUS_MESSAGES = [STATUS_NO_CAREER, STATUS_FINISHED, STATUS_FINISHED_ACTIVE];
 const DEFAULT_SCENARIOS = [
     {
         scenario_id: 3,
@@ -2559,7 +2560,7 @@ function renderCmPanel(session) {
         0: "Solo: evaluates this Uma's own individual winrate (0 teammates).",
         1: isAceDebuffer
             ? "Ace (Debuffer target): select your 2 veteran ace teammates below so the model trains around them."
-            : "Ace: optional 0–2 veteran teammates (blank = auto-supplied mates).",
+            : "Ace: optional 0-2 veteran teammates (blank = auto-supplied mates).",
         2: "Support (Debuffer): evaluates full 3-Uma team winrate around your 2 selected veterans. Requires 2 distinct veterans.",
         3: "Support (Blocker): Front-runner blocker serving your 2 selected veterans. Requires 2 distinct veterans.",
     };
@@ -2985,7 +2986,7 @@ function paintElapsedClock() {
         secs += Math.max(0, (Date.now() - state.runSyncAt) * 0.001);
     }
     const activeOrRan = state.runIsActive || secs > 0 || runner.finished === true || runner.stopped === true;
-    setFolioText("folio-elapsed-val", activeOrRan ? formatElapsedSec(secs) : "—");
+    setFolioText("folio-elapsed-val", activeOrRan ? formatElapsedSec(secs) : "-");
 }
 
 function syncElapsedClock(runner) {
@@ -3006,6 +3007,66 @@ function syncElapsedClock(runner) {
         failNode.textContent = String(failed);
         failNode.classList.toggle("is-warn", failed > 0);
     }
+}
+
+function isRunnerFinishedInView(session, viewScen) {
+    const runner = (session && session.runner) || {};
+    if (runner.finished !== true || runner.running === true) {
+        return false;
+    }
+    const scen = Number(pick(viewScen, state.selectedScenario)) || 5;
+    const runnerScen = Number(runner.scenario_id || 0);
+    if (runnerScen !== 0 && runnerScen !== scen) {
+        return false;
+    }
+    const career = activeCareerInfo(session);
+    if (career && Number(career.scenario_id || 0) === scen) {
+        const cCid = String(career.card_id || "");
+        const rCid = String(runner.card_id || "");
+        if (cCid && rCid && cCid !== rCid) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function formatFinishedMeta(runner) {
+    const result = (runner && runner.result) || {};
+    const turn = Number(pick(result.turn, pick(runner && runner.turn, 0))) || 0;
+    const parts = [];
+    if (turn > 0) {
+        parts.push(`TURN ${turn} / ${TOTAL_TURNS}`);
+    }
+    if (result.rank_score != null) {
+        const scoreNum = Number(result.rank_score);
+        const scoreStr = Number.isFinite(scoreNum) ? scoreNum.toLocaleString("en-US") : String(result.rank_score);
+        parts.push(`SCORE ${scoreStr}`);
+    }
+    if (result.rank != null) {
+        parts.push(`RANK ${result.rank}`);
+    }
+    return parts.join(" · ") || "COMPLETE";
+}
+
+function formatFinishedActiveLine(runner) {
+    const result = (runner && runner.result) || {};
+    const parts = [];
+    if (result.rank_score != null) {
+        const scoreNum = Number(result.rank_score);
+        const scoreStr = Number.isFinite(scoreNum) ? scoreNum.toLocaleString("en-US") : String(result.rank_score);
+        parts.push(`Score ${scoreStr}`);
+    }
+    if (result.rank != null) {
+        parts.push(`Rank ${result.rank}`);
+    }
+    if (parts.length) {
+        return `Career complete. ${parts.join(" · ")}.`;
+    }
+    if (result.reason && result.reason !== "career_complete") {
+        const reason = String(result.reason).replace(/_/g, " ").trim();
+        return reason ? `Career complete (${reason}).` : STATUS_FINISHED_ACTIVE;
+    }
+    return STATUS_FINISHED_ACTIVE;
 }
 
 function syncScenarioArt(scenarioId) {
@@ -3054,7 +3115,8 @@ function syncScenarioArt(scenarioId) {
     const runnerTurn = Number(pick(runner.turn, 0));
     const turn = careerInView ? Math.max(runnerTurn, Number(career.turn || 0)) : 0;
 
-    setFolioText("folio-kicker", careerInView ? "ACTIVE TRAINEE" : "STANDBY");
+    const finishedInView = isRunnerFinishedInView(session, viewScen);
+    setFolioText("folio-kicker", careerInView ? "ACTIVE TRAINEE" : (finishedInView ? formatFinishedMeta(runner) : "STANDBY"));
     setFolioText("folio-chara-name", displayName);
     setFolioText("stage-echo-name", careerInView ? String(displayName || "SWEEPY").toUpperCase() : String(scenLabel || "SWEEPY").toUpperCase());
     setFolioText("stage-vert-jp", viewScen === 3 ? "グランドライブ" : "グランドマスターズ");
@@ -3071,7 +3133,7 @@ function syncScenarioArt(scenarioId) {
         setFolioText("folio-chara-sub", career ? "" : scenLabel);
     }
 
-    setFolioText("folio-trainer-val", (account && account.trainer_name) || "—");
+    setFolioText("folio-trainer-val", (account && account.trainer_name) || "-");
     setFolioText("folio-model-val", (modMeta && modMeta.label) || "Scoremaxxer");
     syncElapsedClock(runner);
     syncStandbySwitchButton(session);
@@ -3100,6 +3162,7 @@ function syncScenarioArt(scenarioId) {
         bookHost.dataset.traineeIsSweep = isSweep ? "1" : "0";
         bookHost.dataset.artMode = (hasTrainee && !isSweep) ? "trainee" : "hero";
         bookHost.dataset.standby = careerInView ? "0" : "1";
+        bookHost.dataset.finished = finishedInView ? "1" : "0";
     }
     if (!hasTrainee || isSweep) {
         state.portraitSlug = slug || "";
@@ -3386,9 +3449,11 @@ function updateCareerStatusLine(session) {
     }
     const career = activeCareerInfo(session);
     const runner = session.runner || {};
+    const viewScen = Number(state.selectedScenario || 5);
+    const finishedInView = isRunnerFinishedInView(session, viewScen);
     if (!career) {
-        if (runner.finished === true) {
-            setStatus(STATUS_FINISHED, "ok");
+        if (finishedInView) {
+            setStatus(STATUS_FINISHED, "");
         } else {
             setStatus(STATUS_NO_CAREER, "");
         }
@@ -3399,16 +3464,21 @@ function updateCareerStatusLine(session) {
         setStatus(`Career scenario ${activeScen} is not supported.`, "error");
         return;
     }
-    if (activeScen !== Number(state.selectedScenario)) {
+    if (activeScen !== viewScen) {
         const meta = getScenarioMeta(activeScen, session);
         const chapName = meta ? meta.label : `Scenario ${activeScen}`;
         setStatus(`Active career is in ${chapName}. Switch to that tab to resume.`, "error");
+        return;
+    }
+    if (finishedInView) {
+        setStatus(formatFinishedActiveLine(runner), "");
         return;
     }
     const statusNode = $("exec-status-line");
     const statusText = statusNode ? statusNode.textContent || "" : "";
     if (
         CAREER_STATUS_MESSAGES.includes(statusText) ||
+        statusText.startsWith("Career complete") ||
         statusText.startsWith("Career scenario ") ||
         statusText.startsWith("Active career is in ")
     ) {
@@ -3485,14 +3555,15 @@ function renderCareer(session) {
     if (nameNode) {
         const viewScen = Number(state.selectedScenario || 5);
         const matchesView = career.active === true && Number(career.scenario_id || 0) === viewScen;
+        const finishedStandby = !matchesView && career.active !== true && isRunnerFinishedInView(session, viewScen);
         const scenMeta = getScenarioMeta(viewScen, session);
         const scenName = (scenMeta && scenMeta.label) || (viewScen === 3 ? "Grand Live" : "Grand Masters");
         const fallbackName = career.scenario_label ? `${career.scenario_label} CAREER` : "ACTIVE CAREER";
         const label = matchesView
             ? String(career.name || fallbackName).toUpperCase()
-            : (career.active === true ? scenName.toUpperCase() : "No Active Career");
+            : (career.active === true ? scenName.toUpperCase() : (finishedStandby ? "Career Complete" : "No Active Career"));
         nameNode.textContent = label;
-        nameNode.classList.toggle("is-placeholder", !matchesView);
+        nameNode.classList.toggle("is-placeholder", !matchesView && !finishedStandby);
     }
 }
 
@@ -3516,19 +3587,21 @@ function renderAccountStrip(session) {
 function renderRunner(runner) {
     document.body.dataset.running = runner?.running ? "1" : "0";
     if (!runner) return;
+    const viewScen = Number(state.selectedScenario || 5);
+    const finishedInView = isRunnerFinishedInView(state.session, viewScen);
     const badge = $("hud-runner-badge");
     if (badge) {
-        const status = String(runner.status || "idle").toUpperCase();
+        const rawStatus = String(runner.status || "idle").toUpperCase();
+        const status = rawStatus === "FINISHED" && !finishedInView ? "IDLE" : rawStatus;
         badge.textContent = status;
         badge.classList.toggle("is-running", runner.running === true);
-        badge.classList.toggle("is-finished", runner.finished === true);
+        badge.classList.toggle("is-finished", finishedInView);
         badge.classList.toggle("is-error", status === "ERROR");
     }
     const clocks = $("hud-clocks-used");
     if (clocks) {
         clocks.textContent = String(pick(runner.clocks_used, 0));
     }
-    const viewScen = Number(state.selectedScenario || 5);
     const career = activeCareerInfo(state.session);
     const runnerTurn = Number(pick(runner.turn, 0));
     const careerMatchesView = Boolean(career && Number(career.scenario_id) === viewScen);
@@ -3542,14 +3615,14 @@ function renderRunner(runner) {
             ? Number(career.turn || 0)
             : 0;
     const hasData = runnerMatchesView && runnerTurn > 0;
-    const shown = (value) => (hasData ? String(value) : "—");
+    const shown = (value) => (hasData ? String(value) : "-");
     const turn = $("hud-turn-val");
     if (turn) {
         const displayTurn = runnerMatchesView ? (runnerTurn > 0 ? runnerTurn : idleCareerTurn) : (careerMatchesView ? idleCareerTurn : 0);
         turn.innerHTML = "";
         const curSpan = displayTurn > 0
             ? make("span", "turn-cur", String(displayTurn))
-            : make("span", "turn-cur is-standby", "—");
+            : make("span", "turn-cur is-standby", "-");
         const sepSpan = make("span", "turn-sep", " / ");
         const maxSpan = make("span", "turn-max", String(TOTAL_TURNS));
         turn.append(curSpan, sepSpan, maxSpan);
@@ -3557,7 +3630,7 @@ function renderRunner(runner) {
     const stats = runner.stats || {};
     const hpText = $("hud-hp-text");
     if (hpText) {
-        hpText.textContent = hasData ? `${pick(stats.hp, 0)} / ${pick(stats.max_hp, 100)}` : "— / —";
+        hpText.textContent = hasData ? `${pick(stats.hp, 0)} / ${pick(stats.max_hp, 100)}` : "- / -";
     }
     const hpFill = $("hud-hp-fill");
     if (hpFill) {
@@ -3575,7 +3648,7 @@ function renderRunner(runner) {
             moodBadge.textContent = MOOD_LABELS[mood - 1];
             moodBadge.classList.add(MOOD_CLASSES[mood - 1]);
         } else {
-            moodBadge.textContent = "—";
+            moodBadge.textContent = "-";
         }
     }
     const lastAction = $("hud-last-action");
@@ -3592,7 +3665,7 @@ function renderRunner(runner) {
         if (node) {
             const rawVal = pick(stats[field], 0);
             if (!hasData) {
-                node.textContent = "—";
+                node.textContent = "-";
             } else if (key === "fans" || key === "sp") {
                 const num = Number(rawVal);
                 node.textContent = Number.isFinite(num) ? num.toLocaleString("en-US") : String(rawVal);
@@ -3620,7 +3693,7 @@ function renderRunner(runner) {
     syncScenarioArt(state.selectedScenario);
     renderCareer(state.session || {});
     renderHistory(runnerMatchesView ? (runner.history || []) : []);
-    renderResult(runnerMatchesView ? runner.result : null);
+    renderResult(runnerMatchesView && !finishedInView ? runner.result : null);
     renderError(runnerMatchesView || careerMatchesView ? runner.error : null);
     const runBtn = $("run-career-btn");
     const stopBtn = $("stop-career-btn");
@@ -3861,12 +3934,23 @@ function renderResult(result) {
         return;
     }
     banner.style.display = "flex";
-    if (result.reason === "career_complete") {
-        banner.textContent = `FINISHED · CAREER COMPLETE · TURN ${pick(result.turn, "?")}`;
-    } else if (result.rank != null || result.rank_score != null) {
-        banner.textContent = `FINISHED · SCORE ${pick(result.rank_score, "?")} · RANK ${pick(result.rank, "?")}`;
+    if (result.rank != null || result.rank_score != null) {
+        const parts = [];
+        if (result.rank_score != null) {
+            const scoreNum = Number(result.rank_score);
+            const scoreStr = Number.isFinite(scoreNum) ? scoreNum.toLocaleString("en-US") : String(result.rank_score);
+            parts.push(`Score ${scoreStr}`);
+        }
+        if (result.rank != null) {
+            parts.push(`Rank ${result.rank}`);
+        }
+        banner.textContent = parts.join(" · ");
+    } else if (result.reason === "career_complete") {
+        const turn = Number(pick(result.turn, 0));
+        banner.textContent = turn > 0 ? `Career complete on turn ${turn}.` : "Career complete.";
     } else {
-        banner.textContent = `FINISHED · ${String(result.reason || "DONE").toUpperCase()}`;
+        const reason = String(result.reason || "Complete").replace(/_/g, " ").trim();
+        banner.textContent = reason ? `${reason[0].toUpperCase()}${reason.slice(1)}.` : "Career complete.";
     }
     updateBannerPresence();
 }

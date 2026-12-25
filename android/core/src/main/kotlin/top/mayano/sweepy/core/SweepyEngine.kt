@@ -722,7 +722,7 @@ class SweepyEngine(
         val (probeData, activeScen) = probeActiveCareer(umaClient)
         if (reqScen != null && activeScen != reqScen) {
             throw IllegalArgumentException(
-                "Active in-game career is ${scenarioLabel(activeScen)} — switch to that chapter to resume."
+                "Active in-game career is ${scenarioLabel(activeScen)}. Switch to that chapter to resume."
             )
         }
         if (!isModelUnlocked(activeScen, reqMode)) {

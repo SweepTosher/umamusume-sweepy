@@ -535,7 +535,7 @@ class SteamTicketProvider(
 
     fun submitSteamGuardCode(code: String, codeTypeOverride: Int? = null): Map<String, Any?> = synchronized(lock) {
         if (!hasQrState || credSteamId == 0L) {
-            throw SteamTicketException("Steam login session expired — sign in again", stage = "credentials_guard", resultCode = ERESULT_EXPIRED)
+            throw SteamTicketException("Steam login session expired. Sign in again", stage = "credentials_guard", resultCode = ERESULT_EXPIRED)
         }
         val cleanCode = code.trim().uppercase()
         require(cleanCode.isNotEmpty()) { "Enter your Steam Guard code" }
@@ -626,7 +626,7 @@ class SteamTicketProvider(
                 val logon = ProtoWire.LogonResponse.decode(respPkt.body)
                 if (logon.eresult != ERESULT_OK) {
                     val msg = if (logon.eresult == 84) {
-                        "Steam rate-limited sign-in (eresult=84) — wait a few minutes before retrying"
+                        "Steam rate-limited sign-in (eresult=84). Wait a few minutes before retrying"
                     } else {
                         "Steam ClientLogon failed (eresult=${logon.eresult})"
                     }
@@ -844,7 +844,7 @@ class SteamTicketProvider(
         fun friendlyEresultMessage(methodName: String, er: Int): String = when (er) {
             5 -> "Incorrect Steam username or password"
             65 -> "Incorrect email Steam Guard code"
-            84 -> "Too many Steam login attempts — wait before retrying"
+            84 -> "Too many Steam login attempts. Wait before retrying"
             88, 89 -> "Incorrect Steam Guard authenticator code"
             else -> "Steam rejected $methodName (eresult=$er)"
         }

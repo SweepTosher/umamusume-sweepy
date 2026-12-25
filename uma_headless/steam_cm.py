@@ -99,7 +99,7 @@ _GUARD_SLUGS = {
 _FRIENDLY_ERESULTS = {
     5: "Incorrect Steam username or password",
     65: "Incorrect email Steam Guard code",
-    84: "Too many Steam login attempts — wait before retrying",
+    84: "Too many Steam login attempts. Wait before retrying",
     88: "Incorrect Steam Guard authenticator code",
     89: "Incorrect Steam Guard authenticator code",
 }
@@ -1126,7 +1126,7 @@ class SteamTicketProvider:
         with self._lock:
             if self._cred_state is None or self._qr_state is None:
                 raise SteamTicketError(
-                    "Steam login session expired — sign in again",
+                    "Steam login session expired. Sign in again",
                     stage=stage,
                     result_code=ERESULT_EXPIRED,
                 )
@@ -1378,7 +1378,7 @@ class SteamTicketProvider:
                 logon_resp = CMsgClientLogonResponse.decode(resp_bytes)
                 if logon_resp.eresult != ERESULT_OK:
                     msg = (
-                        "Steam rate-limited sign-in (eresult=84) — wait a few minutes before retrying"
+                        "Steam rate-limited sign-in (eresult=84). Wait a few minutes before retrying"
                         if logon_resp.eresult == 84
                         else f"Steam ClientLogon failed (eresult={logon_resp.eresult})"
                     )

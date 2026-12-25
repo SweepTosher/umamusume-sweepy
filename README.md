@@ -18,7 +18,7 @@ Keys are infinite for now. Might cut back if my laptop gets stressed too much.
 
 ### PC
 
-Requires Python 3.11–3.14.
+Requires Python 3.11-3.14.
 
 ```bash
 git clone https://github.com/SweepTosher/umamusume-sweepy

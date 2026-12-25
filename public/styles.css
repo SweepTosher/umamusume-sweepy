@@ -461,7 +461,6 @@ body.pre-login #keybar-editor {
 .status-mark.is-finished::before,
 .runner-state.is-finished::before {
   background: var(--tosho-brass);
-  box-shadow: 0 0 8px rgba(226, 160, 74, 0.5);
 }
 
 .status-trigger {
@@ -882,9 +881,11 @@ button:disabled {
 }
 
 .banner.result {
-  border-left-color: var(--ok);
-  background: rgba(110, 196, 152, 0.11);
-  color: #d3f3e2;
+  padding: 0.36rem 0 0;
+  border-left: 0;
+  border-top: 1px solid rgba(244, 206, 158, 0.18);
+  background: transparent;
+  color: var(--ink-parchment);
 }
 
 .stage-bg,
@@ -1421,7 +1422,7 @@ body[data-running="1"] #hud-runner-badge::before {
 }
 
 .exec-status-line.error { color: #f08ca0; }
-.exec-status-line.ok { color: var(--ok); }
+.exec-status-line.ok { color: var(--tosho-brass-hi); }
 .exec-status-line:empty { display: none; }
 
 .stage-cmd-row {
@@ -2007,6 +2008,10 @@ body[data-running="1"] #stop-career-btn:hover:not(:disabled) {
 .career-proscenium[data-standby="1"] #folio-kicker {
   display: block;
   color: rgba(226, 160, 74, 0.78);
+}
+
+.career-proscenium[data-standby="1"][data-finished="1"] #folio-kicker {
+  color: #f1d199;
 }
 
 .career-proscenium[data-standby="1"] .exec-status-line {
@@ -3385,12 +3390,11 @@ body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
 }
 
 #utilities-status-badge.is-finished {
-  color: #d3f3e2;
+  color: #f1d199;
 }
 
 #utilities-status-badge.is-finished::before {
-  background: #6ec498;
-  box-shadow: 0 0 8px rgba(110, 196, 152, 0.6);
+  background: var(--tosho-brass);
 }
 
 .util-refresh-btn {
@@ -4844,7 +4848,7 @@ body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
 }
 
 #hud-runner-badge.is-error { color: #ff9789; }
-#hud-runner-badge.is-finished { color: #b6e5bd; }
+#hud-runner-badge.is-finished { color: #f1d199; }
 #dashboard-book :is(.field-lbl,.sec-meta,.sec-title,.meta-k,.label,.toggle-state),
 #utilities-book :is(.sec-title,.field-lbl,.sec-meta,.toggle-state) {
   font-size: 11px;
@@ -4987,6 +4991,11 @@ body[data-mode="parent_farmer"] #dashboard-book .hero-trainee-lockup { width: au
   }
   #dashboard-book .atelier-left { gap: 12px; min-width: 0; }
   #dashboard-book .mode-bar { gap: 8px; justify-content: space-between; }
+  #dashboard-book[data-standby="1"] #hud-runner-badge {
+    border-left: 0;
+    padding-left: 0;
+    text-shadow: 0 1px 10px rgba(10, 7, 9, 0.92);
+  }
   #model-tabs { gap: 12px; }
   #dashboard-book .hero-band { gap: 8px; }
   #dashboard-book .hero-turn { flex-direction: column; align-items: flex-end; }

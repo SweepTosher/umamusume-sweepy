@@ -899,7 +899,7 @@ class SweepyAppState:
             probe_data, active_scen = self._probe_active_career(client)
             if req_scen is not None and active_scen != req_scen:
                 raise ValueError(
-                    f"Active in-game career is {scenario_label(active_scen)} — switch to that chapter to resume."
+                    f"Active in-game career is {scenario_label(active_scen)}. Switch to that chapter to resume."
                 )
             if not is_model_unlocked(active_scen, req_mode):
                 raise ModeSealedError(f"{model_label(req_mode)} is sealed for {scenario_label(active_scen)}")

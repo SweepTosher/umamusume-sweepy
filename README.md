@@ -1,7 +1,7 @@
 # The actual original umamusume headless bot
 
 
-Fixed scoremaxxer using the wrong critic for the past 3 days on accident 
+Retraining parent farmer should start seeing improvements around 12hr from this commit and will finetune for the next 3 days
 
 #Modes     
 Scoremaxxer: Just demo to test if the simulator works not much use lol unless apart from posting UE on twitter or smth.   

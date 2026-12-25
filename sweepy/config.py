@@ -579,6 +579,44 @@ def build_parent_brain_options(
     }
 
 
+DEFAULT_DAILIES_CONFIG: dict[str, Any] = {
+    "humanize_timings": True,
+    "daily_race_id": 4,
+    "daily_legend_race_id": 10026,
+    "club_shoe_id": 1,
+    "tt_opponent_strength": 2,
+    "running_style": 0,
+}
+
+VALID_CLUB_SHOE_IDS = (1, 4, 7, 10, 13)
+
+
+def normalize_dailies_config(raw: Any) -> dict[str, Any]:
+    src = raw if isinstance(raw, dict) else {}
+
+    def _int_clamped(key: str, default: int, lo: int, hi: int) -> int:
+        val = src.get(key)
+        if isinstance(val, bool) or val is None:
+            return default
+        try:
+            iv = int(val)
+        except (TypeError, ValueError):
+            return default
+        return max(lo, min(hi, iv))
+
+    shoe_id = _int_clamped("club_shoe_id", DEFAULT_DAILIES_CONFIG["club_shoe_id"], 1, 13)
+    if shoe_id not in VALID_CLUB_SHOE_IDS:
+        shoe_id = DEFAULT_DAILIES_CONFIG["club_shoe_id"]
+    return {
+        "humanize_timings": bool(src.get("humanize_timings", True)),
+        "daily_race_id": _int_clamped("daily_race_id", DEFAULT_DAILIES_CONFIG["daily_race_id"], 1, 8),
+        "daily_legend_race_id": _int_clamped("daily_legend_race_id", 0, 0, 99999) or DEFAULT_DAILIES_CONFIG["daily_legend_race_id"],
+        "club_shoe_id": shoe_id,
+        "tt_opponent_strength": _int_clamped("tt_opponent_strength", DEFAULT_DAILIES_CONFIG["tt_opponent_strength"], 1, 3),
+        "running_style": _int_clamped("running_style", 0, 0, 4),
+    }
+
+
 def _disk_payload(settings: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {
         "api_url": settings.get("api_url", ""),
@@ -591,6 +629,8 @@ def _disk_payload(settings: dict[str, Any]) -> dict[str, Any]:
         out["cm_config"] = _normalize_cm_config(settings.get("cm_config"))
     if "parent_config" in settings:
         out["parent_config"] = normalize_parent_config(settings.get("parent_config"))
+    if "dailies_config" in settings:
+        out["dailies_config"] = normalize_dailies_config(settings.get("dailies_config"))
     return out
 
 
@@ -725,6 +765,7 @@ class RuntimeConfig:
         self._lock = threading.RLock()
         self._memory_api_key = (os.environ.get("SWEEPY_API_KEY") or "").strip()
         self._api_key_seed_pending = False
+        self._api_key_rotated = False
         self._ensure_defaults()
         self._adopt_disk_api_key()
 
@@ -787,6 +828,7 @@ class RuntimeConfig:
                 "selected_mode": sel_mode,
                 "cm_config": _normalize_cm_config(raw.get("cm_config")),
                 "parent_config": normalize_parent_config(raw.get("parent_config")),
+                "dailies_config": normalize_dailies_config(raw.get("dailies_config")),
             }
 
     def save_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
@@ -806,9 +848,11 @@ class RuntimeConfig:
                 "selected_mode": sel_mode,
                 "cm_config": _normalize_cm_config(settings.get("cm_config")),
                 "parent_config": normalize_parent_config(settings.get("parent_config")),
+                "dailies_config": normalize_dailies_config(settings.get("dailies_config")),
             }
             self._memory_api_key = normalized["api_key"]
             self._api_key_seed_pending = False
+            self._api_key_rotated = False
             atomic_write_json(self.settings_path, _disk_payload(normalized))
             return normalized
 
@@ -870,17 +914,42 @@ class RuntimeConfig:
                 return salt
             raise RuntimeError("account_salt could not be persisted")
 
-    def consume_api_key_seed(self) -> str:
+    def consume_api_key_seed_info(self) -> tuple[str, bool]:
         with self._lock:
             if not self._api_key_seed_pending:
-                return ""
+                return "", False
             self._api_key_seed_pending = False
-            return self._memory_api_key
+            rotated = self._api_key_rotated
+            self._api_key_rotated = False
+            return self._memory_api_key, rotated
+
+    def consume_api_key_seed(self) -> str:
+        seed, _ = self.consume_api_key_seed_info()
+        return seed
 
     def set_api_key(self, api_key: str) -> None:
         with self._lock:
             self._memory_api_key = str(api_key or "").strip()
             self._api_key_seed_pending = False
+            self._api_key_rotated = False
+
+    def set_dailies_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            current = self.load_settings()
+            merged = {**(current.get("dailies_config") or {}), **(patch or {})}
+            normalized = normalize_dailies_config(merged)
+            current["dailies_config"] = normalized
+            self.save_settings(current)
+            return normalized
+
+    def set_rotated_api_key(self, api_key: str) -> None:
+        with self._lock:
+            cleaned = str(api_key or "").strip()
+            if not cleaned:
+                return
+            self._memory_api_key = cleaned
+            self._api_key_seed_pending = True
+            self._api_key_rotated = True
 
     def set_turn_delay(self, min_val: float, max_val: float, disabled: bool = False) -> dict[str, Any]:
         with self._lock:

@@ -106,6 +106,16 @@ class SkillShop:
             int(card_id): [(int(pair[0]), int(pair[1])) for pair in pairs]
             for card_id, pairs in (payload.get("awakening") or {}).items()
         }
+        self.names: dict[int, str] = {}
+        raw_names = payload.get("names")
+        if isinstance(raw_names, Mapping):
+            for sid, text in raw_names.items():
+                try:
+                    sid_i = int(sid)
+                except (TypeError, ValueError):
+                    continue
+                if text:
+                    self.names[sid_i] = str(text)
         rows = [row for row in (payload.get("skills") or []) if isinstance(row, (list, tuple))]
         for row in rows:
             skill_id = int(row[0])
@@ -250,6 +260,9 @@ class SkillShop:
         chosen.reverse()
         return chosen
 
+    def skill_name(self, skill_id: int) -> str:
+        return self.names.get(int(skill_id), str(skill_id))
+
 
 _shop_cache: dict[str, SkillShop | None] = {}
 
@@ -275,6 +288,13 @@ def terminal_skill_shop() -> SkillShop | None:
         shop = None
     _shop_cache[key] = shop
     return shop
+
+
+def terminal_skill_name(skill_id: int) -> str:
+    shop = terminal_skill_shop()
+    if shop is None:
+        return str(skill_id)
+    return shop.skill_name(skill_id)
 
 
 def terminal_skill_bundle(chara: Mapping[str, Any] | None) -> list[dict[str, int]]:

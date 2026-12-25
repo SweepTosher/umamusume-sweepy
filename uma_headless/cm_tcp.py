@@ -1,6 +1,7 @@
 import os
 import socket
 import struct
+import threading
 import zlib
 
 from Crypto.Cipher import AES, PKCS1_OAEP
@@ -34,6 +35,7 @@ class CMSocketClient:
         self.port = int(port)
         self.timeout = float(timeout)
         self._sock: socket.socket | None = None
+        self._send_lock = threading.Lock()
         self._buf = bytearray()
         self._connected = False
         self._closed = False
@@ -113,16 +115,17 @@ class CMSocketClient:
             raise CMTransportError("Steam CM frame padding is invalid") from exc
 
     def _send_raw(self, payload: bytes) -> None:
-        sock = self._sock
-        if sock is None or not self._connected:
-            raise CMTransportError("Steam CM socket is not connected")
-        body = self._encrypt(payload)
-        frame = struct.pack("<I", len(body)) + VT01_MAGIC + body
-        try:
-            sock.sendall(frame)
-        except OSError as exc:
-            self._connected = False
-            raise CMTransportError(f"Steam CM socket write failed: {exc}") from exc
+        with self._send_lock:
+            sock = self._sock
+            if sock is None or not self._connected:
+                raise CMTransportError("Steam CM socket is not connected")
+            body = self._encrypt(payload)
+            frame = struct.pack("<I", len(body)) + VT01_MAGIC + body
+            try:
+                sock.sendall(frame)
+            except OSError as exc:
+                self._connected = False
+                raise CMTransportError(f"Steam CM socket write failed: {exc}") from exc
 
     def _handshake(self) -> None:
         request = self._read_frame()

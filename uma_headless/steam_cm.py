@@ -231,6 +231,9 @@ def read_refresh_token_file(path: Path) -> tuple[str, str]:
 _TCP_CM_CACHE: list[tuple[str, int]] = []
 _TCP_CM_FETCHED_AT = 0.0
 _TCP_CM_LOCK = threading.Lock()
+_WS_CM_CACHE: list[str] = []
+_WS_CM_FETCHED_AT = 0.0
+_WS_CM_LOCK = threading.Lock()
 
 
 def discover_tcp_cm_endpoints() -> list[tuple[str, int]]:
@@ -240,28 +243,43 @@ def discover_tcp_cm_endpoints() -> list[tuple[str, int]]:
             return list(_TCP_CM_CACHE)
     url = (
         "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/"
-        "?cellid=0&cmtype=tcp"
+        "?cellid=0&cmtype=netfilter"
     )
-    found: list[tuple[str, int]] = []
+    candidates: list[tuple[float, str, int]] = []
     try:
-        with urllib.request.urlopen(url, timeout=15) as resp:
+        with urllib.request.urlopen(url, timeout=6.0) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         for row in (payload.get("response") or {}).get("serverlist") or []:
             if str(row.get("type") or "") != "netfilter":
                 continue
+            if str(row.get("realm") or "steamglobal") != "steamglobal":
+                continue
             host, _, port_text = str(row.get("endpoint") or "").partition(":")
             if not host:
                 continue
-            found.append((host, int(port_text) if port_text.isdigit() else 27017))
+            try:
+                load = float(row.get("wtd_load", row.get("load", 100.0)))
+            except (TypeError, ValueError, OverflowError):
+                load = 100.0
+            candidates.append((load, host, int(port_text) if port_text.isdigit() else 27017))
     except Exception:
-        found = []
+        candidates = []
+    found = [(host, port) for _, host, port in sorted(candidates, key=lambda item: item[0])]
     with _TCP_CM_LOCK:
-        _TCP_CM_CACHE[:] = found
-        _TCP_CM_FETCHED_AT = time.monotonic()
+        if found:
+            _TCP_CM_CACHE[:] = found
+            _TCP_CM_FETCHED_AT = time.monotonic()
+        elif _TCP_CM_CACHE:
+            return list(_TCP_CM_CACHE)
     return list(found)
 
 
-def discover_cm_endpoints(proxy: str | None = None, timeout: float = 10.0) -> list[str]:
+def discover_cm_endpoints(proxy: str | None = None, timeout: float = 8.0) -> list[str]:
+    global _WS_CM_FETCHED_AT
+    if not proxy:
+        with _WS_CM_LOCK:
+            if _WS_CM_CACHE and time.monotonic() - _WS_CM_FETCHED_AT < 300:
+                return list(_WS_CM_CACHE)
     proxies = {"http": proxy, "https": proxy} if proxy else {}
     opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
     try:
@@ -270,8 +288,16 @@ def discover_cm_endpoints(proxy: str | None = None, timeout: float = 10.0) -> li
                 raise SteamTicketError("CM directory HTTP != 200", stage="connect")
             payload = json.loads(resp.read(512 * 1024).decode("utf-8"))
     except SteamTicketError:
+        if not proxy:
+            with _WS_CM_LOCK:
+                if _WS_CM_CACHE:
+                    return list(_WS_CM_CACHE)
         raise
     except Exception as exc:
+        if not proxy:
+            with _WS_CM_LOCK:
+                if _WS_CM_CACHE:
+                    return list(_WS_CM_CACHE)
         raise SteamTicketError(f"Steam WebSocket CM discovery failed: {exc}", stage="connect") from exc
 
     body = payload.get("response") if isinstance(payload, dict) else None
@@ -311,6 +337,10 @@ def discover_cm_endpoints(proxy: str | None = None, timeout: float = 10.0) -> li
             ordered.append(ws_url)
     if not ordered:
         raise SteamTicketError("no usable CM endpoints", stage="connect")
+    if not proxy:
+        with _WS_CM_LOCK:
+            _WS_CM_CACHE[:] = ordered
+            _WS_CM_FETCHED_AT = time.monotonic()
     return ordered
 
 
@@ -675,6 +705,7 @@ class SteamTicketProvider:
         self._auth_list_seq: int = 0
         self._last_server_seq: int = 0
         self._steam_pipe: int = secrets.randbelow(1_000_000) + 1
+        self._cm_offset: int = 0
         self._closed: bool = False
         self.last_guard_data: str = ""
 
@@ -726,35 +757,45 @@ class SteamTicketProvider:
             return urls
         return discover_cm_endpoints(proxy=self.proxy)
 
-    def _connect_cm_hello(self, *, stage: str, transport: str = "ws") -> _CMSession:
-        urls = self._resolve_cm_urls()
+    def _connect_cm_hello(
+        self,
+        *,
+        stage: str,
+        transport: str = "ws",
+        start_offset: int = 0,
+    ) -> _CMSession:
         last_exc: Exception | None = None
         targets: list[tuple[str, str, int]] = []
         if transport == "tcp":
-            targets = [(f"{h}:{p}", h, p) for h, p in discover_tcp_cm_endpoints()[:4]]
-            if not targets:
-                seen: set[str] = set()
-                for url in urls:
-                    host = urlsplit(url).hostname or ""
-                    if host and host not in seen:
-                        seen.add(host)
-                        targets.append((f"{host}:27017", host, 27017))
-                    if len(seen) >= 3:
-                        break
+            tcp_eps = discover_tcp_cm_endpoints()
+            if tcp_eps:
+                shift = start_offset % len(tcp_eps)
+                ordered_tcp = tcp_eps[shift:] + tcp_eps[:shift]
+                targets = [(f"{h}:{p}", h, p) for h, p in ordered_tcp[:2]]
         else:
-            targets = [(url, "", 0) for url in urls[:6]]
+            urls = self._resolve_cm_urls()
+            if urls:
+                shift = start_offset % len(urls)
+                ordered_ws = urls[shift:] + urls[:shift]
+                targets = [(url, "", 0) for url in ordered_ws[:6]]
+        if not targets:
+            raise SteamTicketError(
+                f"No Steam {transport.upper()} CM endpoints available",
+                stage=stage,
+                transport=True,
+            )
         for label, host, port in targets:
             ws = None
             cm = None
             try:
                 if transport == "tcp":
-                    ws = CMSocketClient(host, port, timeout=15.0).connect()
+                    ws = CMSocketClient(host, port, timeout=4.0).connect()
                 else:
                     ws = WebSocketClient(
                         label,
                         proxy=self.proxy,
                         ssl_context=self._ssl_context,
-                        timeout=15.0,
+                        timeout=6.0,
                     ).connect()
                 cm = _CMSession(ws)
                 cm.send_proto(
@@ -773,6 +814,7 @@ class SteamTicketProvider:
         raise SteamTicketError(
             f"Unable to connect to any Steam CM ({last_exc})",
             stage=stage,
+            transport=True,
         ) from last_exc
 
     def _close_auth_cm(self) -> None:
@@ -781,11 +823,11 @@ class SteamTicketProvider:
         if auth_cm is not None:
             auth_cm.close()
 
-    def _ensure_auth_cm(self, *, stage: str) -> _CMSession:
+    def _ensure_auth_cm(self, *, stage: str, attempt: int = 0) -> _CMSession:
         if self._auth_cm is not None and self._auth_cm.alive:
             return self._auth_cm
         self._close_auth_cm()
-        self._auth_cm = self._connect_cm_hello(stage=stage)
+        self._auth_cm = self._connect_cm_hello(stage=stage, start_offset=self._cm_offset + attempt)
         return self._auth_cm
 
 
@@ -799,7 +841,7 @@ class SteamTicketProvider:
     ) -> bytes:
         last_exc: SteamTicketError | None = None
         for attempt in range(max(1, attempts)):
-            cm = self._ensure_auth_cm(stage=stage)
+            cm = self._ensure_auth_cm(stage=stage, attempt=attempt)
             try:
                 _, resp_bytes = cm.call_service_non_authed(
                     method_name,
@@ -817,10 +859,10 @@ class SteamTicketProvider:
                     or "connection closed" in str(exc).lower()
                     or "disconnected" in str(exc).lower()
                 )
-                if not retryable or attempt >= attempts - 1:
-                    self._close_auth_cm()
-                    raise
                 self._close_auth_cm()
+                if not retryable or attempt >= attempts - 1:
+                    raise
+                self._cm_offset += 1
         assert last_exc is not None
         raise last_exc
 
@@ -1289,75 +1331,99 @@ class SteamTicketProvider:
         return actual_hash
 
     def _open_authenticated_cm(self, token: str, steam_id: str) -> _CMSession:
-        if self._cm_endpoints:
-            cm = self._connect_cm_hello(stage="connect")
-        else:
+        last_exc: Exception | None = None
+        for attempt in range(3):
             try:
-                cm = self._connect_cm_hello(stage="connect", transport="tcp")
+                cm = self._connect_cm_hello(
+                    stage="connect",
+                    transport="ws",
+                    start_offset=self._cm_offset + attempt,
+                )
             except SteamTicketError:
-                cm = self._connect_cm_hello(stage="connect")
-        try:
-            logon_hdr = CMsgProtoBufHeader(
-                steamid=int(steam_id),
-                client_sessionid=0,
-                jobid_source=NO_JOB_ID,
-                jobid_target=NO_JOB_ID,
-            )
-            logon_body = CMsgClientLogon(
-                protocol_version=65580,
-                client_language="english",
-                client_os_type=4294967093,
-                should_remember_password=True,
-                obfuscated_private_ip=CMsgIPAddress(v4=0),
-                machine_id=steam_machine_id(steam_id),
-                chat_mode=2,
-                machine_name="",
-                supports_rate_limit_response=True,
-                access_token=token,
-            ).encode()
-            resp_hdr, resp_bytes = cm.send_and_wait_emsg(
-                EMSG_CLIENT_LOGON,
-                logon_body,
-                EMSG_CLIENT_LOGON_RESPONSE,
-                header=logon_hdr,
-                authenticated=False,
-                timeout=30.0,
-                stage="logon",
-            )
-            logon_resp = CMsgClientLogonResponse.decode(resp_bytes)
-            if logon_resp.eresult != ERESULT_OK:
-                msg = (
-                    "Steam rate-limited sign-in (eresult=84) — wait a few minutes before retrying"
-                    if logon_resp.eresult == 84
-                    else f"Steam ClientLogon failed (eresult={logon_resp.eresult})"
+                if self._cm_endpoints:
+                    raise
+                cm = self._connect_cm_hello(
+                    stage="connect",
+                    transport="tcp",
+                    start_offset=self._cm_offset + attempt,
                 )
-                raise SteamTicketError(
-                    msg,
+            try:
+                logon_hdr = CMsgProtoBufHeader(
+                    steamid=int(steam_id),
+                    client_sessionid=0,
+                    jobid_source=NO_JOB_ID,
+                    jobid_target=NO_JOB_ID,
+                )
+                logon_body = CMsgClientLogon(
+                    protocol_version=65580,
+                    client_language="english",
+                    client_os_type=4294967093,
+                    should_remember_password=True,
+                    obfuscated_private_ip=CMsgIPAddress(v4=0),
+                    machine_id=steam_machine_id(steam_id),
+                    chat_mode=2,
+                    machine_name="",
+                    supports_rate_limit_response=True,
+                    access_token=token,
+                ).encode()
+                resp_hdr, resp_bytes = cm.send_and_wait_emsg(
+                    EMSG_CLIENT_LOGON,
+                    logon_body,
+                    EMSG_CLIENT_LOGON_RESPONSE,
+                    header=logon_hdr,
+                    authenticated=False,
+                    timeout=15.0,
                     stage="logon",
-                    result_code=logon_resp.eresult,
-                    safe_reason="service_rejected",
                 )
-            if resp_hdr.steamid and str(resp_hdr.steamid) != steam_id:
-                raise SteamTicketError(
-                    "Steam CM logged on with unexpected SteamID64",
-                    stage="logon",
-                    safe_reason="account_mismatch",
-                )
-            cm.steam_id_64 = int(steam_id)
-            cm.logged_on = True
-            hb = logon_resp.heartbeat_seconds or logon_resp.legacy_out_of_game_heartbeat_seconds or 15
-            cm.start_heartbeat(hb)
-            self._connect_mono = time.monotonic()
-            self._auth_list_seq = 0
-            self._last_server_seq = 0
-            self._ticket_seq = 0
+                logon_resp = CMsgClientLogonResponse.decode(resp_bytes)
+                if logon_resp.eresult != ERESULT_OK:
+                    msg = (
+                        "Steam rate-limited sign-in (eresult=84) — wait a few minutes before retrying"
+                        if logon_resp.eresult == 84
+                        else f"Steam ClientLogon failed (eresult={logon_resp.eresult})"
+                    )
+                    raise SteamTicketError(
+                        msg,
+                        stage="logon",
+                        result_code=logon_resp.eresult,
+                        safe_reason="service_rejected",
+                    )
+                if resp_hdr.steamid and str(resp_hdr.steamid) != steam_id:
+                    raise SteamTicketError(
+                        "Steam CM logged on with unexpected SteamID64",
+                        stage="logon",
+                        safe_reason="account_mismatch",
+                    )
+                cm.steam_id_64 = int(steam_id)
+                cm.logged_on = True
+                hb = logon_resp.heartbeat_seconds or logon_resp.legacy_out_of_game_heartbeat_seconds or 15
+                cm.start_heartbeat(hb)
+                self._connect_mono = time.monotonic()
+                self._auth_list_seq = 0
+                self._last_server_seq = 0
+                self._ticket_seq = 0
 
-            app_ticket = self._fetch_ownership_ticket_with_f2p_fallback(cm)
-            self._app_ownership_ticket = app_ticket
-            return cm
-        except BaseException:
-            cm.close()
-            raise
+                app_ticket = self._fetch_ownership_ticket_with_f2p_fallback(cm)
+                self._app_ownership_ticket = app_ticket
+                return cm
+            except SteamTicketError as exc:
+                cm.close()
+                last_exc = exc
+                retryable = (
+                    exc.result_code == ERESULT_TRY_ANOTHER_CM
+                    or exc.safe_reason == "timeout"
+                    or exc.transport
+                    or "session is closed" in str(exc).lower()
+                    or "disconnected" in str(exc).lower()
+                )
+                self._cm_offset += 1
+                if not retryable or attempt >= 2:
+                    raise
+            except BaseException:
+                cm.close()
+                raise
+        assert last_exc is not None
+        raise last_exc
 
     def _fetch_ownership_ticket_with_f2p_fallback(self, cm: _CMSession) -> bytes:
         req_bytes = CMsgClientGetAppOwnershipTicket(app_id=APP_ID).encode()
@@ -1449,12 +1515,13 @@ class SteamTicketProvider:
 
     def _mint_from_live_cm(self, cm: _CMSession) -> str:
         try:
-            gc_token = cm.wait_for_gc_token(timeout=20.0)
+            gc_token = cm.wait_for_gc_token(timeout=10.0)
         except SteamTicketError:
             cm.close()
             self._session = None
+            self._cm_offset += 1
             cm = self._ensure_live_cm(self._bound_steam_id_hash)
-            gc_token = cm.wait_for_gc_token(timeout=20.0)
+            gc_token = cm.wait_for_gc_token(timeout=10.0)
 
         self._ticket_seq += 1
         self._auth_list_seq += 1
@@ -1524,6 +1591,7 @@ class SteamTicketProvider:
                     raise
                 cm.close()
                 self._session = None
+                self._cm_offset += 1
                 cm = self._ensure_live_cm(expected_steam_id_hash)
                 return self._mint_from_live_cm(cm)
 

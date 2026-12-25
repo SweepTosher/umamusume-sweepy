@@ -27,6 +27,7 @@ class SweepyEngine(
     var onRunnerStateChanged: ((Boolean) -> Unit)? = null,
 ) : Closeable {
     val catalog = Catalog(assets)
+    internal val dailyRaces = DailyRaces(assets)
     val runner = CareerRunner(
         accountSalt = store.accountSalt(),
         runtimeDir = store.runtimeDir,
@@ -227,7 +228,7 @@ class SweepyEngine(
         if (!authLock.tryLock()) return
         try {
             val c = synchronized(stateLock) {
-                if (runner.running) return
+                if (runner.running || dailyRaces.running) return
                 client ?: return
             }
             val raw = runCatching { c.login(readInfo = true) }.getOrNull() ?: return
@@ -309,6 +310,10 @@ class SweepyEngine(
             "parent_catalog" to if (parentEnabled) catalog.parentMetadata() else null,
             "veterans" to if (cmEnabled && logged && rawAcc != null) catalog.formatVeterans(rawAcc) else emptyList<Any>(),
             "device_state" to deviceState?.toMap(),
+            "daily_legends" to dailyRaces.legends,
+            "daily_tasks" to dailyRaces.tasks,
+            "dailies_config" to settings.dailyConfig,
+            "dailies" to dailyRaces.snapshot(),
             "runner" to runnerSnap,
             "account" to accountView(runnerSnap),
         )
@@ -517,6 +522,7 @@ class SweepyEngine(
     }
 
     private fun teardown(forgetCredentials: Boolean) = authLock.withLock {
+        dailyRaces.stop()
         runner.stop()
         val oldC: UmaClient?
         val oldP: SteamTicketProvider?
@@ -602,12 +608,49 @@ class SweepyEngine(
         )
     }
 
+    private fun buildMateSnapshots(
+        mateIds: List<Any?>,
+        mateRoles: List<Any?>,
+        existingSnaps: List<Any?>,
+        rawAccount: Map<String, Any?>?,
+    ): List<Map<String, Any?>?> {
+        val byTid = StateStripper.trainedCharaIndex(rawAccount)
+        val snaps = MutableList<Map<String, Any?>?>(2) { null }
+        for (idx in 0 until 2) {
+            val tid = JsonCodec.asLongOrNull(mateIds.getOrNull(idx)) ?: continue
+            val rOv = mateRoles.getOrNull(idx)?.toString()
+            val roleArg = if (rOv.isNullOrEmpty() || rOv == "auto") null else rOv
+            val liveMate = byTid[tid]
+            val oldSnap = JsonCodec.asMap(existingSnaps.getOrNull(idx))
+            if (liveMate != null) {
+                val snap = StateStripper.stripCmMate(liveMate, roleOverride = roleArg)
+                snap["_snap_tid"] = tid
+                snaps[idx] = snap
+            } else if (oldSnap != null && JsonCodec.asLongOrNull(oldSnap["_snap_tid"]) == tid) {
+                val snap = StateStripper.stripCmMate(oldSnap, roleOverride = roleArg)
+                snap["_snap_tid"] = tid
+                snaps[idx] = snap
+            }
+        }
+        return snaps
+    }
+
     fun setCmConfig(body: Map<String, Any?>): LinkedHashMap<String, Any?> {
         if (!anyAceFactoryUnlocked()) {
             throw ModeSealedException("Ace Factory is sealed")
         }
         val patch = JsonCodec.asMap(body["cm_config"]) ?: body
-        val normalized = store.setCmConfig(patch)
+        val rawAccount = synchronized(stateLock) { rawAccountData?.let { LinkedHashMap(it) } }
+        var normalized = store.setCmConfig(patch)
+        val mateIds = JsonCodec.asList(normalized["mate_ids"]) ?: emptyList()
+        val mateRoles = JsonCodec.asList(normalized["mate_roles"]) ?: emptyList()
+        val existingSnaps = JsonCodec.asList(normalized["mate_snapshots"]) ?: emptyList()
+        val snaps = buildMateSnapshots(mateIds, mateRoles, existingSnaps, rawAccount)
+        if (snaps != existingSnaps) {
+            val updated = LinkedHashMap(normalized)
+            updated["mate_snapshots"] = snaps
+            normalized = store.setCmConfig(updated)
+        }
         return linkedMapOf("ok" to true, "cm_enabled" to true, "cm_config" to normalized)
     }
 
@@ -624,7 +667,16 @@ class SweepyEngine(
         return probeData to activeScen
     }
 
+    fun startDailyRaces(body: Map<String, Any?>) = authLock.withLock {
+        check(!runner.running) { "Career running" }
+        val (uma, account) = synchronized(stateLock) { client to rawAccountData }
+        check(uma != null && account != null) { "Not logged in" }
+        dailyRaces.start(uma, account, store.setDailyConfig(body), body["tasks"])
+        mapOf("ok" to true, "dailies" to dailyRaces.snapshot())
+    }
+
     fun startCareerRun(body: Map<String, Any?>): LinkedHashMap<String, Any?> = authLock.withLock {
+        check(!dailyRaces.running) { "Daily races running" }
         val (umaClient, cachedAcc) = synchronized(stateLock) {
             client to rawAccountData?.let { LinkedHashMap(it) }
         }
@@ -683,7 +735,22 @@ class SweepyEngine(
         val burn = JsonCodec.asBool(body["burn_clocks"], settings.burnClocks)
         val cmOptions = if (reqMode == "ace_factory" && isModelUnlocked(activeScen, "ace_factory")) {
             val rawCm = JsonCodec.asMap(body["cm_config"]) ?: settings.cmConfig
-            StateStripper.resolveCmOptionsForAccount(rawCm, probeData)
+            val resolved = StateStripper.resolveCmOptionsForAccount(rawCm, probeData)
+            if (resolved != null && JsonCodec.asInt(resolved["cm_role"], 0) in listOf(2, 3)) {
+                val cmMates = JsonCodec.asList(resolved["cm_mates"]) ?: emptyList()
+                if (cmMates.size < 2) {
+                    throw IllegalArgumentException("Selected CM mode/target requires selecting 2 veteran teammates before starting")
+                }
+                if (JsonCodec.asList(rawCm["cm_mates"]).isNullOrEmpty()) {
+                    val selectedIds = (JsonCodec.asList(rawCm["mate_ids"]) ?: emptyList())
+                        .mapNotNull { JsonCodec.asLongOrNull(it) }
+                        .toSet()
+                    if (selectedIds.size < 2) {
+                        throw IllegalArgumentException("Selected CM mode/target requires selecting 2 distinct veteran teammates")
+                    }
+                }
+            }
+            resolved
         } else {
             null
         }
@@ -932,6 +999,13 @@ class LocalHttpServer(
                     }
                     "assets/parent/icons/$fname" to "image/webp"
                 }
+                path.startsWith("/assets/sweepy_art/") -> {
+                    val fname = path.substring(19)
+                    if (!SAFE_ASSET_NAME_RE.matches(fname) || ".." in fname || !fname.endsWith(".webp")) {
+                        return jsonResponse(404, mapOf("ok" to false, "error" to "Not found", "detail" to "Not found"))
+                    }
+                    "assets/sweepy_art/$fname" to "image/webp"
+                }
                 path.startsWith("/fonts/") -> {
                     val fname = path.substring(7)
                     if (!SAFE_ASSET_NAME_RE.matches(fname) || ".." in fname || !fname.endsWith(".woff2")) {
@@ -965,6 +1039,7 @@ class LocalHttpServer(
             return try {
                 when (path) {
                     "/api/session" -> jsonResponse(200, engine.sessionPayload(refresh = query["fresh"] == "1"))
+                    "/api/utilities/dailies" -> jsonResponse(200, mapOf("ok" to true, "dailies" to engine.dailyRaces.snapshot()))
                     "/api/career/runner" -> jsonResponse(200, engine.runnerStatus())
                     "/api/career/final-turn-export" -> {
                         val exp = engine.finalTurnExport()
@@ -1018,6 +1093,12 @@ class LocalHttpServer(
                     "/api/settings/cm" -> jsonResponse(200, engine.setCmConfig(body))
                     "/api/settings/parent" -> jsonResponse(200, engine.setParentConfig(body))
                     "/api/career/runner/burn_clocks" -> jsonResponse(200, engine.setBurnClocks(body))
+                    "/api/utilities/dailies/config" -> jsonResponse(200, mapOf("ok" to true, "dailies_config" to engine.store.setDailyConfig(body)))
+                    "/api/utilities/dailies/run" -> jsonResponse(200, engine.startDailyRaces(body))
+                    "/api/utilities/dailies/stop" -> {
+                        engine.dailyRaces.stop()
+                        jsonResponse(200, mapOf("ok" to true, "dailies" to engine.dailyRaces.snapshot()))
+                    }
                     "/api/career/run" -> jsonResponse(200, engine.startCareerRun(body))
                     "/api/career/runner/stop" -> jsonResponse(200, engine.stopRunner())
                     else -> jsonResponse(404, mapOf("ok" to false, "error" to "Unknown route: $path"))

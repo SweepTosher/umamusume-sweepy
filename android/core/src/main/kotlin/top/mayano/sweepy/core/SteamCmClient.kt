@@ -80,7 +80,7 @@ private class CmWebSocketSession(
             },
         )
         try {
-            openFuture.get(15, TimeUnit.SECONDS)
+            openFuture.get(6, TimeUnit.SECONDS)
         } catch (exc: Exception) {
             close()
             throw exc
@@ -295,6 +295,9 @@ class SteamTicketProvider(
     private var authListSeq: Int = 0
     private var lastServerSeq: Int = 0
     private val steamPipe: Int = 1 + rng.nextInt(1_000_000)
+    private var cmOffset: Int = 0
+    private var cachedCmUrls: List<String> = emptyList()
+    private var cachedCmAtNano: Long = 0L
 
     init {
         if (!token.isNullOrBlank()) {
@@ -339,6 +342,10 @@ class SteamTicketProvider(
     }
 
     private fun discoverCmUrls(): List<String> {
+        val nowNano = System.nanoTime()
+        if (cachedCmUrls.isNotEmpty() && (nowNano - cachedCmAtNano) < 300_000_000_000L) {
+            return cachedCmUrls
+        }
         val req = Request.Builder().url(CM_DISCOVERY_URL).get().build()
         val bodyText = try {
             http.newCall(req).execute().use { resp ->
@@ -346,8 +353,10 @@ class SteamTicketProvider(
                 resp.body.string()
             }
         } catch (exc: SteamTicketException) {
+            if (cachedCmUrls.isNotEmpty()) return cachedCmUrls
             throw exc
         } catch (exc: Exception) {
+            if (cachedCmUrls.isNotEmpty()) return cachedCmUrls
             throw SteamTicketException("Steam WebSocket CM discovery failed: ${exc.message}", stage = "connect", transport = true, cause = exc)
         }
         val parsed = runCatching { JsonCodec.decodeMap(bodyText) }
@@ -374,6 +383,8 @@ class SteamTicketProvider(
         }
         val ordered = candidates.sortedBy { it.first }.map { it.second }.distinct()
         if (ordered.isEmpty()) throw SteamTicketException("no usable CM endpoints", stage = "connect")
+        cachedCmUrls = ordered
+        cachedCmAtNano = nowNano
         return ordered
     }
 
@@ -404,7 +415,7 @@ class SteamTicketProvider(
     private fun ensureAuthCm(stage: String, attempt: Int = 0): CmWebSocketSession {
         authCm?.takeIf { it.alive }?.let { return it }
         closeAuthCm()
-        return connectCmHello(stage, startOffset = attempt).also { authCm = it }
+        return connectCmHello(stage, startOffset = cmOffset + attempt).also { authCm = it }
     }
 
     private fun callNonAuthedRetry(method: String, body: ByteArray, stage: String): ProtoWire.SteamPacket {
@@ -423,6 +434,7 @@ class SteamTicketProvider(
                     "connection closed" in msg ||
                     "disconnected" in msg
                 closeAuthCm()
+                cmOffset += 1
                 if (!retryable || attempt >= 2) throw exc
             }
         }
@@ -594,7 +606,7 @@ class SteamTicketProvider(
         val parsedSid = java.lang.Long.parseUnsignedLong(expectedSteamId)
         var lastExc: Throwable? = null
         for (attempt in 0..2) {
-            val cm = connectCmHello("connect", startOffset = attempt)
+            val cm = connectCmHello("connect", startOffset = cmOffset + attempt)
             try {
                 val hdr = ProtoWire.ProtoBufHeader(
                     steamid = parsedSid,
@@ -608,7 +620,7 @@ class SteamTicketProvider(
                     ProtoWire.EMSG_CLIENT_LOGON_RESPONSE,
                     header = hdr,
                     authenticated = false,
-                    timeoutSec = 30L,
+                    timeoutSec = 15L,
                     stage = "logon",
                 )
                 val logon = ProtoWire.LogonResponse.decode(respPkt.body)
@@ -639,6 +651,7 @@ class SteamTicketProvider(
                 return cm
             } catch (t: Throwable) {
                 cm.close()
+                cmOffset += 1
                 lastExc = t
                 val ste = t as? SteamTicketException
                 val retryable = ste != null && (
@@ -715,12 +728,13 @@ class SteamTicketProvider(
     private fun mintFromLiveCm(cm0: CmWebSocketSession): String {
         var cm = cm0
         val gcToken = try {
-            cm.waitForGcToken(20L)
+            cm.waitForGcToken(10L)
         } catch (_: SteamTicketException) {
             cm.close()
             liveSession = null
+            cmOffset += 1
             cm = ensureLiveCm(boundSteamIdHash)
-            cm.waitForGcToken(20L)
+            cm.waitForGcToken(10L)
         }
         ticketSeq += 1
         authListSeq += 1
@@ -775,6 +789,7 @@ class SteamTicketProvider(
             if (!exc.transport && exc.safeReason != "timeout") throw exc
             liveSession?.close()
             liveSession = null
+            cmOffset += 1
             mintFromLiveCm(ensureLiveCm(expectedSteamIdHash))
         }
     }

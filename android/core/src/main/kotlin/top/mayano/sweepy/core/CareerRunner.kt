@@ -59,6 +59,8 @@ class CareerRunner(
     private var pendingSquareAttempt: SquareAttempt? = null
     private val commandAttempts = mutableListOf<List<Int>>()
     private var prevEndpointWasMasterSquare: Boolean = false
+    private var masterSquareStreak: Int = 0
+    private var lastTrainingFailed: Boolean = false
     private val rejectedSkills = mutableListOf<Int>()
     private var rejectedWisdom: Boolean = false
     private var rejectedTurn: Int = 0
@@ -389,6 +391,8 @@ class CareerRunner(
         pendingSquareAttempt = null
         commandAttempts.clear()
         prevEndpointWasMasterSquare = false
+        masterSquareStreak = 0
+        lastTrainingFailed = false
         rejectedSkills.clear()
         rejectedWisdom = false
         rejectedTurn = 0
@@ -432,13 +436,64 @@ class CareerRunner(
         }
     }
 
-    private fun sleepTurnPacing() {
+    private fun sleepTurnPacing(
+        turn: Int = 0,
+        lowEnergy: Boolean = false,
+        afterFailure: Boolean = false,
+    ) {
         checkStop()
         if (fastSleep) return
         val timing = client?.timing ?: return
         if (!timing.disabled) {
-            sleepFixed(timing.sampleTurnDelay())
+            val target = timing.sampleTurnDelay(
+                turn = turn,
+                lowEnergy = lowEnergy,
+                afterFailure = afterFailure,
+            )
+            val waitSec = timing.remainingWaitSeconds(
+                targetSeconds = target,
+                lastCallMonoMs = client?.lastRawCallMonoMs ?: 0L,
+                minMicroSeconds = 0.14,
+            )
+            sleepFixed(waitSec)
         }
+    }
+
+    private fun sleepEndpointPacing(
+        endpoint: String,
+        streak: Int = 0,
+        itemCount: Int = 1,
+        scale: Double = 1.0,
+        fallbackFloor: Double = 0.0,
+        allowDistraction: Boolean = true,
+    ) {
+        checkStop()
+        if (fastSleep) return
+        val timing = client?.timing
+        if (timing == null || timing.disabled) {
+            if (fallbackFloor > 0.0) sleepFixed(fallbackFloor)
+            return
+        }
+        val target = timing.sampleEndpointDelay(
+            endpoint = endpoint,
+            streak = streak,
+            itemCount = itemCount,
+            scale = scale,
+            allowDistraction = allowDistraction,
+        )
+        val waitSec = timing.remainingWaitSeconds(
+            targetSeconds = target,
+            lastCallMonoMs = client?.lastRawCallMonoMs ?: 0L,
+            minMicroSeconds = 0.12,
+        )
+        sleepFixed(maxOf(fallbackFloor, waitSec))
+    }
+
+    private fun sleepRetryPacing(baseMinMs: Long, baseMaxMs: Long) {
+        checkStop()
+        if (fastSleep) return
+        val waitMs = client?.timing?.sampleRetryDelayMs(baseMinMs, baseMaxMs) ?: ((baseMinMs + baseMaxMs) / 2L)
+        sleepFixed(waitMs / 1000.0)
     }
 
     private fun rpc(endpoint: String, payload: Map<String, Any?> = emptyMap()): LinkedHashMap<String, Any?> {
@@ -820,6 +875,7 @@ class CareerRunner(
             }
             scenarioId = activeScen
             client?.setScenario(activeScen)
+            sleepEndpointPacing(scenarioEp("load"), allowDistraction = false)
             val loaded = normalizeCareerState(unwrapEnvelope(loadCareer(activeScen)))
             updateTelemetry(loaded)
             val turn = JsonCodec.asInt(JsonCodec.asMap(loaded["chara_info"])?.get("turn"), 1)
@@ -831,7 +887,7 @@ class CareerRunner(
     }
 
     private fun drainSingleChoiceEvents(state: LinkedHashMap<String, Any?>): Boolean {
-        for (ignored in 0 until 64) {
+        for (evIdx in 0 until 64) {
             checkStop()
             val events = JsonCodec.asList(state["unchecked_event_array"]) ?: emptyList()
             if (events.isEmpty()) return false
@@ -846,6 +902,7 @@ class CareerRunner(
             }
             val turn = JsonCodec.asInt(JsonCodec.asMap(state["chara_info"])?.get("turn"), 1)
             val charaId = nonNegativeIntOrZero(ev["chara_id"])
+            sleepEndpointPacing(scenarioEp("check_event"), streak = evIdx)
             val res = rpc(
                 scenarioEp("check_event"),
                 linkedMapOf(
@@ -865,6 +922,7 @@ class CareerRunner(
     private fun sampleCranePlushieCount(): Int {
         val values = intArrayOf(6, 7, 8, 9, 10, 11, 12, 13)
         val weights = intArrayOf(234, 189, 153, 124, 100, 81, 66, 53)
+        client?.timing?.let { return it.weightedChoice(values, weights) }
         var r = kotlin.random.Random.nextInt(1000)
         for (i in values.indices) {
             r -= weights[i]
@@ -889,15 +947,17 @@ class CareerRunner(
             if (rawCid >= 1000) rawCid else 1001
         }
         val faces = arrayOf("WaraiB", "WaraiC", "WaraiD")
+        val timing = client?.timing
         val details = ArrayList<LinkedHashMap<String, Any?>>(count)
         for (i in 0 until count) {
+            val faceIdx = timing?.nextInt(faces.size) ?: kotlin.random.Random.nextInt(faces.size)
             details.add(
                 linkedMapOf(
                     "get_id" to (i + 1),
                     "chara_id" to charaId,
                     "dress_id" to 2,
                     "motion" to "Catch01",
-                    "face" to faces[kotlin.random.Random.nextInt(faces.size)],
+                    "face" to faces[faceIdx],
                 ),
             )
         }
@@ -923,6 +983,11 @@ class CareerRunner(
             if (JsonCodec.asInt(charaNow["playing_state"], 0) != 6) return true
             val turnNow = JsonCodec.asInt(charaNow["turn"], turnInit).coerceAtLeast(1)
             val mgResult = buildCraneResult(charaNow, retryCounts[attempt])
+            if (attempt == 0) {
+                sleepEndpointPacing(endpoint, itemCount = retryCounts[attempt])
+            } else {
+                sleepRetryPacing(350L, 850L)
+            }
             val res = try {
                 rpc(
                     endpoint,
@@ -1053,7 +1118,10 @@ class CareerRunner(
         state.clear()
         state.putAll(loaded)
         if (clearReward) state.remove("race_reward_info")
-        if (resetMasterSquare) prevEndpointWasMasterSquare = false
+        if (resetMasterSquare) {
+            prevEndpointWasMasterSquare = false
+            masterSquareStreak = 0
+        }
         if (updateTelemetryFlag) updateTelemetry(state)
         return loaded
     }
@@ -1098,6 +1166,7 @@ class CareerRunner(
                 recordHistory(turn, "Race", "Program $pid already entered", "Starting")
                 null
             } else {
+                sleepEndpointPacing(scenarioEp("race_entry"))
                 try {
                     rpc(scenarioEp("race_entry"), linkedMapOf("program_id" to pid, "current_turn" to turn))
                 } catch (exc: StateRecoveryException) {
@@ -1125,6 +1194,7 @@ class CareerRunner(
             val runningStyleRaw = params["running_style"]
             val runningStyle = if (runningStyleRaw is Number) runningStyleRaw.toInt() else -1
             if (runningStyle in 1..4 && pid > 0) {
+                sleepEndpointPacing(scenarioEp("change_running_style"), allowDistraction = false)
                 try {
                     val styleRes = rpc(
                         scenarioEp("change_running_style"),
@@ -1141,6 +1211,7 @@ class CareerRunner(
         val smCid = JsonCodec.asLong(JsonCodec.asMap(state["chara_info"])?.get("single_mode_chara_id"), 0L)
 
         if (phase == "start") {
+            sleepEndpointPacing(scenarioEp("race_start"))
             val startRes: LinkedHashMap<String, Any?> = try {
                 rpc(scenarioEp("race_start"), linkedMapOf("is_short" to 1, "current_turn" to turn))
             } catch (exc: StateRecoveryException) {
@@ -1181,6 +1252,7 @@ class CareerRunner(
             var refusedOnce = false
             while (canClock && rank > clockLimit && clocksAvailable > 0) {
                 val contType = if (freeClocks > 0) 1 else 2
+                sleepEndpointPacing(scenarioEp("continue"))
                 val contRes = try {
                     rpc(
                         scenarioEp("continue"),
@@ -1220,6 +1292,7 @@ class CareerRunner(
 
                 if (drainSingleChoiceEvents(state)) return
 
+                sleepEndpointPacing(scenarioEp("race_start"), scale = 0.82)
                 val retryRes = rpc(scenarioEp("race_start"), linkedMapOf("is_short" to 1, "current_turn" to turn))
                 val retryData = unwrapEnvelope(retryRes)
                 mergeCareerState(state, retryData)
@@ -1233,7 +1306,7 @@ class CareerRunner(
         var resultRank = rank
         if (phase == "end") {
             for (endTry in 0 until 4) {
-                sleepFixed(0.16)
+                sleepEndpointPacing(scenarioEp("race_end"), fallbackFloor = 0.16)
                 val endRes = try {
                     rpc(scenarioEp("race_end"), linkedMapOf("current_turn" to turn))
                 } catch (exc: StateRecoveryException) {
@@ -1244,6 +1317,7 @@ class CareerRunner(
                         var (clocksAvailable, freeClocks) = clocksBudget(state)
                         if (clocksAvailable <= 0) throw exc
                         val contType = if (freeClocks > 0) 1 else 2
+                        sleepEndpointPacing(scenarioEp("continue"))
                         val contRes = rpc(
                             scenarioEp("continue"),
                             linkedMapOf("current_turn" to turn, "continue_type" to contType),
@@ -1261,6 +1335,7 @@ class CareerRunner(
                         syncAlarmClockInventory(contData)
                         mergeCareerState(state, contData)
                         if (drainSingleChoiceEvents(state)) return
+                        sleepEndpointPacing(scenarioEp("race_start"), scale = 0.82)
                         val retryRes = rpc(scenarioEp("race_start"), linkedMapOf("is_short" to 1, "current_turn" to turn))
                         val retryData = unwrapEnvelope(retryRes)
                         mergeCareerState(state, retryData)
@@ -1290,6 +1365,7 @@ class CareerRunner(
         }
 
         if (phase == "out") {
+            sleepEndpointPacing(scenarioEp("race_out"))
             val outRes = try {
                 rpc(scenarioEp("race_out"), linkedMapOf("current_turn" to turn))
             } catch (exc: StateRecoveryException) {
@@ -1335,6 +1411,7 @@ class CareerRunner(
         val smCid = JsonCodec.asLong(chara["single_mode_chara_id"], 0L)
 
         if (phase == "entry") {
+            sleepEndpointPacing("single_mode_venus/venus_race_entry")
             try {
                 val entryRes = rpc(
                     "single_mode_venus/venus_race_entry",
@@ -1350,6 +1427,7 @@ class CareerRunner(
         }
 
         if (phase == "start") {
+            sleepEndpointPacing("single_mode_venus/venus_race_start")
             val startRes: LinkedHashMap<String, Any?> = try {
                 rpc(
                     "single_mode_venus/venus_race_start",
@@ -1379,6 +1457,7 @@ class CareerRunner(
             var refusedOnce = false
             while (burnClocks && rank > 1 && clocksAvailable > 0) {
                 val contType = if (freeClocks > 0) 1 else 2
+                sleepEndpointPacing("single_mode_venus/venus_race_continue")
                 val contRes = try {
                     rpc(
                         "single_mode_venus/venus_race_continue",
@@ -1392,6 +1471,7 @@ class CareerRunner(
                     val curPs = JsonCodec.asInt(curChara["playing_state"], 0)
                     if (curPs != 13 && curPs != 14) return
                     if (curPs == 13) {
+                        sleepEndpointPacing("single_mode_venus/venus_race_start", scale = 0.82)
                         val retryRes = rpc(
                             "single_mode_venus/venus_race_start",
                             linkedMapOf("is_short" to 1, "current_turn" to turn),
@@ -1435,6 +1515,7 @@ class CareerRunner(
 
                 if (drainSingleChoiceEvents(state)) return
 
+                sleepEndpointPacing("single_mode_venus/venus_race_start", scale = 0.82)
                 val retryRes: LinkedHashMap<String, Any?> = try {
                     rpc(
                         "single_mode_venus/venus_race_start",
@@ -1456,7 +1537,7 @@ class CareerRunner(
 
         var resultRank = rank
         if (phase == "end") {
-            sleepFixed(0.16)
+            sleepEndpointPacing("single_mode_venus/venus_race_end", fallbackFloor = 0.16)
             val endRes: LinkedHashMap<String, Any?> = try {
                 rpc(
                     "single_mode_venus/venus_race_end",
@@ -1478,6 +1559,7 @@ class CareerRunner(
         }
 
         if (phase == "out") {
+            sleepEndpointPacing("single_mode_venus/venus_race_out")
             val outRes = try {
                 rpc(
                     "single_mode_venus/venus_race_out",
@@ -1513,7 +1595,11 @@ class CareerRunner(
         val turn = JsonCodec.asInt(JsonCodec.asMap(state["chara_info"])?.get("turn"), JsonCodec.asInt(payload["current_turn"], 1))
 
         if (endpoint.endsWith("/master_square")) {
-            if (prevEndpointWasMasterSquare) sleepFixed(0.08)
+            sleepEndpointPacing(
+                endpoint = endpoint,
+                streak = masterSquareStreak,
+                fallbackFloor = if (prevEndpointWasMasterSquare) 0.08 else 0.0,
+            )
             syncRejectedSquares(state)
             val prevLive = JsonCodec.asMap(state["live_data_set"])
             val rawBeforeArr = if (prevLive != null && prevLive["master_live_id_array"] != null) {
@@ -1541,6 +1627,7 @@ class CareerRunner(
             mergeCareerState(state, unwrapEnvelope(res))
             reloadCareerState(state, resetMasterSquare = false)
             prevEndpointWasMasterSquare = true
+            masterSquareStreak += 1
 
             val sqId = payload["square_id"]?.toString() ?: ""
             val afterArr = JsonCodec.asList(JsonCodec.asMap(state["live_data_set"])?.get("master_live_id_array")) ?: emptyList()
@@ -1570,6 +1657,8 @@ class CareerRunner(
 
         if (endpoint.endsWith("/spirit_use")) {
             prevEndpointWasMasterSquare = false
+            masterSquareStreak = 0
+            sleepEndpointPacing(endpoint)
             val res = try {
                 rpc(endpoint, payload)
             } catch (exc: StateRecoveryException) {
@@ -1591,10 +1680,12 @@ class CareerRunner(
 
         if (endpoint.endsWith("/factor_select")) {
             prevEndpointWasMasterSquare = false
+            masterSquareStreak = 0
             val reqTurn = JsonCodec.asInt(payload["current_turn"], turn)
             val rawSkillIds = JsonCodec.asList(payload["skill_id_array"])
             val skillIds = rawSkillIds?.mapNotNull { JsonCodec.asLongOrNull(it)?.toInt() }
             val c = client ?: throw IllegalStateException("Client not initialized")
+            sleepEndpointPacing(endpoint)
             val res: LinkedHashMap<String, Any?> = try {
                 checkStop()
                 lock.withLock { apiCalls += 1 }
@@ -1632,9 +1723,11 @@ class CareerRunner(
 
         if (endpoint.endsWith("/finish")) {
             prevEndpointWasMasterSquare = false
+            masterSquareStreak = 0
             val reqTurn = JsonCodec.asInt(payload["current_turn"], turn)
             val lotteryId = JsonCodec.asInt(payload["factor_lottery_id"], 1)
             val c = client ?: throw IllegalStateException("Client not initialized")
+            sleepEndpointPacing(endpoint)
             checkStop()
             lock.withLock { apiCalls += 1 }
             val res = c.finishCareer(currentTurn = reqTurn, factorLotteryId = lotteryId)
@@ -1645,6 +1738,8 @@ class CareerRunner(
         }
 
         if (endpoint.endsWith("/gain_skills")) {
+            prevEndpointWasMasterSquare = false
+            masterSquareStreak = 0
             val rawArr = JsonCodec.asList(payload["gain_skill_info_array"])
                 ?: JsonCodec.asList(payload["skill_select_array"])
                 ?: JsonCodec.asList(payload["skill_Select_array"])
@@ -1659,6 +1754,7 @@ class CareerRunner(
             if (skillItems.isEmpty()) throw BrainApiException("gain_skills missing skill items")
             val reqTurn = JsonCodec.asInt(payload["current_turn"], turn)
             val c = client ?: throw IllegalStateException("Client not initialized")
+            sleepEndpointPacing(endpoint, itemCount = skillItems.size)
             val res = try {
                 checkStop()
                 lock.withLock { apiCalls += 1 }
@@ -1667,7 +1763,14 @@ class CareerRunner(
                 if (exc.code !in setOf(102, 205, 2501)) throw exc
                 if (skillItems.size > 1) {
                     var boughtAny = false
-                    for (item in skillItems) {
+                    for ((skIdx, item) in skillItems.withIndex()) {
+                        sleepEndpointPacing(
+                            endpoint = endpoint,
+                            streak = skIdx,
+                            itemCount = 1,
+                            scale = 0.35,
+                            allowDistraction = false,
+                        )
                         try {
                             checkStop()
                             lock.withLock { apiCalls += 1 }
@@ -1713,6 +1816,7 @@ class CareerRunner(
         }
 
         prevEndpointWasMasterSquare = false
+        masterSquareStreak = 0
 
         if (endpoint.endsWith("/load")) {
             reloadCareerState(state, resetMasterSquare = false)
@@ -1740,8 +1844,15 @@ class CareerRunner(
                 }
             }
             val isTraining = cmdType == 1 || effCmdId in TRAINING_COMMAND_IDS
+            val charaBefore = JsonCodec.asMap(state["chara_info"]) ?: emptyMap()
+            val hpBefore = JsonCodec.asInt(charaBefore["vital"], 100)
+            val maxHpBefore = JsonCodec.asInt(charaBefore["max_vital"], 100).coerceAtLeast(1)
             val (preTurn, preSum, preSp) = statSumAndSp(state["chara_info"])
-            sleepTurnPacing()
+            sleepTurnPacing(
+                turn = turn,
+                lowEnergy = hpBefore < maxHpBefore * 0.45,
+                afterFailure = lastTrainingFailed,
+            )
             val res = try {
                 rpc(endpoint, payload)
             } catch (exc: StateRecoveryException) {
@@ -1780,6 +1891,7 @@ class CareerRunner(
                 preSum > 0 &&
                 postTurn > preTurn &&
                 (postSum < preSum || (postSum == preSum && postSp <= preSp))
+            lastTrainingFailed = trainingFailed
             if (trainingFailed) {
                 lock.withLock { trainingsFailed += 1 }
             }
@@ -1803,6 +1915,14 @@ class CareerRunner(
             val reqPayload = LinkedHashMap<String, Any?>(payload)
             if (endpoint.endsWith("/minigame_end") && JsonCodec.asMap(reqPayload["result"]) == null) {
                 reqPayload["result"] = buildCraneResult(JsonCodec.asMap(state["chara_info"]))
+            }
+            when {
+                endpoint.endsWith("/check_event") -> sleepEndpointPacing("check_event_choice")
+                endpoint.endsWith("/live_start") -> sleepEndpointPacing(endpoint)
+                else -> {
+                    val gotPre = JsonCodec.asInt(JsonCodec.asMap(reqPayload["result"])?.get("result_value"), 0)
+                    sleepEndpointPacing(endpoint, itemCount = gotPre)
+                }
             }
             val res = rpc(endpoint, reqPayload)
             mergeCareerState(state, unwrapEnvelope(res))
@@ -1841,6 +1961,7 @@ class CareerRunner(
             return
         }
 
+        sleepEndpointPacing(endpoint)
         val res = rpc(endpoint, payload)
         mergeCareerState(state, unwrapEnvelope(res))
         updateTelemetry(state)
@@ -1918,7 +2039,7 @@ class CareerRunner(
                 if (exc.statusCode in setOf(502, 504) && transientRetries < 2) {
                     transientRetries += 1
                     recordHistory(turn, "Recovery", "Brain gateway timeout (${exc.statusCode}); retry $transientRetries/2", "retry")
-                    sleepFixed(1.5)
+                    sleepRetryPacing(1150L, 2250L)
                     continue
                 }
                 val note = when {
@@ -1935,7 +2056,7 @@ class CareerRunner(
                 recordHistory(turn, "Recovery", note, "retry")
                 closeBrainCareer(brain)
                 resumePending = true
-                sleepFixed(1.0)
+                sleepRetryPacing(750L, 1550L)
                 reloadCareerState(state)
                 turn = lock.withLock { telemetryTurn }
                 continue
@@ -1965,6 +2086,7 @@ class CareerRunner(
     ) {
         this.client = umaClient
         this.brain = brainClient
+        umaClient.timing?.beginRun("career")
         try {
             setViewerHash(umaClient)
             val state = bootstrapOrResumeState(initialState, accountData)
@@ -1994,10 +2116,12 @@ class CareerRunner(
                         "rpc_step" -> executeRpcStep(params, state)
                         "race_macro", "race_resume_macro" -> {
                             prevEndpointWasMasterSquare = false
+                            masterSquareStreak = 0
                             executeRaceMacro(op, params, state)
                         }
                         "venus_race_macro" -> {
                             prevEndpointWasMasterSquare = false
+                            masterSquareStreak = 0
                             executeVenusRaceMacro(params, state)
                         }
                         "terminal_skills" -> {

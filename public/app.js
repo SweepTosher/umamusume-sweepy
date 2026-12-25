@@ -56,6 +56,12 @@ const state = {
     scenarios: [],
     selectedScenario: 5,
     selectedMode: "scoremaxxer",
+    selectedTab: "scenario",
+    utilitiesFolio: "ledger",
+    dailies: null,
+    dailiesConfig: null,
+    dailiesTimer: null,
+    dailiesPollInFlight: false,
     userPickedScenario: false,
     modeSeq: 0,
     portraitManifest: null,
@@ -102,6 +108,11 @@ const GODDESS_META = {
     9040: { name: "Darley Arabian", cls: "is-darley" },
     9041: { name: "Godolphin Barb", cls: "is-godolphin" },
     9042: { name: "Byerley Turk", cls: "is-byerley" },
+};
+const GODDESS_CLASS_LABEL = {
+    "is-darley": "Darley Arabian",
+    "is-godolphin": "Godolphin Barb",
+    "is-byerley": "Byerley Turk",
 };
 const PYRAMID_ROWS = [
     [15],
@@ -580,18 +591,19 @@ const PARENT_YEARS = [
     { key: "classic", year: 2, title: "Classic", fullTitle: "Classic Year", startTurn: 25, endTurn: 48 },
     { key: "senior", year: 3, title: "Senior", fullTitle: "Senior Year", startTurn: 49, endTurn: 72 },
 ];
-const PARENT_GRADE_ICONS = {
-    100: "/assets/parent/icons/grade_5.webp",
-    200: "/assets/parent/icons/grade_4.webp",
-    300: "/assets/parent/icons/grade_3.webp",
-    400: "/assets/parent/icons/grade_2.webp",
-    700: "/assets/parent/icons/grade_6.webp",
-    800: "/assets/parent/icons/grade_1.webp",
-    900: "/assets/parent/icons/grade_0.webp",
-};
+function normalizeTrackLabel(name) {
+    const str = String(name || "");
+    if (str === "OI" || str === "oi") {
+        return "Oi";
+    }
+    return str;
+}
 
-function parentGradeIcon(grade) {
-    return PARENT_GRADE_ICONS[Number(grade)] || PARENT_GRADE_ICONS[400];
+function buildParentGradeBadge(grade, gradeLabel) {
+    const label = String(gradeLabel || "OP");
+    const gNum = Number(grade || 400);
+    const gCls = gNum === 100 ? "is-g1" : (gNum === 200 ? "is-g2" : (gNum === 300 ? "is-g3" : ""));
+    return make("span", `parent-grade-seal ${gCls}`.trim(), label);
 }
 
 function parentAptTone(apt) {
@@ -678,11 +690,40 @@ function getParentConfig(session) {
     return {
         filter_masks: masks,
         race_schedule: sched,
-        schedule_preset: Object.keys(sched).length ? "custom" : "none",
+        schedule_preset: matchParentSchedulePreset(sched, state.parentCatalog && state.parentCatalog.schedule_presets),
         filter_preset: masks.every((m, idx) => Number(m) === PARENT_FULL_MASKS[idx]) ? "all" : "custom",
         target_skills: targetSkills,
         event_locks: eventLocks,
     };
+}
+
+function matchParentSchedulePreset(sched, presets) {
+    const keys = Object.keys(sched || {}).sort();
+    if (keys.length === 0) {
+        return "none";
+    }
+    if (Array.isArray(presets)) {
+        for (const preset of presets) {
+            if (!preset || !preset.slug || !preset.schedule || typeof preset.schedule !== "object") {
+                continue;
+            }
+            const pKeys = Object.keys(preset.schedule).sort();
+            if (pKeys.length !== keys.length) {
+                continue;
+            }
+            let same = true;
+            for (let i = 0; i < keys.length; i += 1) {
+                if (keys[i] !== pKeys[i] || Number(sched[keys[i]]) !== Number(preset.schedule[pKeys[i]])) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                return String(preset.slug);
+            }
+        }
+    }
+    return "custom";
 }
 
 function getLiveWireAptitudes(session) {
@@ -866,7 +907,9 @@ async function saveParentConfig(patch) {
         target_skills: patch.target_skills ? [...patch.target_skills] : [...(prev.target_skills || [])],
         event_locks: patch.event_locks ? { ...patch.event_locks } : { ...(prev.event_locks || {}) },
     };
-    next.schedule_preset = Object.keys(next.race_schedule).length === 0 ? "none" : "custom";
+    const presetCatalog = state.parentCatalog || (state.session && state.session.parent_catalog) || {};
+    const presetList = Array.isArray(presetCatalog.schedule_presets) ? presetCatalog.schedule_presets : [];
+    next.schedule_preset = matchParentSchedulePreset(next.race_schedule, presetList);
     next.filter_preset = next.filter_masks.every((m, idx) => Number(m) === PARENT_FULL_MASKS[idx]) ? "all" : "custom";
     state.parentConfig = next;
     state.parentEvRenderSig = "";
@@ -1049,20 +1092,24 @@ function renderParentTurnModal(session) {
 
         const body = make("div", "parent-pick-body");
         const top = make("div", "parent-pick-top");
-        const gNum = Number(r.grade || 400);
-        const gCls = gNum === 100 ? "is-g1" : (gNum === 200 ? "is-g2" : (gNum === 300 ? "is-g3" : ""));
-        top.append(make("span", `parent-grade-seal ${gCls}`.trim(), r.grade_label || "OP"));
+        top.append(buildParentGradeBadge(r.grade, r.grade_label));
         top.append(make("span", "parent-pick-name", r.name));
         body.append(top);
 
         const surfTxt = Number(r.ground) === 2 ? "Dirt" : "Turf";
-        const meta = make("div", "parent-pick-meta", `${r.distance}m ${surfTxt} · ${r.track} · +${Number(r.fans_1st || 0).toLocaleString()} fans`);
+        const meta = make("div", "parent-pick-meta", `${r.distance}m ${surfTxt} · ${normalizeTrackLabel(r.track)} · +${Number(r.fans_1st || 0).toLocaleString()} fans`);
         body.append(meta);
         card.append(body);
 
+        const gGrade = APT_GRADES[sc.gApt] || "?";
+        const dGrade = APT_GRADES[sc.dApt] || "?";
         const aptBox = make("div", `parent-pick-apt${incompat ? " is-warn" : ""}`);
-        aptBox.title = `Surface ${APT_GRADES[sc.gApt] || "?"} / Distance ${APT_GRADES[sc.dApt] || "?"}`;
-        aptBox.textContent = `${APT_GRADES[sc.gApt] || "?"} / ${APT_GRADES[sc.dApt] || "?"}`;
+        aptBox.title = `Surface ${gGrade} / Distance ${dGrade}`;
+        aptBox.append(
+            make("span", sc.gApt >= 5 ? "apt-ok" : "apt-bad", gGrade),
+            make("span", "apt-sep", " / "),
+            make("span", sc.dApt >= 5 ? "apt-ok" : "apt-bad", dGrade)
+        );
         card.append(aptBox);
 
         card.addEventListener("click", () => {
@@ -1085,6 +1132,7 @@ function renderParentTurnModal(session) {
 function renderParentPanel(session) {
     const panel = $("parent-panel");
     const parentActive = Boolean(
+        state.selectedTab !== "utilities" &&
         session &&
         session.parent_enabled &&
         state.selectedMode === "parent_farmer" &&
@@ -1252,6 +1300,33 @@ function renderParentPanel(session) {
             b.disabled = running;
         }
     }
+    const presetSel = $("parent-preset-select");
+    if (presetSel) {
+        const presets = Array.isArray(catalog.schedule_presets) ? catalog.schedule_presets : [];
+        const activeSlug = matchParentSchedulePreset(sched, presets);
+        const sig = `${presets.map((p) => `${p.slug}:${p.label}`).join("|")}|${activeSlug}`;
+        if (presetSel.dataset.sig !== sig) {
+            presetSel.innerHTML = "";
+            for (const preset of presets) {
+                const opt = document.createElement("option");
+                opt.value = String(preset.slug || "");
+                opt.textContent = String(preset.label || preset.slug || "");
+                if (preset.description) {
+                    opt.title = String(preset.description);
+                }
+                presetSel.append(opt);
+            }
+            if (activeSlug === "custom") {
+                const customOpt = document.createElement("option");
+                customOpt.value = "custom";
+                customOpt.textContent = "Custom";
+                presetSel.append(customOpt);
+            }
+            presetSel.dataset.sig = sig;
+        }
+        presetSel.value = activeSlug;
+        presetSel.disabled = running || presets.length === 0;
+    }
     const clearBtn = $("parent-sched-clear-btn");
     if (clearBtn) {
         clearBtn.disabled = running || schedKeys.length === 0;
@@ -1347,7 +1422,7 @@ function renderParentPanel(session) {
                     info.append(make("span", "parent-plan-sub", `${parentTurnLabel(it.turn)} · ${r.distance}m ${surfTxt}`));
 
                     const meta = make("div", "parent-plan-meta");
-                    meta.append(make("span", "", r.grade_label || "OP"));
+                    meta.append(buildParentGradeBadge(r.grade, r.grade_label));
                     meta.append(make("span", isWarn ? "is-warn" : "", `${APT_GRADES[sc.gApt] || "?"}/${APT_GRADES[sc.dApt] || "?"}`));
                     if (isGoal) {
                         meta.append(make("span", "parent-goal-pill", it.histRow && Number(it.histRow.result_rank) === 1 ? "Won · Goal" : "Goal"));
@@ -1487,7 +1562,10 @@ function renderParentPanel(session) {
             const r = rowByIdx.get(i);
             if (r) {
                 const chosen = (r.options || []).filter((o) => (mask & (1 << Number(o.bit))) !== 0);
-                activeLabels.push(chosen.length === 1 ? chosen[0].label : `${r.label}(${chosen.length})`);
+                const chosenLabel = chosen.length === 1
+                    ? ((i === 0 || r.key === "track") ? normalizeTrackLabel(chosen[0].label) : chosen[0].label)
+                    : `${r.label}(${chosen.length})`;
+                activeLabels.push(chosenLabel);
             }
         }
     }
@@ -1539,7 +1617,10 @@ function renderParentPanel(session) {
             for (const opt of opts) {
                 const bit = 1 << Number(opt.bit);
                 const on = !isAll && (curMask & bit) !== 0;
-                const btn = make("button", `ink-opt${on ? " is-selected" : ""}`, opt.label);
+                const rawLabel = String(opt.label || "");
+                const optLabel = (rIdx === 0 || row.key === "track") ? normalizeTrackLabel(rawLabel) : rawLabel;
+                const isAnyOpt = opt.value === "" || optLabel === "Any";
+                const btn = make("button", `ink-opt${isAnyOpt ? " is-any" : ""}${on ? " is-selected" : ""}`, optLabel);
                 btn.type = "button";
                 btn.disabled = running;
                 btn.setAttribute("aria-pressed", String(on));
@@ -1603,7 +1684,6 @@ function renderParentPanel(session) {
             tab.type = "button";
             tab.setAttribute("role", "tab");
             tab.setAttribute("aria-selected", String(isAct));
-            tab.append(make("span", "parent-folio-roman", f.roman));
             tab.append(make("span", "parent-folio-label", f.label));
             tab.append(make("span", "parent-folio-meta", f.meta));
             tab.addEventListener("click", () => {
@@ -1894,8 +1974,15 @@ function renderParentEventsBlock(session, cfg, running) {
         statsEl.textContent = bits.join(" · ");
     }
     const clearBtn = $("parent-ev-clear-btn");
+    const hasAnyEvConfig = nSkills > 0 || nLocks > 0;
+    const evHead = (clearBtn && clearBtn.closest(".parent-block-head")) || block.querySelector(":scope > .parent-block-head");
     if (clearBtn) {
-        clearBtn.disabled = running || (nSkills === 0 && nLocks === 0);
+        clearBtn.disabled = running || !hasAnyEvConfig;
+        clearBtn.hidden = !hasAnyEvConfig;
+    }
+    if (evHead) {
+        evHead.hidden = !hasAnyEvConfig;
+        evHead.classList.toggle("is-empty", !hasAnyEvConfig);
     }
 
     const deckRecords = collectDeckEventRecords(evCatalog, deck);
@@ -1971,7 +2058,13 @@ function renderParentEventsBlock(session, cfg, running) {
 
     const tsHost = $("parent-target-skills-list");
     if (tsHost) {
+        const tsEmpty = targetSkills.length === 0;
         tsHost.innerHTML = "";
+        tsHost.hidden = tsEmpty;
+        tsHost.classList.toggle("is-empty", tsEmpty);
+        if (tsHost.parentElement) {
+            tsHost.parentElement.classList.toggle("is-empty", tsEmpty);
+        }
         for (let idx = 0; idx < targetSkills.length; idx += 1) {
             const sid = targetSkills[idx];
             const meta = skillsMap[String(sid)] || { n: `Skill ${sid}`, r: 1 };
@@ -2196,7 +2289,7 @@ function renderParentEventsBlock(session, cfg, running) {
                 ? Number(eventLocks[rec.key])
                 : (hasBasePin ? Number(eventLocks[String(ev.sid)]) : -1);
 
-            const rowEl = make("div", `parent-ev-row${hasManual ? " is-pinned" : (resolved ? " is-auto" : "")}`);
+            const rowEl = make("div", `parent-ev-row${hasManual ? " is-pinned is-override" : (resolved ? " is-auto" : "")}`);
             const headEl = make("div", "parent-ev-row-head");
             const titlesEl = make("div", "parent-ev-titles");
             titlesEl.append(make("span", "parent-ev-owner", rec.ownerLabel));
@@ -2231,7 +2324,7 @@ function renderParentEventsBlock(session, cfg, running) {
                 const isAutoCh = !hasManual && resolved && (
                     resolved.idx === ci || (Array.isArray(resolved.allowed) && resolved.allowed.includes(ci))
                 );
-                const cls = `parent-ev-ch-btn${isPinCh ? " is-pinned" : (isAutoCh ? " is-auto-pick" : "")}`;
+                const cls = `parent-ev-ch-btn${isPinCh ? " is-pinned is-override" : (isAutoCh ? " is-auto-pick" : "")}`;
                 const chBtn = make("button", cls);
                 chBtn.type = "button";
                 chBtn.disabled = running;
@@ -2273,6 +2366,7 @@ function renderParentEventsBlock(session, cfg, running) {
 function renderCmPanel(session) {
     const panel = $("cm-panel");
     const aceActive = Boolean(
+        state.selectedTab !== "utilities" &&
         session &&
         session.cm_enabled &&
         state.selectedMode === "ace_factory" &&
@@ -2306,7 +2400,7 @@ function renderCmPanel(session) {
         const mTxt = Number(cfg.cm_role) === 1 && String(cfg.cm_target || "carry") === "debuffer"
             ? "Ace (Debuffer)"
             : labelForOption(catalog.modes, cfg.cm_role, "Solo");
-        summaryPill.textContent = `${cfg.track} ${cfg.distance}m ${surfTxt} · ${gcTxt} · ${wTxt} · ${sTxt} · ${mTxt}`;
+        summaryPill.textContent = `${normalizeTrackLabel(cfg.track)} ${cfg.distance}m ${surfTxt} · ${gcTxt} · ${wTxt} · ${sTxt} · ${mTxt}`;
     }
 
     const brain = (session && session.brain) || {};
@@ -2362,7 +2456,7 @@ function renderCmPanel(session) {
         for (const tr of tracks) {
             const opt = document.createElement("option");
             opt.value = tr;
-            opt.textContent = tr;
+            opt.textContent = normalizeTrackLabel(tr);
             trackSel.append(opt);
         }
         trackSel.value = tracks.includes(cfg.track) ? cfg.track : tracks[0] || cfg.track;
@@ -2583,44 +2677,21 @@ function isSupportedScenario(scenarioId, session) {
     return getScenarios(session).some((item) => Number(pick(item.scenario_id, item.id)) === Number(scenarioId));
 }
 
+function activeScenarioId(session) {
+    const runner = session?.runner;
+    if (runner?.running && isSupportedScenario(runner.scenario_id, session)) {
+        return Number(runner.scenario_id);
+    }
+    const id = Number(activeCareerInfo(session)?.scenario_id);
+    return isSupportedScenario(id, session) ? id : null;
+}
+
 function activeCareerMatchesSelection(session) {
     const career = activeCareerInfo(session);
     if (!career) {
         return false;
     }
     return Number(career.scenario_id) === Number(state.selectedScenario) && isSelectionUnlocked(session);
-}
-
-function buildLockIcon() {
-    const ns = "http://www.w3.org/2000/svg";
-    const svg = document.createElementNS(ns, "svg");
-    svg.setAttribute("class", "lock-icon");
-    svg.setAttribute("viewBox", "0 0 24 24");
-    svg.setAttribute("fill", "none");
-    svg.setAttribute("aria-hidden", "true");
-
-    const shackle = document.createElementNS(ns, "path");
-    shackle.setAttribute("d", "M8.2 10.6 C7.9 6.6, 9.2 4.1, 12.1 4.0 C15.0 3.9, 16.2 6.5, 15.8 10.4");
-    shackle.setAttribute("stroke", "currentColor");
-    shackle.setAttribute("stroke-width", "1.45");
-    shackle.setAttribute("stroke-linecap", "round");
-    svg.append(shackle);
-
-    const body = document.createElementNS(ns, "path");
-    body.setAttribute("d", "M5.4 10.8 C9.2 9.7, 14.8 9.8, 18.6 10.6 C19.4 13.8, 19.2 17.6, 17.8 20.4 C14.4 21.8, 9.8 21.7, 6.2 20.5 C4.8 17.6, 4.6 14.0, 5.4 10.8 Z");
-    body.setAttribute("fill", "currentColor");
-    body.setAttribute("fill-opacity", ".14");
-    body.setAttribute("stroke", "currentColor");
-    body.setAttribute("stroke-width", "1.3");
-    body.setAttribute("stroke-linejoin", "round");
-    svg.append(body);
-
-    const keyhole = document.createElementNS(ns, "path");
-    keyhole.setAttribute("d", "M12.0 13.4 C12.9 13.4, 13.4 14.2, 13.1 15.0 C12.9 15.5, 12.5 15.7, 12.6 16.5 C12.7 17.2, 12.6 17.9, 11.9 18.0 C11.2 17.9, 11.3 17.2, 11.4 16.5 C11.5 15.7, 11.1 15.5, 10.9 15.0 C10.6 14.2, 11.1 13.4, 12.0 13.4 Z");
-    keyhole.setAttribute("fill", "currentColor");
-    svg.append(keyhole);
-
-    return svg;
 }
 
 function slugifyPortraitName(rawName) {
@@ -2646,12 +2717,13 @@ function titleCaseWords(text) {
 }
 
 function computePortraitMetrics(img) {
-    const key = img.currentSrc || img.src || "";
+    const natW = Math.max(1, img.naturalWidth || 317);
+    const natH = Math.max(1, img.naturalHeight || 600);
+    const rawKey = img.currentSrc || img.src || "";
+    const key = rawKey ? `${rawKey}|${natW}x${natH}` : "";
     if (key && state.portraitMetrics.has(key)) {
         return state.portraitMetrics.get(key);
     }
-    const natW = Math.max(1, img.naturalWidth || 317);
-    const natH = Math.max(1, img.naturalHeight || 600);
     const fallback = {
         x0: 0,
         y0: 0,
@@ -2815,30 +2887,56 @@ function fitPortraitToStage() {
         return;
     }
 
-    const scaleFull = Math.min(vw / bwPx, vh / bhPx);
-    const scaleFillH = vh / Math.max(bhPx * displayFrac, 1);
-    const scaleFillW = (vw * 0.95) / Math.max(upperPx, bwPx * 0.65);
-    const maxSafeCore = (vw * 1.08) / corePx;
-    const scale = Math.max(scaleFull, Math.min(Math.max(scaleFillH, scaleFillW * 0.96), maxSafeCore));
-
-    const drawW = natW * scale;
-    const drawH = natH * scale;
-    const opH = (m.y1 - m.y0) * drawH;
-    const opW = (m.x1 - m.x0) * drawW;
-
+    const isMedallion = vh <= 165 && vw <= 145;
+    let scale;
+    let drawW;
+    let drawH;
     let left;
     let top;
-    if (opH <= vh + 5) {
-        top = vh - m.y1 * drawH - 1;
-        left = vw * 0.5 - ((m.x0 + m.x1) * 0.5) * drawW;
-        vp.classList.remove("is-vignetted");
-    } else {
-        top = Math.round(vh * 0.03) - m.y0 * drawH;
+
+    if (isMedallion) {
+        const headCropFrac = figAspect < 1.15 ? 0.56 : 0.34;
+        const scaleByBody = vh / Math.max(bhPx * headCropFrac, 1);
+        const scaleMinW = vw / Math.max(bwPx * 0.94, corePx * 1.35, 1);
+        const scaleMaxCore = (vw * 1.42) / Math.max(corePx, 1);
+        scale = Math.max(scaleMinW, Math.min(scaleByBody, scaleMaxCore));
+        drawW = natW * scale;
+        drawH = natH * scale;
+        top = Math.round(vh * 0.04) - m.y0 * drawH;
         left = vw * 0.5 - m.xCore * drawW;
-        if (opW <= vw) {
+        const opLeft = m.x0 * drawW;
+        const opRight = m.x1 * drawW;
+        if (opRight - opLeft >= vw) {
+            left = Math.min(-opLeft, Math.max(vw - opRight, left));
+        } else {
             left = vw * 0.5 - ((m.x0 + m.x1) * 0.5) * drawW;
         }
-        vp.classList.add("is-vignetted");
+        const opH = (m.y1 - m.y0) * drawH;
+        vp.classList.toggle("is-vignetted", opH > vh + 5);
+    } else {
+        const scaleFull = Math.min(vw / bwPx, vh / bhPx);
+        const scaleFillH = vh / Math.max(bhPx * displayFrac, 1);
+        const scaleFillW = (vw * 0.95) / Math.max(upperPx, bwPx * 0.65);
+        const maxSafeCore = (vw * 1.08) / corePx;
+        scale = Math.max(scaleFull, Math.min(Math.max(scaleFillH, scaleFillW * 0.96), maxSafeCore));
+
+        drawW = natW * scale;
+        drawH = natH * scale;
+        const opH = (m.y1 - m.y0) * drawH;
+        const opW = (m.x1 - m.x0) * drawW;
+
+        if (opH <= vh + 5) {
+            top = vh - m.y1 * drawH - 1;
+            left = vw * 0.5 - ((m.x0 + m.x1) * 0.5) * drawW;
+            vp.classList.remove("is-vignetted");
+        } else {
+            top = Math.round(vh * 0.03) - m.y0 * drawH;
+            left = vw * 0.5 - m.xCore * drawW;
+            if (opW <= vw) {
+                left = vw * 0.5 - ((m.x0 + m.x1) * 0.5) * drawW;
+            }
+            vp.classList.add("is-vignetted");
+        }
     }
 
     img.style.width = `${((drawW / vw) * 100).toFixed(3)}%`;
@@ -2887,7 +2985,7 @@ function paintElapsedClock() {
         secs += Math.max(0, (Date.now() - state.runSyncAt) * 0.001);
     }
     const activeOrRan = state.runIsActive || secs > 0 || runner.finished === true || runner.stopped === true;
-    setFolioText("folio-elapsed-val", activeOrRan ? formatElapsedSec(secs) : "~");
+    setFolioText("folio-elapsed-val", activeOrRan ? formatElapsedSec(secs) : "—");
 }
 
 function syncElapsedClock(runner) {
@@ -2926,8 +3024,17 @@ function syncScenarioArt(scenarioId) {
             (runner.running === true && Number(runner.scenario_id) === viewScen))
     );
 
-    const standbyName = viewScen === 3 ? "Light Hello" : "Darley Arabian";
-    const standbyRole = career ? "Inactive Chapter" : "Awaiting Career";
+    const summary = $("race-summary");
+    const races = careerInView ? [...getParentRaceHistoryByProgram(session).values()] : [];
+    const wins = races.filter(race => Number(race.result_rank) === 1).length;
+    const scheduled = careerInView && runner.parent_active ? Number(runner.parent_scheduled_count || 0) : 0;
+    summary.hidden = !races.length && !scheduled;
+    summary.textContent = [
+        races.length ? `Races ${wins}W / ${races.length}` : "",
+        scheduled ? `${scheduled} scheduled` : "",
+    ].filter(Boolean).join(" · ");
+
+    const standbyName = "Sweep Tosho";
 
     const rawSubject = careerInView ? (career.name || standbyName) : standbyName;
     const slug = slugifyPortraitName(rawSubject);
@@ -2947,20 +3054,27 @@ function syncScenarioArt(scenarioId) {
     const runnerTurn = Number(pick(runner.turn, 0));
     const turn = careerInView ? Math.max(runnerTurn, Number(career.turn || 0)) : 0;
 
-    setFolioText("folio-kicker", careerInView ? "Active Trainee" : "Standby Familiar");
+    setFolioText("folio-kicker", careerInView ? "ACTIVE TRAINEE" : "STANDBY");
     setFolioText("folio-chara-name", displayName);
+    setFolioText("stage-echo-name", careerInView ? String(displayName || "SWEEPY").toUpperCase() : String(scenLabel || "SWEEPY").toUpperCase());
+    setFolioText("stage-vert-jp", viewScen === 3 ? "グランドライブ" : "グランドマスターズ");
     if (careerInView) {
         const prefix = variant ? `${variant} · ` : "";
         const dateTag = turn > 72 ? "Finals" : (turn > 0 ? parentFullTurnLabel(turn) : "");
         const datePrefix = dateTag ? `${dateTag} · ` : "";
-        setFolioText("folio-chara-sub", `${prefix}${datePrefix}${scenLabel}`);
+        const apt = career.aptitudes || runner.aptitudes;
+        const grades = apt ? [...(apt.ground || [0, 0]), ...(apt.distance || [0, 0, 0, 0]), ...(apt.style || [])]
+            .map((grade, i) => grade >= 7 ? `${["Turf", "Dirt", "Sprint", "Mile", "Med", "Long", "Front", "Pace", "Late", "End"][i]} ${APT_GRADES[grade]}` : "")
+            .filter(Boolean) : [];
+        setFolioText("folio-chara-sub", `${prefix}${datePrefix}${grades.join(" · ") || scenLabel}`);
     } else {
-        setFolioText("folio-chara-sub", `${scenLabel} · ${standbyRole}`);
+        setFolioText("folio-chara-sub", career ? "" : scenLabel);
     }
 
-    setFolioText("folio-trainer-val", (account && account.trainer_name) || "~");
+    setFolioText("folio-trainer-val", (account && account.trainer_name) || "—");
     setFolioText("folio-model-val", (modMeta && modMeta.label) || "Scoremaxxer");
     syncElapsedClock(runner);
+    syncStandbySwitchButton(session);
 
     const img = $("career-art-img");
     const monogram = $("career-art-monogram");
@@ -2969,13 +3083,35 @@ function syncScenarioArt(scenarioId) {
     }
 
     const resolvedSrc = entry && entry.file ? entry.file : (slug && !state.portraitManifest ? `/chara/${slug}.png` : "");
-    if (!resolvedSrc) {
-        state.portraitSlug = "";
+    const bookHost = $("dashboard-book");
+    const cardId = careerInView ? Number((career && career.card_id) || (runner && runner.card_id) || 0) : 0;
+    const charaName = careerInView ? (displayName || rawSubject || "") : "";
+    const isSweep = Boolean(
+        careerInView && (
+            Number(cardId) === 104401 ||
+            Number(cardId) === 104402 ||
+            slug === "sweep_tosho" ||
+            String(charaName || "").toLowerCase().indexOf("sweep tosho") !== -1
+        )
+    );
+    const hasTrainee = Boolean(careerInView && resolvedSrc);
+    if (bookHost) {
+        bookHost.dataset.hasTrainee = hasTrainee ? "1" : "0";
+        bookHost.dataset.traineeIsSweep = isSweep ? "1" : "0";
+        bookHost.dataset.artMode = (hasTrainee && !isSweep) ? "trainee" : "hero";
+        bookHost.dataset.standby = careerInView ? "0" : "1";
+    }
+    if (!hasTrainee || isSweep) {
+        state.portraitSlug = slug || "";
         img.hidden = true;
         img.removeAttribute("src");
+        delete img.dataset.slug;
+        img.style.removeProperty("width");
+        img.style.removeProperty("height");
+        img.style.removeProperty("left");
+        img.style.removeProperty("top");
         if (monogram) {
-            monogram.textContent = monogramForName(displayName);
-            monogram.hidden = false;
+            monogram.hidden = true;
         }
         fitPortraitToStage();
         return;
@@ -3003,26 +3139,41 @@ function renderGrimoireNav(session) {
     state.scenarios = scenarios;
     const running = Boolean(session && session.runner && session.runner.running === true);
 
+    const activeScenario = activeScenarioId(session);
     const chapHost = $("scenario-tabs");
     if (chapHost) {
         chapHost.innerHTML = "";
         const ordered = [...scenarios].sort((a, b) => Number(pick(b.scenario_id, b.id)) - Number(pick(a.scenario_id, a.id)));
         for (const scen of ordered) {
             const sid = Number(pick(scen.scenario_id, scen.id));
-            const active = sid === Number(state.selectedScenario);
+            const active = state.selectedTab !== "utilities" && sid === Number(state.selectedScenario);
             const btn = make("button", `chapter-tab ${active ? "is-active" : ""}`.trim());
             btn.type = "button";
             btn.setAttribute("role", "tab");
             btn.setAttribute("aria-selected", String(active));
             btn.dataset.scenarioId = String(sid);
-            btn.disabled = running && !active;
-            btn.append(make("span", "chapter-roman", scen.roman || (sid === 5 ? "II" : "I")));
-            btn.append(make("span", "chapter-title", scen.label || `Scenario ${sid}`));
+            btn.disabled = activeScenario !== null && sid !== activeScenario;
+            const fullLabel = scen.label || `Scenario ${sid}`;
+            const shortLabel = sid === 5 ? "Masters" : (sid === 3 ? "Live" : fullLabel);
+            btn.append(make("span", "chapter-title chapter-title-full", fullLabel));
+            const shortSpan = make("span", "chapter-title chapter-title-short", shortLabel);
+            shortSpan.setAttribute("aria-hidden", "true");
+            btn.append(shortSpan);
             if (!btn.disabled) {
                 btn.addEventListener("click", () => selectScenario(sid));
             }
             chapHost.append(btn);
         }
+        const utilActive = state.selectedTab === "utilities";
+        const utilBtn = make("button", `chapter-tab ${utilActive ? "is-active" : ""}`.trim());
+        utilBtn.type = "button";
+        utilBtn.id = "utilities-tab-btn";
+        utilBtn.setAttribute("role", "tab");
+        utilBtn.setAttribute("aria-selected", String(utilActive));
+        utilBtn.dataset.view = "utilities";
+        utilBtn.append(make("span", "chapter-title", "Utilities"));
+        utilBtn.addEventListener("click", () => selectUtilitiesTab());
+        chapHost.append(utilBtn);
     }
 
     const currentScen = getScenarioMeta(state.selectedScenario, session);
@@ -3052,7 +3203,9 @@ function renderGrimoireNav(session) {
                 btn.setAttribute("aria-disabled", "true");
                 btn.tabIndex = -1;
                 btn.title = "Coming soon";
-                btn.append(buildLockIcon());
+                const tag = make("span", "sealed-tag", "Locked");
+                tag.setAttribute("aria-hidden", "true");
+                btn.append(tag);
             } else {
                 btn.disabled = running && !active;
                 if (!btn.disabled) {
@@ -3085,26 +3238,80 @@ async function persistModeSelection(scenarioId, modeId) {
     }
 }
 
+function selectUtilitiesTab() {
+    state.selectedTab = "utilities";
+    renderGrimoireNav(state.session);
+    applyTopViewVisibility(state.session);
+    renderUtilitiesPanel(state.session);
+    if (!state.session?.runner?.running) fetchUtilitiesDailiesStatus();
+    if (window.SweepyArt && typeof window.SweepyArt.triggerFlare === "function") {
+        window.SweepyArt.triggerFlare(0.5, 0.14);
+    }
+}
+
+function applyTopViewVisibility(session) {
+    const isUtil = state.selectedTab === "utilities";
+    if (document.body) {
+        const logged = Boolean(session && session.logged_in);
+        if (!logged) {
+            document.body.dataset.view = "login";
+        } else if (isUtil) {
+            document.body.dataset.view = "utilities";
+        } else {
+            document.body.dataset.view = Number(state.selectedScenario) === 3 ? "gl" : "gm";
+        }
+        document.body.dataset.mode = String(state.selectedMode || "scoremaxxer");
+    }
+    const cover = document.querySelector("#dashboard-view > .book-cover");
+    const utilPanel = $("utilities-panel");
+    if (cover) {
+        cover.style.display = isUtil ? "none" : "";
+        cover.inert = isUtil;
+    }
+    if (utilPanel) {
+        utilPanel.inert = !isUtil;
+        utilPanel.style.display = isUtil ? "" : "none";
+    }
+    if (isUtil) {
+        const cmPanel = $("cm-panel");
+        const parentPanel = $("parent-panel");
+        if (cmPanel) {
+            cmPanel.style.display = "none";
+            cmPanel.inert = true;
+        }
+        if (parentPanel) {
+            parentPanel.style.display = "none";
+            parentPanel.inert = true;
+        }
+    }
+}
+
 function selectScenario(scenarioId) {
-    if (state.session && state.session.runner && state.session.runner.running === true) {
+    const sid = Number(scenarioId);
+    const running = Boolean(state.session && state.session.runner && state.session.runner.running === true);
+    const activeScenario = activeScenarioId(state.session);
+    if (activeScenario !== null && sid !== activeScenario) {
         return;
     }
-    const sid = Number(scenarioId);
     if (!isSupportedScenario(sid, state.session)) {
         return;
     }
+    state.selectedTab = "scenario";
     state.userPickedScenario = true;
     state.selectedScenario = sid;
     const mod = getModelMeta(sid, state.selectedMode, state.session);
     if (!mod || mod.unlocked !== true) {
         state.selectedMode = "scoremaxxer";
     }
+    applyTopViewVisibility(state.session);
     renderGrimoireNav(state.session);
     renderCmPanel(state.session);
     renderParentPanel(state.session);
     renderRunner((state.session || {}).runner);
     updateCareerStatusLine(state.session);
-    persistModeSelection(state.selectedScenario, state.selectedMode);
+    if (!running) {
+        persistModeSelection(state.selectedScenario, state.selectedMode);
+    }
     if (window.SweepyArt && typeof window.SweepyArt.triggerFlare === "function") {
         window.SweepyArt.triggerFlare(0.5, 0.14);
     }
@@ -3119,6 +3326,9 @@ function selectModel(modeId) {
         return;
     }
     state.selectedMode = mod.id;
+    if (document.body) {
+        document.body.dataset.mode = String(state.selectedMode || "scoremaxxer");
+    }
     renderGrimoireNav(state.session);
     renderCmPanel(state.session);
     renderParentPanel(state.session);
@@ -3126,7 +3336,51 @@ function selectModel(modeId) {
     persistModeSelection(state.selectedScenario, state.selectedMode);
 }
 
+function syncStandbySwitchButton(session) {
+    const btn = $("standby-switch-btn");
+    if (!btn) {
+        return;
+    }
+    if (btn.dataset.bound !== "1") {
+        btn.dataset.bound = "1";
+        btn.addEventListener("click", () => {
+            const target = Number(btn.dataset.targetScenario || 0);
+            if (target === 5 || target === 3) {
+                selectScenario(target);
+            }
+        });
+    }
+    const logged = Boolean(session && session.logged_in);
+    const career = logged ? activeCareerInfo(session) : null;
+    const runner = (session && session.runner) || {};
+    const viewScen = Number(state.selectedScenario || 5);
+    const careerInView = Boolean(
+        career &&
+        (Number(career.scenario_id) === viewScen ||
+            (runner.running === true && Number(runner.scenario_id) === viewScen))
+    );
+    const activeScen = career ? Number(career.scenario_id || 0) : 0;
+    const canSwitch = Boolean(
+        logged &&
+        !careerInView &&
+        career &&
+        (activeScen === 5 || activeScen === 3) &&
+        activeScen !== viewScen &&
+        isSupportedScenario(activeScen, session)
+    );
+    if (canSwitch) {
+        btn.textContent = activeScen === 5 ? "Switch to Grand Masters" : "Switch to Grand Live";
+        btn.dataset.targetScenario = String(activeScen);
+        btn.disabled = activeScen !== activeScenarioId(session);
+        btn.hidden = false;
+    } else {
+        btn.hidden = true;
+        delete btn.dataset.targetScenario;
+    }
+}
+
 function updateCareerStatusLine(session) {
+    syncStandbySwitchButton(session);
     if (!session || !session.logged_in) {
         return;
     }
@@ -3147,8 +3401,8 @@ function updateCareerStatusLine(session) {
     }
     if (activeScen !== Number(state.selectedScenario)) {
         const meta = getScenarioMeta(activeScen, session);
-        const chapName = meta ? `${meta.roman} · ${meta.label}` : `Scenario ${activeScen}`;
-        setStatus(`Active career is in ${chapName}. Switch to that chapter to resume.`, "error");
+        const chapName = meta ? meta.label : `Scenario ${activeScen}`;
+        setStatus(`Active career is in ${chapName}. Switch to that tab to resume.`, "error");
         return;
     }
     const statusNode = $("exec-status-line");
@@ -3192,21 +3446,23 @@ function renderKeyStatus(session) {
         link.href = brain.api_url;
         link.title = `Open ${host} to ${hasKey ? "manage" : "generate"} your API key`;
     }
-    const badge = $("key-status-badge");
-    if (badge) {
-        badge.textContent = !hasKey ? "NO KEY" : online ? "ONLINE" : "OFFLINE";
-        badge.className = `runner-state ${hasKey && online ? "is-running" : "is-idle"}`;
-    }
-    const showEditor = !hasKey || !online || state.keyEditorOpen;
-    const editor = $("keybar-editor");
+    const showEditor = !hasKey || state.keyEditorOpen;
+    const editor = $("keybar-editor") || $("key-popover");
     if (editor) {
         editor.hidden = !showEditor;
     }
+    const isOpen = editor ? !editor.hidden : showEditor;
+    const badge = $("key-status-badge");
+    if (badge) {
+        badge.textContent = !hasKey ? "NO KEY" : online ? "ONLINE" : "OFFLINE";
+        badge.className = `status-mark status-trigger ${hasKey && online ? "is-running" : (hasKey ? "is-offline" : "is-idle")}`;
+        badge.setAttribute("aria-expanded", String(isOpen));
+    }
     const toggleBtn = $("key-toggle-btn");
     if (toggleBtn) {
-        toggleBtn.hidden = !(hasKey && online);
-        toggleBtn.setAttribute("aria-expanded", String(showEditor));
-        toggleBtn.textContent = showEditor ? "Hide key" : "Key";
+        toggleBtn.hidden = Boolean(badge) || !hasKey;
+        toggleBtn.setAttribute("aria-expanded", String(isOpen));
+        toggleBtn.textContent = isOpen ? "Hide key" : "Key";
     }
     const feedback = $("key-feedback");
     const staleUnreachable = Boolean(feedback && feedback.textContent.trim() === "Unreachable.");
@@ -3227,10 +3483,16 @@ function renderCareer(session) {
     const career = (session.account || {}).career || {};
     const nameNode = $("career-name");
     if (nameNode) {
+        const viewScen = Number(state.selectedScenario || 5);
+        const matchesView = career.active === true && Number(career.scenario_id || 0) === viewScen;
+        const scenMeta = getScenarioMeta(viewScen, session);
+        const scenName = (scenMeta && scenMeta.label) || (viewScen === 3 ? "Grand Live" : "Grand Masters");
         const fallbackName = career.scenario_label ? `${career.scenario_label} CAREER` : "ACTIVE CAREER";
-        const label = career.active ? String(career.name || fallbackName).toUpperCase() : "No Active Career";
+        const label = matchesView
+            ? String(career.name || fallbackName).toUpperCase()
+            : (career.active === true ? scenName.toUpperCase() : "No Active Career");
         nameNode.textContent = label;
-        nameNode.classList.toggle("is-placeholder", career.active !== true);
+        nameNode.classList.toggle("is-placeholder", !matchesView);
     }
 }
 
@@ -3251,73 +3513,9 @@ function renderAccountStrip(session) {
     strip.append(pill("CLOCKS", `${pick(account.clocks, 0)}`, "pill-clk"));
 }
 
-function downloadJsonFile(payload, filename) {
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = filename || "umadump.json";
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-async function exportFinalTurn() {
-    const btn = $("final-turn-export-btn");
-    if (!btn) {
-        return;
-    }
-    const label = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = "EXPORTING…";
-    try {
-        const payload = await api("/api/career/final-turn-export");
-        if (window.SweepyAndroid && typeof window.SweepyAndroid.saveJson === "function") {
-            window.SweepyAndroid.saveJson(payload.filename || "umadump.json", JSON.stringify(payload.json, null, 2));
-        } else if (/Android/i.test(navigator.userAgent)) {
-            const anchor = document.createElement("a");
-            anchor.href = "/api/career/final-turn-export?download=1";
-            anchor.download = payload.filename || "umadump.json";
-            document.body.appendChild(anchor);
-            anchor.click();
-            anchor.remove();
-        } else {
-            downloadJsonFile(payload.json, payload.filename);
-        }
-        btn.textContent = "SAVED";
-        setTimeout(() => {
-            btn.textContent = label;
-            btn.disabled = false;
-        }, 1500);
-    } catch (error) {
-        setStatus(`Export failed: ${error.message}`, "error");
-        btn.textContent = label;
-        btn.disabled = false;
-    }
-}
-
-function bindFinalTurnExport() {
-    const btn = $("final-turn-export-btn");
-    if (!btn || btn.dataset.bound === "1") {
-        return;
-    }
-    btn.dataset.bound = "1";
-    btn.addEventListener("click", exportFinalTurn);
-}
-
 function renderRunner(runner) {
-    const exportBtn = $("final-turn-export-btn");
-    if (!runner) {
-        if (exportBtn) {
-            exportBtn.style.display = "none";
-        }
-        return;
-    }
-    bindFinalTurnExport();
-    if (exportBtn) {
-        exportBtn.style.display = runner.final_turn_export_ready === true ? "" : "none";
-    }
+    document.body.dataset.running = runner?.running ? "1" : "0";
+    if (!runner) return;
     const badge = $("hud-runner-badge");
     if (badge) {
         const status = String(runner.status || "idle").toUpperCase();
@@ -3330,19 +3528,28 @@ function renderRunner(runner) {
     if (clocks) {
         clocks.textContent = String(pick(runner.clocks_used, 0));
     }
+    const viewScen = Number(state.selectedScenario || 5);
     const career = activeCareerInfo(state.session);
     const runnerTurn = Number(pick(runner.turn, 0));
+    const careerMatchesView = Boolean(career && Number(career.scenario_id) === viewScen);
+    const runnerMatchesView = Boolean(
+        (runner.running === true && Number(runner.scenario_id || viewScen) === viewScen) ||
+        (Number(runner.scenario_id || 0) === viewScen && runnerTurn > 0) ||
+        (careerMatchesView && runnerTurn > 0)
+    );
     const idleCareerTurn =
-        runnerTurn === 0 && career && Number(career.scenario_id) === Number(state.selectedScenario)
+        runnerTurn === 0 && careerMatchesView
             ? Number(career.turn || 0)
             : 0;
-    const hasData = runnerTurn > 0;
-    const shown = (value) => (hasData ? String(value) : "~");
+    const hasData = runnerMatchesView && runnerTurn > 0;
+    const shown = (value) => (hasData ? String(value) : "—");
     const turn = $("hud-turn-val");
     if (turn) {
-        const displayTurn = runnerTurn > 0 ? runnerTurn : idleCareerTurn;
+        const displayTurn = runnerMatchesView ? (runnerTurn > 0 ? runnerTurn : idleCareerTurn) : (careerMatchesView ? idleCareerTurn : 0);
         turn.innerHTML = "";
-        const curSpan = make("span", "turn-cur", displayTurn > 0 ? String(displayTurn) : "~");
+        const curSpan = displayTurn > 0
+            ? make("span", "turn-cur", String(displayTurn))
+            : make("span", "turn-cur is-standby", "—");
         const sepSpan = make("span", "turn-sep", " / ");
         const maxSpan = make("span", "turn-max", String(TOTAL_TURNS));
         turn.append(curSpan, sepSpan, maxSpan);
@@ -3350,7 +3557,7 @@ function renderRunner(runner) {
     const stats = runner.stats || {};
     const hpText = $("hud-hp-text");
     if (hpText) {
-        hpText.textContent = hasData ? `${pick(stats.hp, 0)} / ${pick(stats.max_hp, 100)}` : "~ / ~";
+        hpText.textContent = hasData ? `${pick(stats.hp, 0)} / ${pick(stats.max_hp, 100)}` : "— / —";
     }
     const hpFill = $("hud-hp-fill");
     if (hpFill) {
@@ -3368,12 +3575,16 @@ function renderRunner(runner) {
             moodBadge.textContent = MOOD_LABELS[mood - 1];
             moodBadge.classList.add(MOOD_CLASSES[mood - 1]);
         } else {
-            moodBadge.textContent = "~";
+            moodBadge.textContent = "—";
         }
     }
     const lastAction = $("hud-last-action");
     if (lastAction) {
-        lastAction.textContent = runner.last_action || "WAITING";
+        const rawAct = hasData ? String(runner.last_action || "").trim() : "";
+        const upperAct = rawAct.toUpperCase();
+        const redundant = !rawAct || upperAct === "IDLE" || upperAct === "WAITING" || upperAct === "RUNNING" || upperAct === "FINISHED";
+        lastAction.textContent = redundant ? "" : rawAct;
+        lastAction.hidden = redundant;
     }
     const mapping = { spd: "speed", sta: "stamina", pwr: "power", gut: "guts", wit: "wit", sp: "sp", fans: "fans" };
     for (const [key, field] of Object.entries(mapping)) {
@@ -3381,7 +3592,7 @@ function renderRunner(runner) {
         if (node) {
             const rawVal = pick(stats[field], 0);
             if (!hasData) {
-                node.textContent = "~";
+                node.textContent = "—";
             } else if (key === "fans" || key === "sp") {
                 const num = Number(rawVal);
                 node.textContent = Number.isFinite(num) ? num.toLocaleString("en-US") : String(rawVal);
@@ -3407,9 +3618,10 @@ function renderRunner(runner) {
     }
     renderOverview(runner, state.session);
     syncScenarioArt(state.selectedScenario);
-    renderHistory(runner.history || []);
-    renderResult(runner.result);
-    renderError(runner.error);
+    renderCareer(state.session || {});
+    renderHistory(runnerMatchesView ? (runner.history || []) : []);
+    renderResult(runnerMatchesView ? runner.result : null);
+    renderError(runnerMatchesView || careerMatchesView ? runner.error : null);
     const runBtn = $("run-career-btn");
     const stopBtn = $("stop-career-btn");
     if (runBtn) {
@@ -3446,105 +3658,6 @@ function spiritGoddessClass(slot) {
     return check(eff) || check(sid) || (sid > 0 ? ["is-darley", "is-godolphin", "is-byerley"][(sid - 1) % 3] : "");
 }
 
-const CRYSTAL_SILHOUETTES = [
-    "M14.2 3.2 C17.6 7.4, 21.6 10.6, 24.4 14.2 C21.0 17.8, 17.2 21.4, 13.8 24.8 C10.0 21.2, 6.4 17.6, 3.6 13.8 C6.8 10.4, 10.6 6.8, 14.2 3.2 Z",
-    "M13.8 3.0 C17.4 6.8, 21.4 10.4, 24.6 13.6 C21.2 17.6, 17.4 21.2, 14.2 25.0 C10.4 21.4, 6.6 17.8, 3.4 14.2 C6.8 10.6, 10.4 6.6, 13.8 3.0 Z",
-    "M14.4 3.4 C17.8 7.0, 21.2 10.8, 24.5 14.4 C20.8 18.0, 17.2 21.2, 13.6 24.6 C10.0 21.0, 6.4 17.4, 3.5 13.6 C6.9 10.2, 10.8 6.8, 14.4 3.4 Z",
-    "M13.6 3.2 C17.2 7.2, 21.4 10.2, 24.4 13.8 C21.0 17.4, 17.6 21.6, 14.2 24.8 C10.6 21.4, 6.6 17.6, 3.6 14.0 C7.0 10.4, 10.2 6.8, 13.6 3.2 Z",
-];
-
-const CRYSTAL_PALETTES = {
-    "": { fill: "#110C0F", edge: "#6E5A4C", edgeAlpha: ".72", facet: "#D4AE6A", facetAlpha: ".22", glint: "#F4ECE8", glintAlpha: ".14" },
-    "is-darley": { fill: "#C4363A", edge: "#D4AE6A", edgeAlpha: ".90", facet: "#6E1A1D", facetAlpha: ".46", glint: "#F4ECE8", glintAlpha: ".56" },
-    "is-godolphin": { fill: "#4B86BA", edge: "#F4ECE8", edgeAlpha: ".88", facet: "#183654", facetAlpha: ".46", glint: "#F4ECE8", glintAlpha: ".60" },
-    "is-byerley": { fill: "#D4AE6A", edge: "#F4ECE8", edgeAlpha: ".92", facet: "#6E5220", facetAlpha: ".42", glint: "#F4ECE8", glintAlpha: ".64" },
-};
-
-function buildHandCrystalSvg(slotNum, isApex, gCls) {
-    const ns = "http://www.w3.org/2000/svg";
-    const pal = CRYSTAL_PALETTES[gCls || ""] || CRYSTAL_PALETTES[""];
-    const svg = document.createElementNS(ns, "svg");
-    svg.setAttribute("class", isApex ? "gm-crystal-svg is-apex" : "gm-crystal-svg");
-    svg.setAttribute("viewBox", isApex ? "0 0 42 42" : "0 0 28 28");
-    svg.setAttribute("fill", "none");
-    svg.setAttribute("aria-hidden", "true");
-
-    if (isApex) {
-        const aureole = document.createElementNS(ns, "path");
-        aureole.setAttribute("d", "M21.2 2.4 C26.4 9.2, 32.8 15.4, 39.6 20.8 C32.6 26.2, 26.4 32.4, 20.8 39.6 C15.4 32.6, 9.2 26.4, 2.4 21.2 C9.4 15.6, 15.6 9.4, 21.2 2.4 Z");
-        aureole.setAttribute("stroke", "#D4AE6A");
-        aureole.setAttribute("stroke-opacity", gCls ? ".74" : ".44");
-        aureole.setAttribute("stroke-width", "1.15");
-        aureole.setAttribute("stroke-linecap", "round");
-        svg.append(aureole);
-
-        const aureoleInner = document.createElementNS(ns, "path");
-        aureoleInner.setAttribute("d", "M21.0 6.2 C25.0 11.4, 30.2 16.6, 35.8 21.0 C30.4 25.2, 25.2 30.4, 21.0 35.8 C16.8 30.4, 11.6 25.2, 6.2 21.0 C11.8 16.6, 16.8 11.4, 21.0 6.2 Z");
-        aureoleInner.setAttribute("stroke", "#F4ECE8");
-        aureoleInner.setAttribute("stroke-opacity", gCls ? ".36" : ".18");
-        aureoleInner.setAttribute("stroke-width", ".85");
-        svg.append(aureoleInner);
-
-        const rays = document.createElementNS(ns, "path");
-        rays.setAttribute("d", "M21 0.6 C21.2 1.8, 21.2 2.6, 21 3.8 M21 38.2 C21.2 39.4, 21.2 40.2, 21 41.4 M0.6 21 C1.8 21.2, 2.6 21.2, 3.8 21 M38.2 21 C39.4 21.2, 40.2 21.2, 41.4 21");
-        rays.setAttribute("stroke", "#D4AE6A");
-        rays.setAttribute("stroke-opacity", gCls ? ".62" : ".32");
-        rays.setAttribute("stroke-width", "1.05");
-        rays.setAttribute("stroke-linecap", "round");
-        svg.append(rays);
-
-        const stone = document.createElementNS(ns, "path");
-        stone.setAttribute("d", "M21.2 9.4 C24.6 13.8, 28.4 17.4, 32.6 21.0 C28.2 24.6, 24.4 28.4, 20.8 32.6 C17.4 28.2, 13.6 24.4, 9.4 20.8 C13.8 17.4, 17.4 13.6, 21.2 9.4 Z");
-        stone.setAttribute("fill", pal.fill);
-        stone.setAttribute("stroke", pal.edge);
-        stone.setAttribute("stroke-opacity", pal.edgeAlpha);
-        stone.setAttribute("stroke-width", "1.3");
-        svg.append(stone);
-
-        const rib = document.createElementNS(ns, "path");
-        rib.setAttribute("d", "M21.1 11.4 C20.6 17.2, 21.2 23.6, 20.8 30.2 M11.6 20.9 C17.6 20.4, 24.2 21.0, 30.2 21.0");
-        rib.setAttribute("stroke", pal.facet);
-        rib.setAttribute("stroke-opacity", pal.facetAlpha);
-        rib.setAttribute("stroke-width", ".9");
-        rib.setAttribute("stroke-linecap", "round");
-        svg.append(rib);
-
-        const glint = document.createElementNS(ns, "path");
-        glint.setAttribute("d", "M19.8 13.6 C17.8 15.8, 15.6 17.8, 13.6 19.6 C16.0 18.6, 18.2 16.8, 19.8 13.6 Z");
-        glint.setAttribute("fill", pal.glint);
-        glint.setAttribute("fill-opacity", pal.glintAlpha);
-        svg.append(glint);
-
-        return svg;
-    }
-
-    const bodyPath = CRYSTAL_SILHOUETTES[Math.abs(Number(slotNum || 0)) % CRYSTAL_SILHOUETTES.length];
-    const body = document.createElementNS(ns, "path");
-    body.setAttribute("d", bodyPath);
-    body.setAttribute("fill", pal.fill);
-    body.setAttribute("stroke", pal.edge);
-    body.setAttribute("stroke-opacity", pal.edgeAlpha);
-    body.setAttribute("stroke-width", gCls ? "1.35" : "1.1");
-    body.setAttribute("stroke-linejoin", "round");
-    svg.append(body);
-
-    const crease = document.createElementNS(ns, "path");
-    crease.setAttribute("d", "M14.1 6.4 C13.5 11.2, 14.4 16.4, 13.8 21.6 M6.8 14.0 C11.4 13.4, 16.8 14.4, 21.2 13.8");
-    crease.setAttribute("stroke", pal.facet);
-    crease.setAttribute("stroke-opacity", pal.facetAlpha);
-    crease.setAttribute("stroke-width", ".85");
-    crease.setAttribute("stroke-linecap", "round");
-    svg.append(crease);
-
-    const glint = document.createElementNS(ns, "path");
-    glint.setAttribute("d", "M13.2 7.2 C11.4 9.4, 9.4 11.4, 7.6 13.0 C10.0 12.0, 11.8 10.2, 13.2 7.2 Z");
-    glint.setAttribute("fill", pal.glint);
-    glint.setAttribute("fill-opacity", pal.glintAlpha);
-    svg.append(glint);
-
-    return svg;
-}
-
 function renderGrandMastersOverview(gmData) {
     const gm = gmData || {};
     const levels = Array.isArray(gm.venus_levels) ? gm.venus_levels : [0, 0, 0];
@@ -3565,15 +3678,7 @@ function renderGrandMastersOverview(gmData) {
     const wisdomBadge = $("gm-wisdom-badge");
     if (wisdomBadge) {
         wisdomBadge.className = `gm-wisdom-badge ${gMeta ? gMeta.cls : ""}`.trim();
-        wisdomBadge.innerHTML = "";
-        if (gMeta) {
-            const swatch = make("span", `gm-wisdom-swatch ${gMeta.cls}`);
-            swatch.setAttribute("aria-hidden", "true");
-            swatch.append(buildHandCrystalSvg(activeG, false, gMeta.cls));
-            wisdomBadge.append(swatch, document.createTextNode(gMeta.name));
-        } else {
-            wisdomBadge.textContent = "None";
-        }
+        wisdomBadge.textContent = gMeta ? gMeta.name : "None";
     }
 
     const racesNode = $("gm-races-val");
@@ -3592,10 +3697,10 @@ function renderGrandMastersOverview(gmData) {
                 byNum.set(Number(item.num), item);
             }
         }
+        let fragments = 0;
         PYRAMID_ROWS.forEach((rowNums, rowIdx) => {
             const tier = make("div", `gm-tier gm-tier-${rowIdx}`);
-            const len = rowNums.length;
-            rowNums.forEach((num, idx) => {
+            rowNums.forEach((num) => {
                 const slot = byNum.get(num);
                 const gCls = spiritGoddessClass(slot);
                 const classes = ["gm-tile"];
@@ -3603,20 +3708,22 @@ function renderGrandMastersOverview(gmData) {
                     classes.push("is-apex");
                 }
                 if (gCls) {
+                    fragments++;
                     classes.push(gCls);
                 }
                 const tile = make("span", classes.join(" "));
                 tile.dataset.slotNum = String(num);
-                if (rowIdx >= 2 && len > 1) {
-                    const norm = ((idx / (len - 1)) * 2) - 1;
-                    const archRem = (1 - norm * norm) * (rowIdx === 3 ? 0.24 : 0.12);
-                    tile.style.transform = `translateY(${archRem.toFixed(3)}rem)`;
-                }
-                tile.append(buildHandCrystalSvg(num, num === 15, gCls));
+                const goddessName = GODDESS_CLASS_LABEL[gCls] || "Empty";
+                const slotLabel = num === 15
+                    ? `Apex fragment (${goddessName})`
+                    : `Fragment ${num} (${goddessName})`;
+                tile.title = slotLabel;
+                tile.setAttribute("aria-label", slotLabel);
                 tier.append(tile);
             });
             pyHost.append(tier);
         });
+        $("fragment-count").textContent = `${fragments} / 15`;
     }
 }
 
@@ -3638,12 +3745,14 @@ function renderOverview(runner, session) {
     }
 
     const career = activeCareerInfo(session);
-    const runnerTurn = Number((runner && runner.turn) || 0);
+    const runnerScen = Number((runner && runner.scenario_id) || 0);
+    const matchesOverviewScen = runnerScen === viewScen || (career && Number(career.scenario_id) === viewScen);
+    const runnerTurn = matchesOverviewScen ? Number((runner && runner.turn) || 0) : 0;
     const fallbackTurn = career && Number(career.scenario_id) === viewScen ? Number(career.turn || 0) : 0;
     const turn = Math.max(0, Math.min(TOTAL_TURNS, runnerTurn > 0 ? runnerTurn : fallbackTurn));
 
     if (viewScen === 3) {
-        const tokens = (runner && runner.tokens) || {};
+        const tokens = runnerScen === 3 ? runner.tokens || {} : {};
         const keys = ["da", "pa", "vo", "vi", "me"];
         const values = keys.map((key) => Number(pick(tokens[key], 0)));
         const scale = Math.max(1, ...values);
@@ -3664,6 +3773,9 @@ function renderOverview(runner, session) {
         renderGrandMastersOverview(gmData);
     }
 
+    const songs = runnerScen === 3 && viewScen === 3 && runnerTurn ? runner.songs : null;
+    $("song-count").hidden = !songs;
+    $("song-count").textContent = songs ? `${songs.mastered} learned · ${songs.staged} staged · ${songs.concerts_done} concerts` : "";
     const turnText = $("gl-turn");
     if (turnText) {
         turnText.textContent = `${turn} / ${TOTAL_TURNS}`;
@@ -3685,12 +3797,13 @@ function renderHistory(history) {
         wrap.classList.toggle("is-empty", state.historyCount === 0);
     }
     fitPortraitToStage();
-    const signature = history.map((entry) => `${entry.turn}|${entry.kind}|${entry.action}`).join("\n");
+    const signature = history.map((entry) => `${entry.turn}|${entry.kind}|${entry.action}|${pick(entry.detail, "")}`).join("\n");
     if (signature === state.historySig) {
         return;
     }
     state.historySig = signature;
-    const pinned = !wrap || wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 40;
+    const pinned = !wrap || wrap.scrollTop < 16;
+    const previousHeight = wrap ? wrap.scrollHeight : 0;
     body.innerHTML = "";
     if (!history.length) {
         const row = make("tr", "log-empty-row");
@@ -3700,11 +3813,8 @@ function renderHistory(history) {
         body.append(row);
         return;
     }
-    const lessonLabels = new Map([
-        ["Song", "Song learned"],
-        ["Lesson", "Lesson completed"],
-    ]);
-    for (const entry of history) {
+    const entries = history[0].turn > history[history.length - 1].turn ? history : [...history].reverse();
+    for (const entry of entries) {
         const row = document.createElement("tr");
         const kindStr = String(pick(entry.kind, ""));
         if (kindStr) {
@@ -3712,12 +3822,20 @@ function renderHistory(history) {
         }
         row.append(make("td", "col-turn", pick(entry.turn, "")));
         row.append(make("td", "col-kind", kindStr));
-        const action = pick(lessonLabels.get(entry.kind), pick(entry.action, ""));
-        row.append(make("td", "col-action", action));
+        const action = String(pick(entry.action, ""));
+        const detail = String(pick(entry.detail, "")).trim();
+        const actionCell = make("td", "col-action", action);
+        if (detail) {
+            actionCell.title = detail;
+            if (!action || !action.includes(detail)) {
+                actionCell.append(make("span", "log-detail", detail));
+            }
+        }
+        row.append(actionCell);
         body.append(row);
     }
-    if (wrap && pinned) {
-        wrap.scrollTop = wrap.scrollHeight;
+    if (wrap && !pinned) {
+        wrap.scrollTop += wrap.scrollHeight - previousHeight;
     }
 }
 
@@ -3934,11 +4052,11 @@ function setAuthTab(tab, triggerQr) {
     }
     if (credBtn && qrBtn) {
         const credOn = chosen === "credentials";
-        credBtn.classList.toggle("btn-brass", credOn);
-        credBtn.classList.toggle("btn-quiet", !credOn);
+        credBtn.classList.toggle("is-active", credOn);
+        credBtn.classList.remove("btn-brass", "btn-quiet");
         credBtn.setAttribute("aria-pressed", String(credOn));
-        qrBtn.classList.toggle("btn-brass", !credOn);
-        qrBtn.classList.toggle("btn-quiet", credOn);
+        qrBtn.classList.toggle("is-active", !credOn);
+        qrBtn.classList.remove("btn-brass", "btn-quiet");
         qrBtn.setAttribute("aria-pressed", String(!credOn));
     }
     showAuthError("");
@@ -4273,11 +4391,8 @@ async function startCareer() {
         }
         const response = await api("/api/career/run", "POST", payload);
         if (state.session) {
-            state.session.runner = response.runner;
+            applySession({ ...state.session, runner: response.runner });
         }
-        renderGrimoireNav(state.session);
-        renderParentPanel(state.session);
-        renderRunner(response.runner);
         startRunnerPolling();
     } catch (error) {
         setStatus(`Run failed: ${error.message}`, "error");
@@ -4289,10 +4404,8 @@ async function stopCareer() {
     try {
         const response = await api("/api/career/runner/stop", "POST", {});
         if (state.session) {
-            state.session.runner = response.runner;
-            renderParentPanel(state.session);
+            applySession({ ...state.session, runner: response.runner });
         }
-        renderRunner(response.runner);
     } catch (error) {
         setStatus(`Stop failed: ${error.message}`, "error");
     }
@@ -4332,6 +4445,7 @@ async function setTurnDelay() {
 function paintTemptFate(on) {
     $("tempt-fate-btn").dataset.enabled = String(on);
     setToggle("tempt-fate-btn", on);
+    $("instant-warning").hidden = !on;
 }
 
 function paintBurnClocks(on) {
@@ -4424,13 +4538,27 @@ function applySession(session) {
     if (state.pendingBurn !== null) {
         session.burn_clocks = state.pendingBurn;
     }
+    if (session.dailies_config) {
+        state.dailiesConfig = session.dailies_config;
+    }
+    if (session.dailies) {
+        state.dailies = session.dailies;
+    }
     const keySeed = (session.brain || {}).api_key_seed || "";
-    if (keySeed && !readBrainKey()) {
+    const keyRotated = Boolean((session.brain || {}).api_key_rotated);
+    if (keySeed && (!readBrainKey() || keyRotated)) {
         saveBrainKey(keySeed);
     }
     adoptDeviceState(session);
     const logged = Boolean(session.logged_in);
     document.body.classList.toggle("pre-login", !logged);
+    if (!logged) {
+        document.body.dataset.view = "login";
+    } else if (state.selectedTab === "utilities") {
+        document.body.dataset.view = "utilities";
+    } else {
+        document.body.dataset.view = Number(state.selectedScenario) === 3 ? "gl" : "gm";
+    }
     const loginView = $("login-view");
     const dashView = $("dashboard-view");
     if (loginView) {
@@ -4442,18 +4570,14 @@ function applySession(session) {
     renderKeyStatus(session);
     if (logged) {
         state.scenarios = getScenarios(session);
-        const career = activeCareerInfo(session);
+        const activeScenario = activeScenarioId(session);
         const runner = session.runner || {};
-        if (runner.running === true && isSupportedScenario(runner.scenario_id, session)) {
-            state.selectedScenario = Number(runner.scenario_id);
+        if (runner.running && activeScenario !== null) {
+            state.selectedScenario = activeScenario;
             state.selectedMode = String(runner.mode || "scoremaxxer");
-        } else if (!state.userPickedScenario) {
-            if (career && isSupportedScenario(career.scenario_id, session)) {
-                state.selectedScenario = Number(career.scenario_id);
-            } else {
-                const defaultScen = Number(session.default_scenario || 5);
-                state.selectedScenario = isSupportedScenario(defaultScen, session) ? defaultScen : 5;
-            }
+        } else if (!state.userPickedScenario || (activeScenario !== null && activeScenario !== state.selectedScenario)) {
+            const defaultScen = Number(session.default_scenario || 5);
+            state.selectedScenario = activeScenario || (isSupportedScenario(defaultScen, session) ? defaultScen : 5);
             const selMode = String((session.selection && session.selection.mode) || "scoremaxxer");
             const modMeta = getModelMeta(state.selectedScenario, selMode, session);
             state.selectedMode = modMeta && modMeta.unlocked === true ? modMeta.id : "scoremaxxer";
@@ -4467,13 +4591,23 @@ function applySession(session) {
             paintBurnClocks(Boolean(session.burn_clocks));
         }
         renderGrimoireNav(session);
+        applyTopViewVisibility(session);
         renderAccountStrip(session);
         renderCareer(session);
         renderCmPanel(session);
         renderParentPanel(session);
+        renderUtilitiesPanel(session);
         renderRunner(session.runner);
         updateCareerStatusLine(session);
+        if (state.dailies && state.dailies.running) {
+            ensureDailiesPolling();
+        }
     } else {
+        document.body.dataset.running = "0";
+        stopDailiesPolling();
+        state.selectedTab = "scenario";
+        syncStandbySwitchButton(session);
+        applyTopViewVisibility(session);
         const defaultTab = state.authTab || defaultAuthTab(session);
         setAuthTab(defaultTab, false);
         renderAccountStrip(session);
@@ -4509,22 +4643,23 @@ function startRunnerPolling() {
         try {
             const response = await api("/api/career/runner");
             markConnected();
-            renderRunner(response.runner);
-            if (response.runner && response.runner.running !== true) {
-                await refreshSession(true);
+            if (!state.session?.logged_in || state.session.runner !== runner || !response.runner) return;
+            state.session.runner = response.runner;
+            state.session.account = response.account || state.session.account;
+            const activeScenario = activeScenarioId(state.session);
+            if (!response.runner.running || (activeScenario !== null && activeScenario !== state.selectedScenario)) {
+                applySession(state.session);
+                if (!response.runner.running) await refreshSession(true);
                 return;
             }
-            if (state.session) {
-                state.session.runner = response.runner;
-                state.session.account = response.account || state.session.account;
-                renderAccountStrip(state.session);
-                renderCareer(state.session);
-                if (state.selectedMode === "parent_farmer" &&
-                    (runner.turn !== response.runner.turn ||
-                     runner.race_history?.length !== response.runner.race_history?.length ||
-                     runner.support_card_ids?.length !== response.runner.support_card_ids?.length)) {
-                    renderParentPanel(state.session);
-                }
+            renderRunner(response.runner);
+            renderAccountStrip(state.session);
+            renderCareer(state.session);
+            if (state.selectedMode === "parent_farmer" &&
+                (runner.turn !== response.runner.turn ||
+                 runner.race_history?.length !== response.runner.race_history?.length ||
+                 runner.support_card_ids?.length !== response.runner.support_card_ids?.length)) {
+                renderParentPanel(state.session);
             }
         } catch (_e) {
             markDisconnected();
@@ -4535,6 +4670,13 @@ function startRunnerPolling() {
 }
 
 function bindStatic() {
+    const pages = document.querySelectorAll(".career-pages button");
+    for (const page of pages) {
+        page.addEventListener("click", () => {
+            $("dashboard-book").dataset.pane = page.dataset.page;
+            for (const other of pages) other.setAttribute("aria-pressed", String(other === page));
+        });
+    }
     $("logout-btn").addEventListener("click", logout);
     $("qr-refresh-btn").addEventListener("click", startQr);
     $("auth-tab-credentials").addEventListener("click", () => setAuthTab("credentials", false));
@@ -4577,17 +4719,47 @@ function bindStatic() {
     $("burn-clocks-btn").addEventListener("mousedown", suppressPointerFocus);
     $("tempt-fate-btn").addEventListener("click", toggleTemptFate);
     $("burn-clocks-btn").addEventListener("click", toggleBurnClocks);
+    const toggleKeyPopover = () => {
+        state.keyEditorOpen = !state.keyEditorOpen;
+        renderKeyStatus(state.session);
+        if (state.keyEditorOpen) {
+            const inp = $("key-input");
+            if (inp) inp.focus();
+        }
+    };
     const keyToggleBtn = $("key-toggle-btn");
     if (keyToggleBtn) {
-        keyToggleBtn.addEventListener("click", () => {
-            state.keyEditorOpen = !state.keyEditorOpen;
-            renderKeyStatus(state.session);
-            if (state.keyEditorOpen) {
-                const inp = $("key-input");
-                if (inp) inp.focus();
-            }
-        });
+        keyToggleBtn.addEventListener("click", toggleKeyPopover);
     }
+    const keyStatusBadge = $("key-status-badge");
+    if (keyStatusBadge) {
+        if (!keyStatusBadge.hasAttribute("aria-expanded")) {
+            keyStatusBadge.setAttribute("aria-expanded", "false");
+        }
+        keyStatusBadge.addEventListener("click", toggleKeyPopover);
+    }
+    syncStandbySwitchButton(state.session);
+    document.addEventListener("click", (event) => {
+        if (!state.keyEditorOpen) {
+            return;
+        }
+        const editor = $("keybar-editor") || $("key-popover");
+        const target = event.target;
+        if (
+            editor && !editor.contains(target) &&
+            (!keyToggleBtn || !keyToggleBtn.contains(target)) &&
+            (!keyStatusBadge || !keyStatusBadge.contains(target))
+        ) {
+            state.keyEditorOpen = false;
+            renderKeyStatus(state.session);
+        }
+    });
+    document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && state.keyEditorOpen) {
+            state.keyEditorOpen = false;
+            renderKeyStatus(state.session);
+        }
+    });
 
     $("cm-preset-select").addEventListener("change", (event) => {
         const slug = event.target.value;
@@ -4672,6 +4844,22 @@ function bindStatic() {
         if (autoBtn) {
             autoBtn.addEventListener("click", () => autoSelectParentRaces(maxGrade));
         }
+    }
+    const parentPresetSel = $("parent-preset-select");
+    if (parentPresetSel) {
+        parentPresetSel.addEventListener("change", (event) => {
+            const slug = String(event.target.value || "");
+            if (!slug || slug === "custom") {
+                return;
+            }
+            const catalog = state.parentCatalog || (state.session && state.session.parent_catalog) || {};
+            const presets = Array.isArray(catalog.schedule_presets) ? catalog.schedule_presets : [];
+            const found = presets.find((p) => p && String(p.slug) === slug);
+            if (!found || !found.schedule || typeof found.schedule !== "object") {
+                return;
+            }
+            saveParentConfig({ race_schedule: { ...found.schedule }, schedule_preset: slug });
+        });
     }
     const parentClearBtn = $("parent-sched-clear-btn");
     if (parentClearBtn) {
@@ -4805,6 +4993,12 @@ function bindStatic() {
         img.addEventListener("load", fitPortraitToStage);
         img.addEventListener("error", () => {
             img.hidden = true;
+            const bookHost = $("dashboard-book");
+            if (bookHost) {
+                bookHost.dataset.hasTrainee = "0";
+                bookHost.dataset.traineeIsSweep = "0";
+                bookHost.dataset.artMode = "hero";
+            }
             const mono = $("career-art-monogram");
             const title = $("folio-chara-name");
             if (mono) {
@@ -4817,9 +5011,24 @@ function bindStatic() {
     if (artVp && typeof ResizeObserver === "function") {
         const ro = new ResizeObserver(() => fitPortraitToStage());
         ro.observe(artVp);
-    } else {
-        window.addEventListener("resize", fitPortraitToStage, { passive: true });
     }
+    window.addEventListener("resize", fitPortraitToStage, { passive: true });
+
+    const goddessNames = ["darley", "godolphin", "byerley"];
+    document.querySelectorAll(".gm-point").forEach((point, idx) => {
+        const gName = goddessNames[idx];
+        if (!gName) {
+            return;
+        }
+        point.addEventListener("mouseenter", () => {
+            document.body.dataset.goddessHover = gName;
+        });
+        point.addEventListener("mouseleave", () => {
+            if (document.body.dataset.goddessHover === gName) {
+                delete document.body.dataset.goddessHover;
+            }
+        });
+    });
 }
 
 async function loadPortraitManifest() {
@@ -4841,29 +5050,48 @@ async function loadPortraitManifest() {
 
 async function init() {
     const startedAt = Date.now();
-    bindStatic();
-    loadPortraitManifest();
     try {
-        let session = await refreshSession(true);
+        bindStatic();
+        bindUtilitiesEvents();
+        loadPortraitManifest();
+        let session = await refreshSession();
+        const alreadySignedIn = session.logged_in;
+        let restoreError = "";
         if (!session.logged_in) {
+            const savedToken = readSteamToken();
+            const statusNode = document.querySelector(".loading-status");
+            if (savedToken && statusNode) {
+                statusNode.textContent = "Restoring session";
+            }
             try {
                 const restored = await api("/api/auth/restore", "POST", {
-                    refresh_token: readSteamToken(),
+                    refresh_token: savedToken,
                     api_key: readBrainKey(),
                     device: readDeviceState(),
-                });
+                }, 40000);
                 adoptDeviceState(restored);
-                session = await refreshSession();
+                if (restored && restored.logged_in) {
+                    session = restored;
+                    applySession(session);
+                    markConnected();
+                } else {
+                    session = await refreshSession();
+                }
             } catch (error) {
-                showAuthError(error.message);
+                restoreError = error.message;
+                session = await refreshSession();
             }
         }
         session = await pushBrainKey(session);
         if (!session.logged_in) {
             const nextTab = defaultAuthTab(session);
-            setAuthTab(nextTab, nextTab === "qr");
+            setAuthTab(nextTab, nextTab === "qr" && !restoreError);
+            if (restoreError) showAuthError(restoreError);
         }
         startRunnerPolling();
+        if (alreadySignedIn && !session.runner?.running && !session.dailies?.running) {
+            refreshSession(true).catch(() => markDisconnected());
+        }
     } catch (error) {
         markDisconnected();
         showAuthError(`Session load failed: ${error.message}`);
@@ -4896,3 +5124,640 @@ document.addEventListener("visibilitychange", () => {
         refreshSession().catch(() => markDisconnected());
     }
 });
+
+const UTILITIES_FOLIOS = [
+    { id: "ledger", label: "Ledger" },
+    { id: "dailies", label: "Auto-Dailies" },
+];
+
+const DAILY_TASK_LABELS = {
+    daily_races: "Daily Races",
+    daily_legend_race: "Legend Race",
+    club: "Club",
+    team_stadium: "Team Trials",
+};
+
+function fmtNum(val) {
+    const n = Number(val || 0);
+    if (!Number.isFinite(n)) {
+        return "0";
+    }
+    return n.toLocaleString();
+}
+
+function setBanner(id, text, kind) {
+    const el = $(id);
+    if (!el) {
+        return;
+    }
+    if (!text) {
+        el.style.display = "none";
+        el.textContent = "";
+        return;
+    }
+    el.className = kind === "error" ? "banner error" : "banner";
+    el.style.display = "block";
+    el.textContent = text;
+}
+
+function renderUtilitiesPanel(session) {
+    const panel = $("utilities-panel");
+    if (!panel) {
+        return;
+    }
+    const running = session?.runner?.running === true;
+    if (running) state.utilitiesFolio = "ledger";
+    const isDailies = state.utilitiesFolio === "dailies";
+    const utilBook = $("utilities-book");
+    if (utilBook) {
+        utilBook.dataset.utilFolio = isDailies ? "dailies" : "ledger";
+    }
+    const tabsHost = $("utilities-folio-tabs");
+    if (tabsHost) {
+        tabsHost.innerHTML = "";
+        for (const f of UTILITIES_FOLIOS) {
+            const active = (isDailies ? "dailies" : "ledger") === f.id;
+            const btn = make("button", `sub-tab${active ? " is-active" : ""}`);
+            btn.type = "button";
+            btn.setAttribute("role", "tab");
+            btn.setAttribute("aria-selected", String(active));
+            btn.disabled = running && f.id === "dailies";
+            btn.append(make("span", "folio-name", f.label));
+            btn.addEventListener("click", () => {
+                state.utilitiesFolio = f.id;
+                renderUtilitiesPanel(state.session);
+                if (f.id === "dailies") {
+                    fetchUtilitiesDailiesStatus();
+                }
+                if (window.SweepyArt && typeof window.SweepyArt.triggerFlare === "function") {
+                    window.SweepyArt.triggerFlare(0.84, 0.5);
+                }
+            });
+            tabsHost.append(btn);
+        }
+    }
+    const ledgerView = $("utilities-left-ledger");
+    const dailiesView = $("utilities-left-dailies");
+    if (ledgerView) {
+        ledgerView.hidden = isDailies;
+    }
+    if (dailiesView) {
+        dailiesView.hidden = !isDailies;
+    }
+    const refreshBtn = $("util-account-refresh-btn");
+    if (refreshBtn) {
+        refreshBtn.hidden = isDailies;
+    }
+    const badge = $("utilities-status-badge");
+    if (badge) {
+        badge.hidden = !isDailies;
+    }
+    renderUtilitiesAccount(session);
+    renderUtilitiesDailies(session);
+}
+
+function addUtilHeroCell(host, label, value, sub, isAccent) {
+    const cell = make("div", isAccent ? "util-hero-cell is-accent" : "util-hero-cell");
+    cell.append(make("span", "field-lbl", label));
+    cell.append(make("strong", "util-hero-val", value));
+    if (sub) {
+        cell.append(make("span", "util-hero-sub", sub));
+    }
+    host.append(cell);
+}
+
+function addUtilLedgerRow(dl, label, value, dtNote, isGold) {
+    const row = make("div", "util-dl-row");
+    const dt = make("dt", null, label);
+    if (dtNote) {
+        dt.append(make("span", "util-dt-note", dtNote));
+    }
+    const dd = make("dd", isGold ? "is-gold" : null, value);
+    row.append(dt, dd);
+    dl.append(row);
+}
+
+function renderUtilitiesAccount(session) {
+    const heroHost = $("util-account-hero");
+    const leftDl = $("util-ledger-left");
+    const shoesHost = $("util-shoes-grid");
+    if (!heroHost || !leftDl || !shoesHost) {
+        return;
+    }
+    heroHost.innerHTML = "";
+    leftDl.innerHTML = "";
+    shoesHost.innerHTML = "";
+    const acc = (session && session.account) || {};
+    const s = (session && session.account_summary) || acc.summary || null;
+    if (!s) {
+        addUtilHeroCell(heroHost, "ACCOUNT", "OFFLINE", "Sign in to load balances", false);
+        return;
+    }
+    const tp = s.tp || { current: 0, max: 100 };
+    const rp = s.rp || { current: 0, max: 5 };
+    const counts = s.counts || {};
+    const vetMax = Number(counts.veterans_max || 0);
+    const vetStr = vetMax > 0 ? `${fmtNum(counts.veterans)} / ${fmtNum(vetMax)}` : fmtNum(counts.veterans);
+
+    addUtilHeroCell(heroHost, "CARATS", fmtNum(s.carats_total), `${fmtNum(s.carats_free)} free · ${fmtNum(s.carats_paid)} paid`, true);
+    addUtilHeroCell(heroHost, "MONIES", fmtNum(s.monies), "", false);
+    addUtilHeroCell(heroHost, "SUPPORT PTS", fmtNum(s.support_points), "", false);
+    addUtilHeroCell(heroHost, "VETERANS", vetStr, `${fmtNum(counts.trainees)} trainees · ${fmtNum(counts.supports)} cards`, false);
+
+    addUtilLedgerRow(leftDl, "Friend Pts", fmtNum(s.friend_points), "", false);
+    addUtilLedgerRow(leftDl, "Club Pts", fmtNum(s.club_points), counts.club_name ? String(counts.club_name) : (counts.club_id > 0 ? `Club ${counts.club_id}` : "No club"), false);
+    addUtilLedgerRow(leftDl, "Goddess Statues", fmtNum(s.goddess_statues), "", false);
+    addUtilLedgerRow(leftDl, "Alarm Clocks", fmtNum(s.clocks), "", false);
+    addUtilLedgerRow(leftDl, "Toughness 30", fmtNum(s.toughness_30), "", false);
+    addUtilLedgerRow(leftDl, "Carrot Jelly", fmtNum(s.carrot_jelly), `Mini ${fmtNum(s.carrot_jelly_mini)}`, false);
+    addUtilLedgerRow(leftDl, "Parfaits", fmtNum(s.parfaits), "", false);
+    addUtilLedgerRow(leftDl, "TP", `${fmtNum(tp.current)} / ${fmtNum(tp.max)}`, "", Number(tp.current || 0) >= Number(tp.max || 100));
+    addUtilLedgerRow(leftDl, "RP", `${fmtNum(rp.current)} / ${fmtNum(rp.max)}`, "", false);
+    addUtilLedgerRow(leftDl, "Daily Race Tix", fmtNum(s.daily_race_tickets), "", false);
+    addUtilLedgerRow(leftDl, "Daily Legend Tix", fmtNum(s.daily_legend_tickets), Number(s.legend_race_tickets || 0) > 0 ? `Event ${fmtNum(s.legend_race_tickets)}` : "", false);
+    addUtilLedgerRow(leftDl, "Scout Tix", `${fmtNum(s.trainee_tickets)} / ${fmtNum(s.support_tickets)}`, "Trainee / Support", false);
+    if (counts.team_class > 0) {
+        addUtilLedgerRow(leftDl, "Team Trials", `Class ${counts.team_class}`, `Best ${fmtNum(counts.team_best_point)}`, true);
+    }
+    if (s.unread_presents !== null && s.unread_presents !== undefined) {
+        addUtilLedgerRow(leftDl, "Presents", fmtNum(s.unread_presents), Number(s.unread_presents) > 0 ? "Unclaimed" : "", Number(s.unread_presents) > 0);
+    }
+
+    const shoes = s.shoes || {};
+    for (const [label, key] of [
+        ["SPR", "sprint"],
+        ["MIL", "mile"],
+        ["MED", "medium"],
+        ["LNG", "long"],
+        ["DRT", "dirt"],
+    ]) {
+        const item = make("div", "util-shoe-item");
+        item.append(make("span", "util-shoe-label", label));
+        item.append(make("strong", "util-shoe-val", fmtNum(shoes[key])));
+        shoesHost.append(item);
+    }
+}
+
+function readDailiesConfigForm() {
+    const cfg = {};
+    const humanBtn = $("util-dailies-humanize-btn");
+    if (humanBtn) {
+        cfg.humanize_timings = humanBtn.getAttribute("aria-checked") !== "false";
+    }
+    const ridSel = $("util-daily-race-select");
+    if (ridSel) {
+        cfg.daily_race_id = Number(ridSel.value || 4);
+    }
+    const shoeSel = $("util-club-shoe-select");
+    if (shoeSel) {
+        cfg.club_shoe_id = Number(shoeSel.value || 1);
+    }
+    const ttStr = $("util-tt-strength");
+    if (ttStr) {
+        cfg.tt_opponent_strength = Math.max(1, Math.min(3, Number(ttStr.value || 2)));
+    }
+    cfg.daily_legend_race_id = Number($("util-legend-select").value);
+    return cfg;
+}
+
+function paintDailiesHumanize(on) {
+    const btn = $("util-dailies-humanize-btn");
+    if (!btn) {
+        return;
+    }
+    const enabled = Boolean(on);
+    btn.setAttribute("aria-checked", String(enabled));
+    btn.classList.toggle("is-on", enabled);
+    let stateNode = btn.querySelector(".toggle-state");
+    if (!stateNode) {
+        stateNode = make("span", "toggle-state", enabled ? "On" : "Off");
+        stateNode.setAttribute("aria-hidden", "true");
+        btn.append(stateNode);
+    } else {
+        stateNode.textContent = enabled ? "On" : "Off";
+    }
+}
+
+const DAILY_STEPS = {
+    "load/index": "Refreshing account",
+    "daily_race/index": "Checking tickets",
+    "daily_race_skip/race_skip": "Running daily races",
+    "daily_legend_race/index": "Checking tickets",
+    "daily_legend_race/race_entry": "Entering race",
+    "daily_legend_race/reflect_item_effect": "Preparing racer",
+    "daily_legend_race/race_start": "Starting race",
+    "daily_legend_race/resume": "Checking race status",
+    "daily_legend_race/replay_check": "Collecting result",
+    "circle/room_enter": "Checking shoe requests",
+    "circle_item_request/receive": "Collecting shoes",
+    "circle_item_request/donate": "Donating shoes",
+    "circle_chat/send_item_request": "Requesting shoes",
+    "team_stadium/index": "Checking RP",
+    "team_stadium/opponent_list": "Finding opponent",
+    "team_stadium/decide_frame_order": "Setting race order",
+    "team_stadium/start": "Starting match",
+    "team_stadium/replay_check": "Settling round",
+    "team_stadium/all_race_end": "Collecting match result",
+};
+
+function renderDailyProgress(d) {
+    const host = $("util-daily-progress");
+    host.hidden = !d.running;
+    if (!d.running) return;
+    const step = d.step || "";
+    const key = step.split("/")[0];
+    const task = key.startsWith("circle") ? "club" : key === "daily_race" || key === "daily_race_skip" ? "daily_races" : key;
+    const last = d.history?.at(-1);
+    const label = DAILY_TASK_LABELS[task] || (step ? "Account" : DAILY_TASK_LABELS[last?.task]);
+    const detail = task === "team_stadium" ? d.match : "";
+    const action = DAILY_STEPS[step] || (step ? "Preparing" : d.last_action);
+    const remaining = Math.ceil(d.delay_sec - d.step_sec);
+    const waiting = Math.max(0, Math.floor(d.step_sec - d.delay_sec));
+    const phase = remaining > 0 ? `Scheduled pause · ${remaining}s` :
+        waiting >= 15 ? `Waiting ${waiting}s for game` : waiting > 0 ? `${waiting}s` : "";
+    host.classList.toggle("is-waiting", waiting >= 15);
+    host.replaceChildren(make("strong", "", [label, detail].filter(Boolean).join(" · ") || "Starting"),
+        make("span", "", [action, phase].filter(Boolean).join(" · ")));
+}
+
+function renderUtilitiesDailies(session) {
+    const d = state.dailies || (session && session.dailies) || {};
+    const cfg = state.dailiesConfig || d.config || (session && session.dailies_config) || {};
+    const dailiesRunning = Boolean(d.running);
+    const careerRunning = Boolean(session && session.runner && session.runner.running === true);
+
+    const badge = $("utilities-status-badge");
+    if (badge) {
+        const st = String(d.status || "idle").toLowerCase();
+        const isFinished = !dailiesRunning && (st === "finished" || d.finished === true);
+        const failed = Object.values(d.results || {}).some(result => result.ok === false);
+        badge.textContent = dailiesRunning ? "RUNNING" : (isFinished ? (failed ? "WITH ERRORS" : "FINISHED") : st.toUpperCase());
+        badge.className = "status-mark " + (dailiesRunning ? "is-running" : (isFinished && failed ? "is-error" : isFinished ? "is-finished" : (st === "error" ? "is-error" : "is-idle")));
+    }
+
+    paintDailiesHumanize(cfg.humanize_timings !== false);
+    const ridSel = $("util-daily-race-select");
+    if (ridSel && document.activeElement !== ridSel) {
+        ridSel.value = String(cfg.daily_race_id || 4);
+    }
+    const shoeSel = $("util-club-shoe-select");
+    if (shoeSel && document.activeElement !== shoeSel) {
+        shoeSel.value = String(cfg.club_shoe_id || 1);
+    }
+    const ttStr = $("util-tt-strength");
+    if (ttStr && document.activeElement !== ttStr) {
+        ttStr.value = String(cfg.tt_opponent_strength || 2);
+    }
+    const legend = $("util-legend-select");
+    const tasks = session?.daily_tasks;
+    for (const input of document.querySelectorAll("[data-daily-task]")) {
+        input.disabled = Boolean(tasks && !tasks.includes(input.dataset.dailyTask));
+        input.closest(".daily-task").hidden = input.disabled;
+    }
+    const races = session?.daily_legends || [];
+    if (legend.options.length !== races.length) {
+        legend.length = 0;
+        for (const race of races) {
+            legend.add(new Option(race.name, String(race.id)));
+        }
+    }
+    legend.value = String(cfg.daily_legend_race_id || 10026);
+    if (legend.selectedIndex < 0) legend.value = "10026";
+    for (const select of document.querySelectorAll(".daily-task select")) {
+        const trigger = select.nextElementSibling;
+        if (!trigger) continue;
+        const value = select.selectedOptions[0]?.textContent || "Unavailable";
+        if (trigger.title !== value) {
+            trigger.textContent = value;
+            if (select === legend && select.selectedIndex >= 0) addLegendIcon(trigger, value);
+        }
+        trigger.title = value;
+        trigger.setAttribute("aria-label", select.getAttribute("aria-label") + ", " + value);
+        trigger.disabled = !select.options.length || dailiesRunning || careerRunning;
+    }
+    if (careerRunning || dailiesRunning) $("daily-picker").close();
+
+    const runSelBtn = $("util-dailies-run-selected-btn");
+    const stopBtn = $("util-dailies-stop-btn");
+    if (runSelBtn) {
+        runSelBtn.disabled = dailiesRunning || careerRunning;
+    }
+    if (stopBtn) {
+        stopBtn.disabled = !dailiesRunning;
+    }
+    renderDailyProgress(d);
+    const summaryMeta = $("util-dailies-summary-meta");
+    if (summaryMeta) {
+        const resCount = Object.keys(d.results || {}).filter(task => DAILY_TASK_LABELS[task]).length;
+        if (dailiesRunning) {
+            const seconds = Math.floor(d.elapsed_sec || 0);
+            summaryMeta.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+        } else if (resCount > 0) {
+            const cWord = resCount === 1 ? "chore" : "chores";
+            summaryMeta.textContent = d.elapsed_sec ? `${resCount} ${cWord} · ${Math.round(d.elapsed_sec)}s` : `${resCount} ${cWord}`;
+        } else {
+            summaryMeta.textContent = "Ready";
+        }
+    }
+    setBanner("util-dailies-error", d.error ? String(d.error) : "", "error");
+
+    const resultsHost = $("util-dailies-results");
+    const resultEntries = Object.entries(d.results || {}).filter(([task]) => DAILY_TASK_LABELS[task]);
+    if (resultsHost) {
+        resultsHost.innerHTML = "";
+        if (!resultEntries.length && !dailiesRunning) {
+            const empty = make("div", "util-result-empty", "No tasks run yet.");
+            resultsHost.append(empty);
+        } else {
+            for (const [task, info] of resultEntries) {
+                const row = make("div", `util-result-row${info && info.ok === false ? " is-err" : ""}`);
+                row.append(make("span", "util-result-name", DAILY_TASK_LABELS[task] || task));
+                row.append(make("span", "util-result-summary", String((info && info.summary) || "")));
+                resultsHost.append(row);
+            }
+        }
+    }
+}
+
+async function fetchUtilitiesDailiesStatus() {
+    if (!state.session || !state.session.logged_in || state.dailiesPollInFlight) {
+        return;
+    }
+    state.dailiesPollInFlight = true;
+    try {
+        const res = await api("/api/utilities/dailies", "GET", null, 6000);
+        if (res && res.dailies) {
+            const wasRunning = Boolean(state.dailies && state.dailies.running);
+            state.dailies = res.dailies;
+            if (res.dailies.config) {
+                state.dailiesConfig = res.dailies.config;
+            }
+            renderUtilitiesDailies(state.session);
+            if (res.dailies.running) {
+                ensureDailiesPolling();
+            } else {
+                stopDailiesPolling();
+                if (wasRunning) {
+                    refreshSession().catch(() => {});
+                }
+            }
+        }
+    } catch (_e) {
+        if (state.dailies?.running) {
+            $("utilities-status-badge").textContent = "RECONNECTING";
+            $("util-daily-progress").textContent = "No update from Sweepy. Retrying…";
+            $("util-daily-progress").classList.add("is-waiting");
+        }
+    } finally {
+        state.dailiesPollInFlight = false;
+    }
+}
+
+function ensureDailiesPolling() {
+    if (state.dailiesTimer) {
+        return;
+    }
+    state.dailiesTimer = setInterval(() => {
+        fetchUtilitiesDailiesStatus();
+    }, 1000);
+}
+
+function stopDailiesPolling() {
+    if (state.dailiesTimer) {
+        clearInterval(state.dailiesTimer);
+        state.dailiesTimer = null;
+    }
+}
+
+async function saveDailiesConfigPatch(patch) {
+    const cfg = Object.assign(readDailiesConfigForm(), patch || {});
+    state.dailiesConfig = cfg;
+    renderUtilitiesDailies(state.session);
+    try {
+        const res = await api("/api/utilities/dailies/config", "POST", { config: cfg });
+        if (res && res.dailies_config) {
+            state.dailiesConfig = res.dailies_config;
+            renderUtilitiesDailies(state.session);
+        }
+    } catch (error) {
+        setBanner("util-dailies-error", `Config save failed: ${error.message}`, "error");
+    }
+}
+
+function selectedDailyTasksFromUi() {
+    const nodes = document.querySelectorAll("[data-daily-task]");
+    const out = [];
+    for (let i = 0; i < nodes.length; i += 1) {
+        if (nodes[i].checked && !nodes[i].disabled) {
+            out.push(String(nodes[i].dataset.dailyTask || ""));
+        }
+    }
+    return out;
+}
+
+async function triggerDailiesRun() {
+    const tasks = selectedDailyTasksFromUi();
+    if (tasks.length === 0) {
+        setBanner("util-dailies-error", "Select at least one daily task.", "error");
+        return;
+    }
+    const cfg = readDailiesConfigForm();
+    state.dailiesConfig = cfg;
+    setBanner("util-dailies-error", "", "");
+    try {
+        const res = await api("/api/utilities/dailies/run", "POST", { tasks, config: cfg });
+        if (res && res.dailies) {
+            state.dailies = res.dailies;
+            renderUtilitiesDailies(state.session);
+            if (res.dailies.running) {
+                ensureDailiesPolling();
+            }
+        }
+    } catch (error) {
+        setBanner("util-dailies-error", error.message, "error");
+    }
+}
+
+function addLegendIcon(button, name) {
+    const icon = make("img", "legend-icon");
+    icon.alt = "";
+    icon.src = `/assets/sweepy_art/legend_${slugifyPortraitName(name)}.webp`;
+    icon.onerror = () => icon.remove();
+    button.prepend(icon);
+}
+
+function bindDailyPicker() {
+    const dialog = $("daily-picker");
+    const search = $("daily-search");
+    const list = $("daily-options");
+    const empty = $("daily-no-results");
+    let anchor;
+    function positionPicker() {
+        if (!dialog.open) return;
+        const rect = anchor.getBoundingClientRect();
+        const view = window.visualViewport;
+        const top = view?.offsetTop || 0;
+        const bottom = top + (view?.height || innerHeight);
+        const below = bottom - rect.bottom;
+        const above = rect.top - top;
+        const up = below < 240 && above > below;
+        dialog.style.width = Math.max(search.hidden ? 180 : 196, rect.width) + "px";
+        dialog.style.left = Math.max(8, Math.min(rect.left, innerWidth - dialog.offsetWidth - 8)) + "px";
+        dialog.style.maxHeight = Math.max(0, (up ? above : below) - 10) + "px";
+        dialog.style.top = (up ? rect.top - dialog.offsetHeight : rect.bottom) + "px";
+    }
+    window.addEventListener("resize", positionPicker);
+    window.visualViewport?.addEventListener("resize", positionPicker);
+    window.visualViewport?.addEventListener("scroll", positionPicker);
+    document.addEventListener("scroll", event => {
+        if (!dialog.contains(event.target)) positionPicker();
+    }, true);
+    document.addEventListener("pointerdown", event => {
+        if (dialog.open && !dialog.contains(event.target) && !anchor.contains(event.target)) dialog.close();
+    });
+    document.addEventListener("focusin", event => {
+        if (dialog.open && !dialog.contains(event.target) && event.target !== anchor) dialog.close();
+    });
+    dialog.onclose = () => {
+        if (!dialog.open) anchor.setAttribute("aria-expanded", "false");
+    };
+    search.oninput = () => {
+        const query = search.value.trim().toLowerCase();
+        for (const row of list.children) row.hidden = !row.textContent.toLowerCase().includes(query);
+        const count = list.querySelectorAll("button:not([hidden])").length;
+        empty.hidden = count > 0;
+        positionPicker();
+        list.scrollTop = 0;
+    };
+    dialog.onkeydown = event => {
+        const rows = [...list.querySelectorAll("button:not([hidden])")];
+        const index = rows.indexOf(document.activeElement);
+        if (event.key === "Enter" && event.target === search) {
+            event.preventDefault();
+            rows[0]?.click();
+        }
+        if (event.key === "Escape") {
+            event.preventDefault();
+            dialog.close();
+            anchor.focus({ preventScroll: true });
+        }
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            event.preventDefault();
+            const next = index + (event.key === "ArrowDown" ? 1 : -1);
+            if (next < 0 && !search.hidden) search.focus();
+            else rows[(next + rows.length) % rows.length]?.focus();
+        }
+    };
+    for (const select of document.querySelectorAll(".daily-task select")) {
+        const trigger = make("button", "line-select");
+        trigger.type = "button";
+        trigger.setAttribute("aria-haspopup", "dialog");
+        trigger.setAttribute("aria-controls", dialog.id);
+        trigger.setAttribute("aria-expanded", "false");
+        select.hidden = true;
+        select.after(trigger);
+        trigger.onclick = () => {
+            if (dialog.open) {
+                dialog.close();
+                if (anchor === trigger) return;
+            }
+            anchor?.setAttribute("aria-expanded", "false");
+            anchor = trigger;
+            trigger.setAttribute("aria-expanded", "true");
+            dialog.setAttribute("aria-label", select.getAttribute("aria-label"));
+            search.hidden = select.id !== "util-legend-select";
+            search.value = "";
+            empty.hidden = true;
+            list.replaceChildren();
+            for (const option of select.options) {
+                const [name, detail] = option.textContent.split(" · ");
+                const row = make("button", "daily-choice");
+                row.type = "button";
+                row.setAttribute("aria-pressed", String(option.selected));
+                row.append(make("span", "", name));
+                if (select.id === "util-legend-select") addLegendIcon(row, name);
+                if (detail) row.append(make("small", "", detail));
+                row.onclick = () => {
+                    dialog.close();
+                    if (option.selected) return;
+                    select.value = option.value;
+                    select.dispatchEvent(new Event("change"));
+                };
+                list.append(row);
+            }
+            const current = list.querySelector('[aria-pressed="true"]');
+            if (current) current.autofocus = true;
+            dialog.show();
+            positionPicker();
+            if (!search.hidden && matchMedia("(pointer: fine)").matches) search.focus({ preventScroll: true });
+            if (current) list.scrollTop = current.offsetTop - list.clientHeight / 2;
+        };
+    }
+}
+
+function bindUtilitiesEvents() {
+    bindDailyPicker();
+    const refreshBtn = $("util-account-refresh-btn");
+    if (refreshBtn) {
+        refreshBtn.addEventListener("click", async () => {
+            const oldLabel = refreshBtn.textContent;
+            refreshBtn.disabled = true;
+            refreshBtn.textContent = "Refreshing...";
+            setBanner("util-account-feedback", "", "");
+            try {
+                const res = await api("/api/account/summary?fresh=1");
+                if (res && res.account && state.session) {
+                    state.session.account = res.account;
+                }
+                if (res && res.summary && state.session) {
+                    state.session.account_summary = res.summary;
+                }
+                if (state.session) applySession(state.session);
+                setBanner("util-account-feedback", "Account state refreshed.", "ok");
+            } catch (error) {
+                setBanner("util-account-feedback", `Refresh failed: ${error.message}`, "error");
+            } finally {
+                refreshBtn.disabled = false;
+                refreshBtn.textContent = oldLabel;
+            }
+        });
+    }
+    const humanBtn = $("util-dailies-humanize-btn");
+    if (humanBtn) {
+        humanBtn.addEventListener("click", () => {
+            const next = humanBtn.getAttribute("aria-checked") === "false";
+            paintDailiesHumanize(next);
+            saveDailiesConfigPatch({ humanize_timings: next });
+        });
+    }
+    for (const id of [
+        "util-daily-race-select",
+        "util-club-shoe-select",
+        "util-tt-strength",
+        "util-legend-select",
+    ]) {
+        const el = $(id);
+        if (el) {
+            el.addEventListener("change", () => saveDailiesConfigPatch({}));
+        }
+    }
+    const runSelBtn = $("util-dailies-run-selected-btn");
+    if (runSelBtn) {
+        runSelBtn.addEventListener("click", triggerDailiesRun);
+    }
+    const stopBtn = $("util-dailies-stop-btn");
+    if (stopBtn) {
+        stopBtn.addEventListener("click", async () => {
+            stopBtn.disabled = true;
+            try {
+                const res = await api("/api/utilities/dailies/stop", "POST", {});
+                if (res && res.dailies) {
+                    state.dailies = res.dailies;
+                    renderUtilitiesDailies(state.session);
+                }
+            } catch (error) {
+                setBanner("util-dailies-error", error.message, "error");
+            }
+        });
+    }
+}

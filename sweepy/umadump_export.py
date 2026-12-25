@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import copy
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Mapping
 
 REQUIRED_NUMBER_FIELDS = (
@@ -34,17 +35,111 @@ OPTIONAL_NUMBER_FIELDS = (
     "scenario_id",
 )
 
+OPTIONAL_EXTRA_STATE_KEYS = (
+    "race_history",
+    "venus_data_set",
+    "live_data_set",
+    "single_mode_finish_common",
+    "succession_trained_chara_data",
+)
+
+COLLECTION_ARRAY_KEYS = (
+    "card_list",
+    "support_card_list",
+    "support_card_deck_array",
+    "chara_list",
+    "item_list",
+    "piece_list",
+    "cloth_list",
+    "music_list",
+    "login_trophy_info_array",
+    "honor_list",
+)
+
+COLLECTION_MAP_KEYS = (
+    "coin_info",
+    "tp_info",
+    "rp_info",
+    "user_info",
+    "team_stadium_user",
+    "circle_data",
+    "honor_info",
+)
+
+_PRIVATE_KEY_MARKERS = (
+    "authkey",
+    "sessionticket",
+    "deviceid",
+    "udid",
+    "steamid",
+    "accesstoken",
+    "refreshtoken",
+)
+_PRIVATE_EXACT_KEYS = frozenset(
+    {
+        "auth_key",
+        "session_ticket",
+        "device_id",
+        "udid",
+        "steam_id",
+        "access_token",
+        "refresh_token",
+        "adid",
+    }
+)
+
 SKILL_FIELDS = ("skill_id", "level")
 HINT_FIELDS = ("group_id", "rarity", "level")
 FINAL_CAREER_TURN = 78
 _UNSAFE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _SPACE = re.compile(r"\s+")
+_INT_STR = re.compile(r"^-?\d+$")
 
 
 def _int(value: Any) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
+    if isinstance(value, bool):
         return None
-    return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if _INT_STR.match(text):
+            try:
+                return int(text, 10)
+            except ValueError:
+                return None
+    return None
+
+
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def scrub_export_secrets(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            ks = str(k)
+            kl = ks.lower()
+            compact = kl.replace("_", "").replace("-", "")
+            if kl in _PRIVATE_EXACT_KEYS or any(marker in compact for marker in _PRIVATE_KEY_MARKERS):
+                continue
+            cleaned[ks] = scrub_export_secrets(v)
+        return cleaned
+    if isinstance(value, list):
+        return [scrub_export_secrets(item) for item in value]
+    if isinstance(value, tuple):
+        return [scrub_export_secrets(item) for item in value]
+    return copy.deepcopy(value)
+
+
+def _unwrap_data(raw: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    if not isinstance(raw, Mapping):
+        return {}
+    inner = raw.get("data")
+    if isinstance(inner, Mapping):
+        return inner
+    return raw
 
 
 def _rows(values: Any, fields: tuple[str, ...]) -> list[dict[str, int]] | None:
@@ -98,7 +193,108 @@ def build_final_turn_payload(state: Mapping[str, Any] | None) -> dict[str, Any] 
         if number is not None:
             info[field] = number
 
-    return {"chara_info": info}
+    effects = chara.get("chara_effect_id_array")
+    if isinstance(effects, (list, tuple)):
+        parsed_effects = [_int(item) for item in effects]
+        info["chara_effect_id_array"] = [val for val in parsed_effects if val is not None]
+    if isinstance(chara.get("fast_learner"), bool):
+        info["fast_learner"] = chara["fast_learner"]
+    supports = chara.get("support_card_array")
+    if isinstance(supports, (list, tuple)):
+        info["support_card_array"] = scrub_export_secrets(supports)
+
+    out: dict[str, Any] = {"chara_info": info}
+    for key in OPTIONAL_EXTRA_STATE_KEYS:
+        val = state.get(key)
+        if val is not None:
+            out[key] = scrub_export_secrets(val)
+    return out
+
+
+def build_collection_export(
+    raw_account: Mapping[str, Any] | None,
+    *,
+    exported_at: str | None = None,
+) -> dict[str, Any]:
+    data = _unwrap_data(raw_account)
+    out: dict[str, Any] = {
+        "schema": "sweepy-umadump-collection-v1",
+        "exported_at": exported_at or _iso_now(),
+    }
+    for key in COLLECTION_ARRAY_KEYS:
+        val = data.get(key)
+        if isinstance(val, list):
+            out[key] = scrub_export_secrets(val)
+        else:
+            out[key] = []
+    for key in COLLECTION_MAP_KEYS:
+        val = data.get(key)
+        if isinstance(val, Mapping):
+            out[key] = scrub_export_secrets(val)
+    extra: dict[str, Any] = {}
+    for key in (
+        "directory_card_num",
+        "support_user_num",
+        "add_friend_point",
+        "single_mode_rental_succession_num",
+        "single_mode_succession_free_rental_time",
+        "res_version",
+    ):
+        if key in data and data[key] is not None:
+            extra[key] = scrub_export_secrets(data[key])
+    if extra:
+        out["extra_data"] = extra
+    return out
+
+
+def build_veterans_export(
+    raw_account: Mapping[str, Any] | None,
+    *,
+    exported_at: str | None = None,
+) -> dict[str, Any]:
+    data = _unwrap_data(raw_account)
+    raw_vets = data.get("trained_chara_array")
+    if not isinstance(raw_vets, list):
+        alt = data.get("trained_chara")
+        raw_vets = alt if isinstance(alt, list) else []
+    raw_favs = data.get("trained_chara_favorite_array")
+    favs = raw_favs if isinstance(raw_favs, list) else []
+    return {
+        "schema": "sweepy-umadump-veterans-v1",
+        "exported_at": exported_at or _iso_now(),
+        "trained_chara_array": scrub_export_secrets(raw_vets),
+        "trained_chara_favorite_array": scrub_export_secrets(favs),
+    }
+
+
+def build_career_archive_export(
+    manifest: Mapping[str, Any] | None,
+    turns: list[Mapping[str, Any]] | None,
+    log: list[Mapping[str, Any]] | None,
+    final_turn: Mapping[str, Any] | None = None,
+    *,
+    exported_at: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "schema": "sweepy-umadump-career-v1",
+        "exported_at": exported_at or _iso_now(),
+        "manifest": scrub_export_secrets(dict(manifest or {})),
+        "turns": scrub_export_secrets(list(turns or [])),
+        "log": scrub_export_secrets(list(log or [])),
+        "final_turn": scrub_export_secrets(final_turn) if final_turn is not None else None,
+    }
+
+
+def build_replays_export(
+    replays: list[Mapping[str, Any]] | None,
+    *,
+    exported_at: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "schema": "sweepy-umadump-replays-v1",
+        "exported_at": exported_at or _iso_now(),
+        "race_replays": scrub_export_secrets(list(replays or [])),
+    }
 
 
 def _slug(text: Any, fallback: str) -> str:
@@ -110,10 +306,13 @@ def export_filename(
     chara: Mapping[str, Any] | None,
     name: str | None = None,
     moment: datetime | None = None,
+    *,
+    suffix: str = "",
 ) -> str:
     chara = chara or {}
     label = name or chara.get("name")
     card_id = _int(chara.get("card_id"))
     fallback = f"card_{card_id}" if card_id is not None else "umadump"
     when = moment or datetime.now()
-    return f"{_slug(label, fallback)}_{when:%Y%m%d-%H%M%S}.json"
+    tail = f"_{_slug(suffix, 'dump')}" if suffix else ""
+    return f"{_slug(label, fallback)}{tail}_{when:%Y%m%d-%H%M%S}.json"

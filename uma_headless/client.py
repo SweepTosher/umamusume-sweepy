@@ -89,6 +89,13 @@ READ_ONLY_RETRY_ENDPOINTS = frozenset(
         "pre_single_mode/index",
         "account/get_by_social_account",
         "tool/pre_signup",
+        "trained_chara/load",
+        "present/index",
+        "mission/index",
+        "daily_race/index",
+        "daily_legend_race/index",
+        "team_stadium/index",
+        "circle_item_request/get_request_data",
         PRE_DOWNLOAD_RESOURCE_VERSION_ENDPOINT,
     }
 )
@@ -795,14 +802,22 @@ class UmaClient:
         coin = data.get("coin_info")
         if isinstance(coin, dict):
             self.coin_info = dict(coin)
-        items = data.get("user_item") or data.get("user_item_array") or data.get("item_list")
-        if isinstance(items, list):
-            for entry in items:
-                if isinstance(entry, Mapping):
-                    iid = entry.get("item_id")
-                    num = entry.get("number")
-                    if iid is not None and num is not None:
-                        self.item_map[int(iid)] = int(num)
+        for key in (
+            "user_item",
+            "user_item_array",
+            "item_list",
+            "item_info_array",
+            "update_item_array",
+            "current_item_data_array",
+        ):
+            items = data.get(key)
+            if isinstance(items, list):
+                for entry in items:
+                    if isinstance(entry, Mapping):
+                        iid = entry.get("item_id")
+                        num = entry.get("number")
+                        if iid is not None and num is not None:
+                            self.item_map[int(iid)] = int(num)
 
     @staticmethod
     def _is_state_changing_endpoint(ep: str) -> bool:
@@ -1083,7 +1098,11 @@ class UmaClient:
             except Exception as exc:
                 self._emit_log("ERR", ep, {"error": str(exc), "attempt": attempt + 1}, req_id)
                 if attempt < max_attempts - 1:
-                    wait_s = min(1.0 + attempt * 2.0, 10.0)
+                    base_w = min(1.0 + attempt * 2.0, 10.0)
+                    if self.timing is not None:
+                        wait_s = self.timing.sample_retry_delay(base_w * 0.78, base_w * 1.32)
+                    else:
+                        wait_s = base_w
                     time.sleep(wait_s)
                     continue
                 if state_changing:
@@ -1244,7 +1263,8 @@ class UmaClient:
                 _skip_common=_skip_common,
             )
 
-        if rc in (394, 501) and _ticket_refresh_budget > 0 and self._steam_ticket_provider is not None:
+        if (rc in (394, 501) and _ticket_refresh_budget > 0 and self._steam_ticket_provider is not None
+                and not (rc == 501 and ep == "circle_item_request/donate")):
             try:
                 refreshed_ticket = self._steam_ticket_provider.refresh()
             except Exception as exc:
@@ -1408,7 +1428,10 @@ class UmaClient:
                 return res
             except StateRecoveryError as exc:
                 if exc.code in (202, 709) and attempt < max_retries:
-                    time.sleep(0.85)
+                    if self.timing is not None:
+                        time.sleep(self.timing.sample_retry_delay(0.65, 1.35))
+                    else:
+                        time.sleep(0.85)
                     continue
                 raise
         raise StateRecoveryError("Login retries exhausted", endpoint="load/index")
@@ -1744,6 +1767,163 @@ class UmaClient:
             self.scenario_endpoint("venus_race_continue"),
             {"current_turn": int(current_turn), "continue_type": int(continue_type)},
         )
+
+    def load_trained_charas(self) -> dict[str, Any]:
+        return self.call("trained_chara/load", {})
+
+    def present_index(
+        self,
+        *,
+        time_filter_type: int = 0,
+        category_filter_type: list[int] | None = None,
+        offset: int = 0,
+        limit: int = 100,
+        is_asc: bool = True,
+    ) -> dict[str, Any]:
+        return self.call(
+            "present/index",
+            {
+                "time_filter_type": int(time_filter_type),
+                "category_filter_type": list(category_filter_type or []),
+                "offset": int(offset),
+                "limit": int(limit),
+                "is_asc": bool(is_asc),
+            },
+        )
+
+    def present_receive_all(
+        self,
+        *,
+        current_rest_present_num: int = 0,
+        time_filter_type: int = 0,
+        category_filter_type: list[int] | None = None,
+        is_asc: bool = True,
+    ) -> dict[str, Any]:
+        return self.call(
+            "present/receive_all",
+            {
+                "time_filter_type": int(time_filter_type),
+                "category_filter_type": list(category_filter_type or []),
+                "is_asc": bool(is_asc),
+                "current_rest_present_num": int(current_rest_present_num),
+            },
+        )
+
+    def mission_index(self) -> dict[str, Any]:
+        return self.call("mission/index", {})
+
+    def mission_receive(self, mission_id_array: list[int]) -> dict[str, Any]:
+        return self.call("mission/receive", {"mission_id_array": [int(m) for m in mission_id_array]})
+
+    def daily_race_index(self) -> dict[str, Any]:
+        return self.call("daily_race/index", {})
+
+    def daily_race_skip(
+        self,
+        daily_race_id: int,
+        trained_chara_id: int,
+        race_skip_count: int,
+        running_style: int,
+    ) -> dict[str, Any]:
+        return self.call(
+            "daily_race_skip/race_skip",
+            {
+                "daily_race_id": int(daily_race_id),
+                "trained_chara_id": int(trained_chara_id),
+                "race_skip_count": int(race_skip_count),
+                "client_own_num": int(self.item_map.get(96, race_skip_count)),
+                "running_style": int(running_style),
+            },
+        )
+
+    def daily_race_entry(self, daily_race_id: int, trained_chara_id: int) -> dict[str, Any]:
+        return self.call(
+            "daily_race/race_entry",
+            {"daily_race_id": int(daily_race_id), "trained_chara_id": int(trained_chara_id)},
+        )
+
+    def daily_race_reflect_item_effect(self, item_id_array: list[int] | None = None) -> dict[str, Any]:
+        return self.call("daily_race/reflect_item_effect", {"item_id_array": [int(x) for x in (item_id_array or [])]})
+
+    def daily_race_start(self, running_style: int, is_short: int = 1) -> dict[str, Any]:
+        return self.call(
+            "daily_race/race_start",
+            {"running_style": int(running_style), "is_short": int(is_short)},
+        )
+
+    def daily_race_replay_check(self) -> dict[str, Any]:
+        return self.call("daily_race/replay_check", {})
+
+    def daily_legend_race_index(self) -> dict[str, Any]:
+        return self.call("daily_legend_race/index", {})
+
+    def daily_legend_race_entry(self, daily_legend_race_id: int, trained_chara_id: int) -> dict[str, Any]:
+        return self.call(
+            "daily_legend_race/race_entry",
+            {"daily_legend_race_id": int(daily_legend_race_id), "trained_chara_id": int(trained_chara_id)},
+        )
+
+    def daily_legend_race_reflect_item_effect(self, item_id_array: list[int] | None = None) -> dict[str, Any]:
+        return self.call(
+            "daily_legend_race/reflect_item_effect",
+            {"item_id_array": [int(x) for x in (item_id_array or [])]},
+        )
+
+    def daily_legend_race_start(self, running_style: int, is_short: int = 1) -> dict[str, Any]:
+        return self.call(
+            "daily_legend_race/race_start",
+            {"running_style": int(running_style), "is_short": int(is_short)},
+        )
+
+    def daily_legend_race_resume(self) -> dict[str, Any]:
+        return self.call("daily_legend_race/resume", {})
+
+    def daily_legend_race_replay_check(self) -> dict[str, Any]:
+        return self.call("daily_legend_race/replay_check", {})
+
+    def team_stadium_index(self) -> dict[str, Any]:
+        return self.call("team_stadium/index", {})
+
+    def team_stadium_opponent_list(self) -> dict[str, Any]:
+        return self.call("team_stadium/opponent_list", {})
+
+    def team_stadium_decide_frame_order(
+        self,
+        opponent_info: Mapping[str, Any],
+        opponent_strength: int,
+    ) -> dict[str, Any]:
+        return self.call(
+            "team_stadium/decide_frame_order",
+            {"opponent_info": dict(opponent_info), "opponent_strength": int(opponent_strength)},
+        )
+
+    def team_stadium_start(self, item_id_array: list[int] | None = None) -> dict[str, Any]:
+        return self.call("team_stadium/start", {"item_id_array": [int(x) for x in (item_id_array or [])]})
+
+    def team_stadium_replay_check(self, round_num: int) -> dict[str, Any]:
+        return self.call("team_stadium/replay_check", {"round": int(round_num)})
+
+    def team_stadium_all_race_end(self) -> dict[str, Any]:
+        return self.call("team_stadium/all_race_end", {})
+
+    def circle_room_enter(self) -> dict[str, Any]:
+        return self.call("circle/room_enter", {})
+
+    def circle_get_request_data(self) -> dict[str, Any]:
+        return self.call("circle_item_request/get_request_data", {})
+
+    def circle_send_item_request(self, item_id: int) -> dict[str, Any]:
+        return self.call("circle_chat/send_item_request", {"item_id": int(item_id)})
+
+    def circle_donate(self, request_id: int, item_num: int, client_own_num: int) -> dict[str, Any]:
+        return self.call("circle_item_request/donate", {
+            "request_id": int(request_id),
+            "item_num": int(item_num),
+            "client_own_num": int(client_own_num),
+        })
+
+    def circle_receive_donations(self) -> dict[str, Any]:
+        return self.call("circle_item_request/receive", {})
 
 
 def _validate_signup_consent(consent: Mapping[str, Any]) -> dict[str, Any]:

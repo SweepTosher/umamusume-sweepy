@@ -115,12 +115,28 @@ class LocalHttpServerTest {
                     "/data/parent_events.json",
                     "/assets/parent/icons/grade_5.webp",
                     "/assets/parent/races/1001.webp",
+                    "/assets/sweepy_art/cinema_gm.webp",
+                    "/assets/sweepy_art/cinema_gl.webp",
+                    "/assets/sweepy_art/cinema_login.webp",
+                    "/assets/sweepy_art/cinema_parent.webp",
+                    "/assets/sweepy_art/cinema_util.webp",
+                    "/assets/sweepy_art/poster_crimson.webp",
                     "/fonts/cinzel-latin.woff2",
+                    "/fonts/ShipporiMinchoB1-ExtraBold.woff2",
+                    "/fonts/ShipporiMinchoB1-Medium.woff2",
+                    "/fonts/YujiSyuku-Regular.woff2",
+                    "/fonts/ibm-plex-mono-600.woff2",
+                    "/fonts/plus-jakarta-sans-latin-var.woff2",
                     "/chara/el_condor_pasa.png",
                 )) {
                     testHttp.newCall(Request.Builder().url("$base$assetPath").get().build()).execute().use { r ->
                         assertEquals(200, r.code, "Expected 200 for $assetPath")
                         assertTrue(r.body.bytes().isNotEmpty(), "Expected non-empty body for $assetPath")
+                        if (assetPath.startsWith("/assets/sweepy_art/")) {
+                            assertEquals("image/webp", r.header("Content-Type"), "Expected image/webp for $assetPath")
+                        } else if (assetPath.startsWith("/fonts/")) {
+                            assertEquals("font/woff2", r.header("Content-Type"), "Expected font/woff2 for $assetPath")
+                        }
                     }
                 }
 
@@ -133,6 +149,10 @@ class LocalHttpServerTest {
                     "/fonts/sub/cinzel-latin.woff2",
                     "/assets/parent/races/../app.js",
                     "/assets/parent/icons/bad.png",
+                    "/assets/sweepy_art/../app.js",
+                    "/assets/sweepy_art/..%2Fapp.js",
+                    "/assets/sweepy_art/bad.png",
+                    "/assets/sweepy_art/sub/cinema_gm.webp",
                 )) {
                     val res = rawHttpRequest(
                         srv.port,

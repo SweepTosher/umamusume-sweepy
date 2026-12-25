@@ -59,7 +59,8 @@ class UmaClient(
     @Volatile var lastResponseHeader: ByteArray? = null
     @Volatile var currentScenarioId: Int? = null
     @Volatile var apiPrefix: String? = null
-    private var lastRawCallMonoMs: Long = 0L
+    @Volatile var lastRawCallMonoMs: Long = 0L
+        internal set
 
     var deviceState: DeviceStateRecord? = null
     val cachedLoadData = LinkedHashMap<String, Any?>()
@@ -144,8 +145,8 @@ class UmaClient(
             coinInfo.clear()
             coinInfo.putAll(coin)
         }
-        val items = JsonCodec.asList(data["user_item"] ?: data["user_item_array"] ?: data["item_list"])
-        if (items != null) {
+        for (key in listOf("user_item", "user_item_array", "item_list", "item_info_array", "update_item_array", "current_item_data_array")) {
+            val items = JsonCodec.asList(data[key]) ?: continue
             for (item in items) {
                 val entry = JsonCodec.asMap(item) ?: continue
                 val iid = JsonCodec.asLongOrNull(entry["item_id"])?.toInt() ?: continue
@@ -347,7 +348,8 @@ class UmaClient(
                 break
             } catch (exc: Exception) {
                 if (attempt < maxAttempts - 1) {
-                    val waitMs = minOf(10_000L, (1000L + attempt * 2000L))
+                    val baseMs = minOf(10_000L, (1000L + attempt * 2000L))
+                    val waitMs = timing?.sampleRetryDelayMs((baseMs * 0.78).toLong(), (baseMs * 1.32).toLong()) ?: baseMs
                     Thread.sleep(waitMs)
                     continue
                 }
@@ -455,7 +457,8 @@ class UmaClient(
             )
         }
 
-        if (rc in setOf(394, 501) && ticketRefreshBudget > 0 && provider != null) {
+        if (rc in setOf(394, 501) && ticketRefreshBudget > 0 && provider != null &&
+            !(rc == 501 && cleanEp == "circle_item_request/donate")) {
             val refreshed = try {
                 provider.refresh()
             } catch (exc: Exception) {
@@ -492,11 +495,15 @@ class UmaClient(
             val eid = JsonCodec.asLongOrNull(payload["event_id"]) ?: 0L
             if (rc == 205 && cleanEp.endsWith("/check_event") && eid == 0L) return res
             if (rc == 205 && retry205 > 0 && !stateChanging) {
-                Thread.sleep(166L)
+                val waitMs = timing?.sampleRetryDelayMs(140L, 210L) ?: 166L
+                Thread.sleep(waitMs)
                 return call(cleanEp, args, retry208, retry205 - 1, transportRetries, ticketRefreshBudget, payload, appVersionRetryBudget, resourceVersionRetryBudget, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon)
             }
             if (rc == 208 && retry208 > 0 && (cleanEp in GLOBAL_208_RETRY_ENDPOINTS || !stateChanging)) {
-                if (retry208 < 6) Thread.sleep(800L)
+                if (retry208 < 6) {
+                    val waitMs = timing?.sampleRetryDelayMs(620L, 1380L) ?: 800L
+                    Thread.sleep(waitMs)
+                }
                 return call(cleanEp, args, retry208 - 1, retry205, transportRetries, ticketRefreshBudget, payload, appVersionRetryBudget, resourceVersionRetryBudget, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon)
             }
             val errMsg = (dh["error_message"] ?: data["error_message"] ?: "").toString()
@@ -544,7 +551,8 @@ class UmaClient(
                 return res
             } catch (exc: StateRecoveryException) {
                 if (exc.code in setOf(202, 709) && attempt < maxRetries) {
-                    Thread.sleep(850L)
+                    val waitMs = timing?.sampleRetryDelayMs(650L, 1350L) ?: 850L
+                    Thread.sleep(waitMs)
                     continue
                 }
                 throw exc

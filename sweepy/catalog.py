@@ -369,13 +369,93 @@ class Catalog:
             "career": career_out,
         }
 
+    def format_account_summary(self, raw_data: dict[str, Any] | None) -> dict[str, Any]:
+        if not isinstance(raw_data, dict):
+            return {}
+        data = unwrap_data(raw_data)
+        user_info = data.get("user_info") if isinstance(data.get("user_info"), dict) else {}
+        tp_info = data.get("tp_info") if isinstance(data.get("tp_info"), dict) else {}
+        rp_info = data.get("rp_info") if isinstance(data.get("rp_info"), dict) else {}
+        coin_info = data.get("coin_info") if isinstance(data.get("coin_info"), dict) else {}
+        team_user = data.get("team_stadium_user") if isinstance(data.get("team_stadium_user"), dict) else {}
+        circle_data = data.get("circle_data") if isinstance(data.get("circle_data"), dict) else {}
+        badge_info = data.get("menu_badge_info") if isinstance(data.get("menu_badge_info"), dict) else {}
+        common_def = data.get("common_define") if isinstance(data.get("common_define"), dict) else {}
+        items = data.get("item_list") or data.get("user_item_array") or []
+        raw_vets = data.get("trained_chara_array")
+        if not isinstance(raw_vets, list):
+            raw_vets = data.get("trained_chara") if isinstance(data.get("trained_chara"), list) else []
+        raw_cards = data.get("card_list") if isinstance(data.get("card_list"), list) else []
+        raw_supports = data.get("support_card_list") if isinstance(data.get("support_card_list"), list) else []
+        carats_free = _as_int(coin_info.get("fcoin"), item_count(items, 43))
+        carats_paid = _as_int(coin_info.get("coin"), 0)
+        unread_presents = None
+        for pk in ("present_num", "no_receive_present_num"):
+            if pk in badge_info and badge_info[pk] is not None:
+                unread_presents = _as_int(badge_info[pk], 0)
+                break
+        circle_info = circle_data.get("circle_info") if isinstance(circle_data.get("circle_info"), dict) else {}
+        circle_user = circle_data.get("circle_user") if isinstance(circle_data.get("circle_user"), dict) else {}
+        circle_id = _as_int(circle_info.get("circle_id") or circle_user.get("circle_id") or circle_data.get("circle_id"), 0)
+        return {
+            "carats_free": carats_free,
+            "carats_paid": carats_paid,
+            "carats_total": carats_free + carats_paid,
+            "monies": item_count(items, 59),
+            "support_points": item_count(items, 110),
+            "friend_points": item_count(items, 98),
+            "club_points": item_count(items, 134),
+            "goddess_statues": item_count(items, 115),
+            "tp": {
+                "current": _as_int(tp_info.get("current_tp"), 0),
+                "max": _as_int(tp_info.get("max_tp"), 100),
+            },
+            "rp": {
+                "current": _as_int(rp_info.get("current_rp"), 0),
+                "max": _as_int(rp_info.get("max_rp"), 5),
+            },
+            "clocks": item_count(items, 95),
+            "toughness_30": item_count(items, 32),
+            "carrot_jelly_mini": item_count(items, 34),
+            "carrot_jelly": item_count(items, 35),
+            "daily_race_tickets": item_count(items, 96),
+            "legend_race_tickets": item_count(items, 97),
+            "daily_legend_tickets": item_count(items, 168),
+            "trainee_tickets": item_count(items, 41),
+            "support_tickets": item_count(items, 111),
+            "parfaits": item_count(items, 116),
+            "shoes": {
+                "sprint": item_count(items, 1),
+                "mile": item_count(items, 4),
+                "medium": item_count(items, 7),
+                "long": item_count(items, 10),
+                "dirt": item_count(items, 13),
+            },
+            "counts": {
+                "trainees": len(raw_cards),
+                "supports": len(raw_supports),
+                "veterans": len(raw_vets),
+                "veterans_max": _as_int(
+                    user_info.get("max_trained_chara_num")
+                    or common_def.get("trained_chara_max_num")
+                    or data.get("trained_chara_max_num"),
+                    0,
+                ),
+                "club_id": circle_id,
+                "club_name": str(circle_info.get("name") or ""),
+                "team_class": _as_int(team_user.get("team_class"), 0),
+                "team_best_point": _as_int(team_user.get("best_point"), 0),
+            },
+            "unread_presents": unread_presents,
+        }
+
     def format_veterans(self, raw_data: dict[str, Any] | None) -> list[dict[str, Any]]:
         if not isinstance(raw_data, dict):
             return []
         data = unwrap_data(raw_data)
         raw_vets = data.get("trained_chara_array")
         if not isinstance(raw_vets, list):
-            return []
+            raw_vets = data.get("trained_chara") if isinstance(data.get("trained_chara"), list) else []
         out: list[dict[str, Any]] = []
         for tc in raw_vets:
             if not isinstance(tc, dict):

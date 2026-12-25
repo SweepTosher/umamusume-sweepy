@@ -1,7 +1,14 @@
 "use strict";
 
 (function () {
-    const VS_SRC = `
+    const PARTICLE_COUNT = 30;
+    const IDLE_EMBER_COUNT = 7;
+    const FLOATS_PER_VERT = 8;
+    const VERTS_PER_QUAD = 6;
+    const IGNITION_DURATION_SEC = 0.65;
+
+    const BG_VS_SRC = `
+precision highp float;
 attribute vec2 aPos;
 varying vec2 vUv;
 void main() {
@@ -10,7 +17,7 @@ void main() {
 }
 `;
 
-    const BOOK_FS_SRC = `
+    const BG_FS_SRC = `
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
 #else
@@ -18,843 +25,359 @@ precision mediump float;
 #endif
 
 varying vec2 vUv;
-uniform sampler2D uBookTex;
-uniform vec2 uCssSize;
+uniform float uAspect;
+uniform float uBreath;
 uniform float uTime;
-uniform vec2 uMouse;
-uniform float uMouseActive;
-uniform float uSinglePage;
+uniform vec2 uGrainOffset;
 uniform vec3 uAccent;
-uniform vec2 uFlarePos;
-uniform float uFlare;
+uniform vec2 uAnchor;
+uniform float uForgeGain;
+uniform float uGoddessMix;
+uniform float uGrainGain;
+uniform float uGrainAttenMode;
+uniform float uIgnitionEnv;
+uniform float uIgnitionEase;
+uniform vec2 uParallax;
+uniform vec4 uFaceShield;
+uniform vec4 uHudShield;
+uniform vec4 uHudShieldRight;
+uniform vec4 uLogShield;
 
-float hash21(vec2 p) {
-    p = fract(p * vec2(127.1, 311.7));
-    p += dot(p, p + 34.43);
-    return fract(p.x * p.y);
+float filmHash(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float smoothWave(float x) {
+    float tri = 1.0 - abs(fract(x) * 2.0 - 1.0);
+    return tri * tri * (3.0 - 2.0 * tri);
+}
+
+float faceShieldMask(vec2 uv, vec4 sh) {
+    vec2 d = (uv - sh.xy) / max(sh.zw, vec2(0.04));
+    return smoothstep(0.56, 1.12, length(d));
+}
+
+float hudBoxMask(vec2 uv, vec4 box) {
+    if (box.z <= box.x || box.w <= box.y) return 1.0;
+    vec2 c = (box.xy + box.zw) * 0.5;
+    vec2 he = (box.zw - box.xy) * 0.5;
+    vec2 q = abs(uv - c) - he;
+    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+    return smoothstep(0.0, 0.055, d);
 }
 
 vec3 evalBookHeightAndGrad(vec2 uv, float aspect) {
-    float yv = (uv.y - 0.5) * 2.0;
-    float absY = abs(yv);
-    float bowV = 1.0 - 0.065 * pow(max(absY, 0.0001), 2.4);
-    float dBowDy = -0.156 * ((yv >= 0.0) ? 1.0 : -1.0) * pow(max(absY, 0.0001), 1.4);
-
-    if (uSinglePage > 0.5) {
-        float x1 = (uv.x - 0.5) * 2.0;
-        float absX1 = abs(x1);
-        float arch1 = 0.070 - 0.030 * pow(max(absX1, 0.0001), 2.2);
-        float dhdx1 = (-0.066 * ((x1 >= 0.0) ? 1.0 : -1.0) * pow(max(absX1, 0.0001), 1.2)) * bowV * (2.0 / max(aspect, 0.01));
-        return vec3(arch1 * bowV, dhdx1, arch1 * dBowDy);
-    }
-
-    float uHalf = (uv.x - 0.5) * 2.0;
-    float k = 0.020;
-    float r = sqrt(uHalf * uHalf + k * k);
-    float s = clamp((r - k) / (1.0 - k), 0.0, 1.0);
-    float sSafe = max(s, 0.0001);
-
-    float eTerm = exp(-s * 8.2);
-    float pTerm = pow(sSafe, 2.1);
-    float arch = (1.0 - eTerm) * (1.0 - 0.22 * pTerm);
-    float dArchDs = 8.2 * eTerm * (1.0 - 0.22 * pTerm) + (1.0 - eTerm) * (-0.462 * pow(sSafe, 1.1));
-    float dsDxHalf = (uHalf / r) / (1.0 - k);
-
-    float hScale = 0.095;
-    float h = arch * bowV * hScale;
-    float dhdx = dArchDs * dsDxHalf * (2.0 / max(aspect, 0.01)) * bowV * hScale;
-    float dhdy = arch * dBowDy * hScale;
-    return vec3(h, dhdx, dhdy);
+    vec2 focus = uAnchor + vec2(uParallax.x * 0.032, uParallax.y * 0.016);
+    vec2 d = (uv - focus) * vec2(max(aspect * 0.62, 0.45), 1.0);
+    float r2 = dot(d, d);
+    float h = exp(-r2 * 4.4);
+    return vec3(h, -8.8 * d.x * h, -8.8 * d.y * h);
 }
 
 void main() {
     vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
-    float W = max(uCssSize.x, 2.0);
-    float H = max(uCssSize.y, 2.0);
-    float aspect = W / H;
 
-    vec4 texSample = texture2D(uBookTex, uv);
-    vec3 baseCol = texSample.rgb;
-    float bookAlpha = texSample.a;
-    vec3 hg = evalBookHeightAndGrad(uv, aspect);
-    vec3 N = normalize(vec3(-hg.y * 1.25, -hg.z * 0.95, 1.0));
+    float hudMaskL = hudBoxMask(uv, uHudShield);
+    float hudMaskR = hudBoxMask(uv, uHudShieldRight);
+    float hudMaskLog = hudBoxMask(uv, uLogShield);
+    float hudClear = hudMaskL * hudMaskR * hudMaskLog;
 
-    float breathe = 0.95 + 0.05 * sin(uTime * 0.90);
-    vec3 candleDir = normalize(vec3(-0.34, -0.44, 0.84));
-    float keyDiff = max(dot(N, candleDir), 0.0);
-    vec3 halfVec = normalize(candleDir + vec3(0.0, 0.0, 1.0));
-    float spec = pow(max(dot(N, halfVec), 0.0), 20.0) * 0.032 * breathe;
-
-    vec2 keyAnchor = uSinglePage > 0.5 ? vec2(0.24, 0.16) : vec2(0.18, 0.18);
-    vec2 dKey = (uv - keyAnchor) * vec2(aspect * 0.62, 1.0);
-    float candlePool = exp(-dot(dKey, dKey) * 1.35) * breathe;
-
-    vec2 dMouse = (uv - uMouse) * vec2(aspect * 0.72, 1.0);
-    float lampGlow = exp(-dot(dMouse, dMouse) * 4.4) * uMouseActive;
-
-    float flareRing = 0.0;
-    if (uFlare > 0.002) {
-        vec2 dF = (uv - uFlarePos) * vec2(aspect * 0.62, 1.0);
-        float dist = length(dF);
-        float radius = (1.0 - uFlare) * 1.15;
-        flareRing = exp(-pow((dist - radius) * 7.5, 2.0)) * uFlare * 0.09;
+    float hemiAtten = 0.50;
+    if (uGrainAttenMode > 1.5) {
+        hemiAtten = 1.0 - smoothstep(0.32, 0.42, uv.y);
+    } else if (uGrainAttenMode > 0.5) {
+        hemiAtten = smoothstep(0.48, 0.58, uv.x);
+    } else if (uGrainAttenMode < -0.5) {
+        hemiAtten = smoothstep(0.52, 0.42, uv.x);
     }
 
-    float spineAO = uSinglePage > 0.5 ? 1.0 : (0.90 + 0.10 * smoothstep(0.0, 0.14, abs(uv.x - 0.5)));
-    vec3 warmCandle = vec3(0.92, 0.74, 0.44);
+    float gGain = uGrainGain * hemiAtten * hudClear;
+    float silver = filmHash(mod(gl_FragCoord.xy + uGrainOffset, 1024.0)) - 0.5;
+    float gPos = max(silver, 0.0) * (gGain * 2.0);
+    float gNeg = max(-silver, 0.0) * (gGain * 2.2);
+    vec3 outRgb = vec3(0.95, 0.90, 0.86) * gPos;
+    float lightAlpha = gPos * 0.48;
 
-    vec3 col = baseCol * (0.92 + 0.11 * keyDiff) * spineAO;
-    col += warmCandle * (candlePool * 0.038 + spec + lampGlow * 0.032 + flareRing);
+    float activeForge = uForgeGain + uIgnitionEnv;
+    float forgeHemi = uGrainAttenMode > 1.5
+        ? (1.0 - smoothstep(0.30, 0.42, uv.y))
+        : smoothstep(0.48, 0.60, uv.x);
+    if (activeForge > 0.002 && forgeHemi > 0.001) {
+        vec3 field = evalBookHeightAndGrad(uv, uAspect);
+        float faceProt = mix(0.04, 1.0, faceShieldMask(uv, uFaceShield));
+        float guard = forgeHemi * faceProt * hudClear;
 
-    col += (hash21(gl_FragCoord.xy + fract(uTime * 11.3)) - 0.5) / 255.0;
-    vec3 outCol = clamp(col, 0.0, 1.0) * bookAlpha;
-    gl_FragColor = vec4(outCol, bookAlpha);
+        float slopeBias = 0.90 + 0.10 * clamp(field.y - field.z * 0.5, -1.0, 1.0);
+        float convect = 0.84 + 0.16 * smoothWave(uv.y * 2.2 + uTime * 0.34 + field.x * 0.45);
+        float aura = field.x * slopeBias * convect;
+        float hearth = field.x * field.x;
+
+        float lowerBellows = 0.0;
+        if (uGrainAttenMode < 1.5) {
+            vec2 ld = (uv - vec2(0.75, 0.78)) * vec2(max(uAspect * 0.58, 0.45), 1.15);
+            lowerBellows = exp(-dot(ld, ld) * 4.6) * convect;
+        }
+
+        vec3 forgeAmber = vec3(0.98, 0.48, 0.16);
+        vec3 oikomiGold = vec3(1.00, 0.80, 0.38);
+        vec3 outerTint = mix(forgeAmber, uAccent, clamp(0.32 + uGoddessMix * 0.50, 0.0, 0.82));
+        vec3 coreTint = mix(oikomiGold, uAccent, clamp(uGoddessMix * 0.38, 0.0, 0.38));
+
+        float steadyScale = uForgeGain * uBreath * guard;
+        float auraEnergy = (aura * 0.19 + lowerBellows * 0.09) * steadyScale;
+        float hearthEnergy = hearth * 0.14 * steadyScale;
+
+        float expandField = pow(max(field.x, 0.0001), mix(1.6, 0.65, uIgnitionEase));
+        float ignitionEnergy = expandField * 0.22 * uIgnitionEnv * guard;
+
+        vec3 forgeRgb = outerTint * auraEnergy + coreTint * (hearthEnergy + ignitionEnergy);
+        float forgeTotal = auraEnergy + hearthEnergy + ignitionEnergy;
+
+        outRgb += forgeRgb;
+        lightAlpha += forgeTotal * 0.10;
+    }
+
+    gl_FragColor = vec4(clamp(outRgb, 0.0, 1.0), clamp(lightAlpha + gNeg * 0.88, 0.0, 0.56));
 }
 `;
 
-    const LOADING_FS_SRC = `
+    const PT_VS_SRC = `
+precision highp float;
+attribute vec2 aCorner;
+attribute vec4 aSeed;
+attribute vec2 aTier;
+
+uniform vec2 uCssSize;
+uniform float uSimTime;
+uniform float uRunning;
+uniform float uEmberGain;
+uniform vec2 uParallax;
+uniform float uStacked;
+
+varying vec2 vLocal;
+varying vec2 vScreenUv;
+varying float vTemp;
+varying float vAlpha;
+
+void main() {
+    float tier = aTier.x;
+    float aIdx = aTier.y;
+    float surgeGate = aIdx < 6.5 ? 1.0 : smoothstep(0.05, 0.68, uRunning);
+    if (surgeGate < 0.004 || uEmberGain < 0.004) {
+        vLocal = aCorner;
+        vScreenUv = vec2(2.0);
+        vTemp = 0.0;
+        vAlpha = 0.0;
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
+
+    float idxNorm = aIdx * 0.0333333333;
+    float speedMul = tier < 0.5 ? mix(0.024, 0.056, uRunning) : 0.094;
+    float baseSpeed = speedMul * (0.74 + 0.52 * aSeed.z);
+    float life = fract(aSeed.y + uSimTime * baseSpeed);
+
+    float yStart = uStacked > 0.5
+        ? (0.36 + 0.06 * aSeed.z)
+        : mix(0.78 + 0.18 * aSeed.z, 0.86 + 0.18 * aSeed.z, uRunning);
+    float yEnd = uStacked > 0.5
+        ? mix(0.05 + 0.04 * aSeed.w, -0.04, uRunning)
+        : mix(0.14 + 0.08 * aSeed.w, -0.06, uRunning);
+    float yPos = mix(yStart, yEnd, life);
+
+    float freqA = 0.68 + aSeed.z * 1.05;
+    float ampA = tier < 0.5
+        ? mix(0.009, 0.016, uRunning)
+        : (0.015 + 0.011 * aSeed.z);
+    float phaseA = uSimTime * freqA + idxNorm * 21.7;
+    float swayA = sin(phaseA) * ampA;
+
+    float freqB = 1.65 + aSeed.w * 1.45;
+    float ampB = tier < 0.5
+        ? mix(0.003, 0.006, uRunning)
+        : (0.005 + 0.005 * aSeed.w);
+    float phaseB = uSimTime * freqB + idxNorm * 43.1;
+    float swayB = sin(phaseB) * ampB;
+
+    float windSlope = (0.032 - 0.062 * aSeed.w) * (tier < 0.5 ? mix(0.45, 0.90, uRunning) : 1.05);
+    float windDrift = life * windSlope;
+
+    float pxScale = tier < 0.5 ? 0.010 : 0.020;
+    float pyScale = tier < 0.5 ? 0.005 : 0.010;
+    float baseX = uStacked > 0.5
+        ? (0.08 + clamp((aSeed.x - 0.50) * 2.1739, 0.0, 1.0) * 0.86)
+        : aSeed.x;
+    float xPos = baseX + swayA + swayB + windDrift + uParallax.x * pxScale;
+    yPos += uParallax.y * pyScale;
+
+    vec2 centerUv = vec2(xPos, yPos);
+
+    float fadeIn = smoothstep(0.0, 0.15, life);
+    float fadeOut = 1.0 - smoothstep(0.68, 1.0, life);
+    float tierAlpha = tier < 0.5 ? mix(0.54, 0.92, uRunning) : 1.0;
+    float alpha = fadeIn * fadeOut * tierAlpha * uEmberGain * surgeGate;
+
+    if (alpha < 0.004) {
+        vLocal = aCorner;
+        vScreenUv = centerUv;
+        vTemp = 0.0;
+        vAlpha = 0.0;
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
+
+    float pxSize = tier < 0.5
+        ? mix(1.8, 2.7, aSeed.z) * mix(1.0, 1.25, uRunning)
+        : mix(3.0, 5.2, aSeed.z);
+
+    vec2 safeCss = max(uCssSize, vec2(2.0));
+    float vx = cos(phaseA) * ampA * freqA + cos(phaseB) * ampB * freqB + windSlope * baseSpeed;
+    float vy = (yEnd - yStart) * baseSpeed;
+    vec2 velPx = vec2(vx, vy) * safeCss;
+    float velAng = atan(min(velPx.y, -0.001), velPx.x);
+
+    float spinSign = aSeed.w > 0.5 ? 1.0 : -1.0;
+    float ang = velAng;
+    vec2 shapeScale = vec2(1.0, 1.0);
+
+    if (tier < 0.5) {
+        float tumbleDelta = sin(uSimTime * (0.7 + aSeed.w * 1.1) * spinSign + idxNorm * 14.3) * 0.65 * (1.0 - uRunning);
+        ang = velAng + tumbleDelta;
+        shapeScale = vec2(mix(1.06, 2.25, uRunning), mix(0.94, 0.52, uRunning));
+    } else {
+        float streakLen = mix(2.2, 3.3, aSeed.w);
+        float streakWid = mix(0.56, 0.44, aSeed.z);
+        shapeScale = vec2(mix(1.4, streakLen, uRunning), mix(0.72, streakWid, uRunning));
+    }
+
+    float ca = cos(ang);
+    float sa = sin(ang);
+    vec2 localPx = aCorner * shapeScale * pxSize;
+    vec2 rotPx = vec2(
+        localPx.x * ca - localPx.y * sa,
+        localPx.x * sa + localPx.y * ca
+    );
+
+    vec2 vertUv = centerUv + rotPx / safeCss;
+
+    float flicker = 0.78 + 0.22 * sin(uSimTime * (3.8 + aSeed.z * 2.6) + idxNorm * 31.7);
+    float heatShift = mix(-0.22, 0.30, uRunning);
+    vTemp = clamp((1.0 - life * 0.64) * flicker + heatShift, 0.0, 1.0);
+    vLocal = aCorner;
+    vScreenUv = vertUv;
+    vAlpha = alpha;
+
+    vec2 ndc = vec2(vertUv.x * 2.0 - 1.0, 1.0 - vertUv.y * 2.0);
+    gl_Position = vec4(ndc, 0.0, 1.0);
+}
+`;
+
+    const PT_FS_SRC = `
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
 #else
 precision mediump float;
 #endif
 
-varying vec2 vUv;
-uniform vec2 uRes;
-uniform float uTime;
-uniform vec2 uMouse;
-uniform vec2 uCenter;
-uniform float uRadius;
+uniform vec3 uAccent;
+uniform vec4 uFaceShield;
+uniform vec4 uHudShield;
+uniform vec4 uHudShieldRight;
+uniform vec4 uLogShield;
+uniform vec2 uHemiClip;
 
-float hash21(vec2 p) {
-    p = fract(p * vec2(127.1, 311.7));
-    p += dot(p, p + 34.43);
-    return fract(p.x * p.y);
+varying vec2 vLocal;
+varying vec2 vScreenUv;
+varying float vTemp;
+varying float vAlpha;
+
+vec3 blackbodyEmber(float temp) {
+    vec3 ash = vec3(0.659, 0.106, 0.220);
+    vec3 molten = vec3(0.957, 0.565, 0.188);
+    vec3 spark = vec3(1.000, 0.949, 0.792);
+    vec3 low = mix(ash, molten, smoothstep(0.0, 0.56, temp));
+    return mix(low, spark, smoothstep(0.52, 1.0, temp));
 }
 
-float starDust(vec2 relUv, float scale, float speed, float t) {
-    vec2 p = relUv * scale + vec2(t * speed * 0.35, t * speed);
-    vec2 cell = floor(p);
-    vec2 f = fract(p);
-    float rnd = hash21(cell);
-    if (rnd < 0.90) {
-        return 0.0;
-    }
-    vec2 jitter = vec2(hash21(cell + 7.3), hash21(cell + 19.1)) * 0.58 + 0.21;
-    float d = length(f - jitter);
-    float size = mix(0.055, 0.105, hash21(cell + 31.7));
-    float core = smoothstep(size, 0.0, d);
-    float twinkle = 0.35 + 0.65 * sin(t * (1.8 + rnd * 3.1) + rnd * 42.0);
-    return core * core * twinkle;
+float faceShieldMask(vec2 uv, vec4 sh) {
+    vec2 d = (uv - sh.xy) / max(sh.zw, vec2(0.04));
+    return smoothstep(0.68, 1.22, length(d));
+}
+
+float hudBoxMask(vec2 uv, vec4 box) {
+    if (box.z <= box.x || box.w <= box.y) return 1.0;
+    vec2 c = (box.xy + box.zw) * 0.5;
+    vec2 he = (box.zw - box.xy) * 0.5;
+    vec2 q = abs(uv - c) - he;
+    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+    return smoothstep(0.0, 0.045, d);
 }
 
 void main() {
-    vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
-    float radius = max(uRadius, 12.0);
-    vec2 fragPos = uv * uRes;
-    vec2 centerPos = uCenter * uRes;
-    vec2 rel = (fragPos - centerPos) / radius;
-    float r = length(rel);
+    float r2 = dot(vLocal, vLocal);
+    if (r2 >= 1.0) {
+        discard;
+    }
 
-    float breath = 0.88 + 0.12 * sin(uTime * 1.45);
-    float plumAura = exp(-r * r * 0.72);
-    float goldHalo = exp(-r * r * 2.1) * breath;
-    float innerCore = exp(-r * r * 6.4) * (0.9 + 0.1 * sin(uTime * 2.8));
+    float hemiMask = 1.0;
+    if (uHemiClip.x > 0.001) {
+        hemiMask *= smoothstep(uHemiClip.x, uHemiClip.x + 0.045, vScreenUv.x);
+    }
+    if (uHemiClip.y > 0.001) {
+        hemiMask *= 1.0 - smoothstep(uHemiClip.y - 0.06, uHemiClip.y, vScreenUv.y);
+    }
+    float shield = faceShieldMask(vScreenUv, uFaceShield)
+        * hudBoxMask(vScreenUv, uHudShield)
+        * hudBoxMask(vScreenUv, uHudShieldRight)
+        * hudBoxMask(vScreenUv, uLogShield)
+        * hemiMask;
+    if (shield <= 0.001) {
+        discard;
+    }
 
-    float vignette = smoothstep(3.2, 0.5, r);
-    float dustA = starDust(rel, 3.0, 0.025, uTime);
-    float dustB = starDust(rel, 5.2, 0.044, uTime + 11.4);
-    float dust = (dustA * 0.65 + dustB * 0.45) * smoothstep(2.4, 0.18, r);
+    float core = exp(-r2 * 7.2);
+    float halo = exp(-r2 * 2.4) * 0.34;
+    float edge = 1.0 - r2;
+    float shape = (core + halo) * (edge * edge);
+    float coreBoost = core * 0.40;
 
-    vec3 bg = vec3(0.067, 0.047, 0.059);
-    vec3 manaAura = vec3(0.169, 0.122, 0.153);
-    vec3 warmGold = vec3(0.831, 0.682, 0.416);
+    float alpha = clamp(shape * vAlpha * shield, 0.0, 0.96);
+    if (alpha <= 0.001) {
+        discard;
+    }
 
-    vec3 col = bg * (0.86 + 0.14 * vignette);
-    col += manaAura * plumAura * 0.42;
-    col += warmGold * (goldHalo * 0.14 + innerCore * 0.10 + dust * 0.42);
-
-    col += (hash21(gl_FragCoord.xy + fract(uTime * 7.1)) - 0.5) / 255.0;
-    gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+    vec3 col = blackbodyEmber(clamp(vTemp + coreBoost, 0.0, 1.0));
+    col = mix(col, uAccent, 0.14);
+    gl_FragColor = vec4(col, alpha);
 }
 `;
-
-    function traceSpreadPath(ctx, leftX, rightX, topBase, botBase, dipTop, dipBot, midX, archDip, sideInward, u) {
-        const sc = u || 1.0;
-        const lTop = topBase + archDip + 2.2 * sc;
-        const rTop = topBase + archDip + 2.2 * sc;
-        const lBot = botBase - 2.0 * sc;
-        const rBot = botBase - 2.0 * sc;
-        const crestTop = topBase - 5.2 * sc;
-        const crestBot = botBase + 4.4 * sc;
-        const wSpan = rightX - leftX;
-        const hSpan = lBot - lTop;
-        const q1 = leftX + wSpan * 0.24;
-        const q3 = leftX + wSpan * 0.76;
-        const s68 = 68 * sc;
-        const s26 = 26 * sc;
-        const s11 = 11 * sc;
-        const shoulderTopY = topBase + (dipTop - topBase) * 0.36;
-        const shoulderBotY = botBase + (dipBot - botBase) * 0.36;
-        const sideBow = (sideInward || 0) + 4.6 * sc;
-
-        ctx.beginPath();
-        ctx.moveTo(leftX, lTop);
-        ctx.bezierCurveTo(q1, crestTop, midX - s68, topBase + 1.4 * sc, midX - s26, shoulderTopY);
-        ctx.quadraticCurveTo(midX - s11, dipTop, midX, dipTop);
-        ctx.quadraticCurveTo(midX + s11, dipTop, midX + s26, shoulderTopY);
-        ctx.bezierCurveTo(midX + s68, topBase + 1.4 * sc, q3, crestTop, rightX, rTop);
-        ctx.bezierCurveTo(
-            rightX + sideBow,
-            lTop + hSpan * 0.30,
-            rightX - sideBow * 0.45,
-            lTop + hSpan * 0.72,
-            rightX,
-            rBot
-        );
-        ctx.bezierCurveTo(q3, crestBot, midX + s68, botBase - 1.2 * sc, midX + s26, shoulderBotY);
-        ctx.quadraticCurveTo(midX + s11, dipBot, midX, dipBot);
-        ctx.quadraticCurveTo(midX - s11, dipBot, midX - s26, shoulderBotY);
-        ctx.bezierCurveTo(midX - s68, botBase - 1.2 * sc, q1, crestBot, leftX, lBot);
-        ctx.bezierCurveTo(
-            leftX - sideBow * 0.45,
-            lTop + hSpan * 0.72,
-            leftX + sideBow,
-            lTop + hSpan * 0.30,
-            leftX,
-            lTop
-        );
-        ctx.closePath();
-    }
-
-    function createCottonGrainPattern(ctx) {
-        const size = 96;
-        const tile = document.createElement("canvas");
-        tile.width = size;
-        tile.height = size;
-        const tctx = tile.getContext("2d");
-        if (!tctx) {
-            return null;
-        }
-        const img = tctx.createImageData(size, size);
-        const d = img.data;
-        let seed = 1337;
-        for (let i = 0; i < d.length; i += 4) {
-            seed = (seed * 1664525 + 1013904223) >>> 0;
-            const n = ((seed >>> 24) & 255) - 128;
-            const py = (i >> 2) / size | 0;
-            const laidLine = (py % 12 === 0) ? 5 : 0;
-            if (n > 0) {
-                d[i] = 244;
-                d[i + 1] = 236;
-                d[i + 2] = 232;
-                d[i + 3] = Math.min(16, Math.abs(n >> 3) + laidLine);
-            } else {
-                d[i] = 15;
-                d[i + 1] = 10;
-                d[i + 2] = 13;
-                d[i + 3] = Math.min(15, Math.abs(n >> 3));
-            }
-        }
-        tctx.putImageData(img, 0, 0);
-        return ctx.createPattern(tile, "repeat");
-    }
-
-    function drawPressedWitchSprig(ctx, x, y, sc, flipX, angle) {
-        ctx.save();
-        ctx.translate(x, y);
-        ctx.rotate(angle || 0);
-        ctx.scale((flipX ? -1 : 1) * sc, sc);
-
-        ctx.strokeStyle = "rgba(66, 48, 60, 0.55)";
-        ctx.lineWidth = 1.35;
-        ctx.lineCap = "round";
-        ctx.beginPath();
-        ctx.moveTo(0, 48);
-        ctx.bezierCurveTo(6, 26, -4, 4, 10, -28);
-        ctx.moveTo(2, 24);
-        ctx.quadraticCurveTo(18, 16, 28, 2);
-        ctx.moveTo(1, 10);
-        ctx.quadraticCurveTo(-15, 2, -22, -12);
-        ctx.stroke();
-
-        ctx.fillStyle = "rgba(66, 48, 60, 0.36)";
-        ctx.beginPath();
-        ctx.moveTo(4, 28);
-        ctx.bezierCurveTo(14, 24, 20, 29, 24, 34);
-        ctx.bezierCurveTo(16, 35, 9, 32, 4, 28);
-        ctx.closePath();
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.moveTo(0, 14);
-        ctx.bezierCurveTo(-11, 10, -17, 15, -21, 20);
-        ctx.bezierCurveTo(-13, 21, -6, 18, 0, 14);
-        ctx.closePath();
-        ctx.fill();
-
-        const drawBlossom = (bx, by, r) => {
-            ctx.save();
-            ctx.translate(bx, by);
-            for (let p = 0; p < 5; p += 1) {
-                ctx.save();
-                ctx.rotate((Math.PI * 2 * p) / 5);
-                ctx.fillStyle = p % 2 === 0 ? "rgba(168, 153, 162, 0.18)" : "rgba(66, 48, 60, 0.44)";
-                ctx.beginPath();
-                ctx.moveTo(0, 0);
-                ctx.bezierCurveTo(-r * 0.45, -r * 0.35, -r * 0.42, -r * 1.15, 0, -r * 1.25);
-                ctx.bezierCurveTo(r * 0.42, -r * 1.15, r * 0.45, -r * 0.35, 0, 0);
-                ctx.closePath();
-                ctx.fill();
-                ctx.restore();
-            }
-            ctx.fillStyle = "rgba(212, 174, 106, 0.30)";
-            ctx.beginPath();
-            ctx.moveTo(0, -r * 0.26);
-            ctx.bezierCurveTo(r * 0.26, -r * 0.26, r * 0.26, r * 0.26, 0, r * 0.26);
-            ctx.bezierCurveTo(-r * 0.26, r * 0.26, -r * 0.26, -r * 0.26, 0, -r * 0.26);
-            ctx.closePath();
-            ctx.fill();
-            ctx.restore();
-        };
-
-        drawBlossom(10, -28, 9.5);
-        drawBlossom(28, 2, 7.6);
-        drawBlossom(-22, -12, 6.8);
-        ctx.restore();
-    }
-
-    const rebakeCallbacks = [];
-    const flareTargets = [];
-
-    function paintSculptedGrimoireBase(canvas, cssW, cssH, dpr, single) {
-        const w = Math.max(1, Math.round(cssW * dpr));
-        const h = Math.max(1, Math.round(cssH * dpr));
-        if (canvas.width !== w || canvas.height !== h) {
-            canvas.width = w;
-            canvas.height = h;
-        }
-        const ctx = canvas.getContext("2d");
-        if (!ctx) {
-            return;
-        }
-        ctx.save();
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-        const midX = cssW * 0.5;
-        const u = Math.max(0.55, Math.min(1.65, Math.min(cssW, cssH) / 760));
-        ctx.clearRect(0, 0, cssW, cssH);
-
-        const grainPat = createCottonGrainPattern(ctx);
-
-        if (single) {
-            const mx = Math.max(6, 9 * u);
-            const my = Math.max(8, 12 * u);
-            const archY = Math.max(14, 20 * u);
-            const sideBow = Math.max(4, 5.5 * u);
-            const traceMobilePage = (insX, insY) => {
-                const lx = mx + insX;
-                const rx = cssW - mx - insX;
-                const ty = my + insY;
-                const by = cssH - my - insY;
-                const sh = archY * 1.15;
-                ctx.beginPath();
-                ctx.moveTo(cssW * 0.5, ty);
-                ctx.bezierCurveTo(cssW * 0.78, ty, rx, ty + archY * 0.32, rx, ty + sh);
-                ctx.bezierCurveTo(rx + sideBow, cssH * 0.32, rx - sideBow * 0.35, cssH * 0.68, rx, by - sh);
-                ctx.bezierCurveTo(rx, by - archY * 0.32, cssW * 0.78, by, cssW * 0.5, by);
-                ctx.bezierCurveTo(cssW * 0.22, by, lx, by - archY * 0.32, lx, by - sh);
-                ctx.bezierCurveTo(lx - sideBow * 0.35, cssH * 0.68, lx + sideBow, cssH * 0.32, lx, ty + sh);
-                ctx.bezierCurveTo(lx, ty + archY * 0.32, cssW * 0.22, ty, cssW * 0.5, ty);
-                ctx.closePath();
-            };
-
-            const fanSheets = [
-                { dx: -3.0 * u, dy: -3.0 * u, fill: "#22191F", stroke: "rgba(212, 174, 106, 0.42)" },
-                { dx: -1.5 * u, dy: -1.5 * u, fill: "#2B1F27", stroke: "rgba(212, 174, 106, 0.52)" },
-            ];
-            for (let i = 0; i < fanSheets.length; i += 1) {
-                const f = fanSheets[i];
-                traceMobilePage(f.dx, f.dy);
-                ctx.fillStyle = f.fill;
-                ctx.fill();
-                ctx.strokeStyle = f.stroke;
-                ctx.lineWidth = Math.max(0.7, 0.85 * u);
-                ctx.stroke();
-            }
-
-            ctx.save();
-            traceMobilePage(0, 0);
-            ctx.clip();
-
-            const g1 = ctx.createLinearGradient(0, 0, cssW, 0);
-            g1.addColorStop(0, "#181216");
-            g1.addColorStop(0.5, "#1E161B");
-            g1.addColorStop(1, "#181216");
-            ctx.fillStyle = g1;
-            ctx.fillRect(0, 0, cssW, cssH);
-
-            const mWash = ctx.createRadialGradient(cssW * 0.82, cssH * 0.14, 10, cssW * 0.82, cssH * 0.14, cssW * 0.65);
-            mWash.addColorStop(0, "rgba(212, 174, 106, 0.04)");
-            mWash.addColorStop(1, "rgba(212, 174, 106, 0)");
-            ctx.fillStyle = mWash;
-            ctx.fillRect(0, 0, cssW, cssH);
-
-            if (grainPat) {
-                ctx.fillStyle = grainPat;
-                ctx.fillRect(0, 0, cssW, cssH);
-            }
-
-            drawPressedWitchSprig(ctx, cssW - 44 * u, cssH - 64 * u, 0.9 * u, true, -0.22);
-
-            traceMobilePage(0, 0);
-            ctx.strokeStyle = "rgba(212, 174, 106, 0.32)";
-            ctx.lineWidth = Math.max(0.9, 1.15 * u);
-            ctx.stroke();
-
-            traceMobilePage(6 * u, 6 * u);
-            ctx.strokeStyle = "rgba(212, 174, 106, 0.13)";
-            ctx.lineWidth = Math.max(0.7, 0.85 * u);
-            ctx.stroke();
-            ctx.restore();
-            return;
-        }
-
-        traceSpreadPath(ctx, 3 * u, cssW - 3 * u, 4.5 * u, cssH - 4 * u, 17 * u, cssH - 18 * u, midX, 2.2 * u, 1.5 * u, u);
-        ctx.fillStyle = "rgba(17, 12, 15, 0.85)";
-        ctx.fill();
-
-        const drawSpineCradle = (yCenter) => {
-            ctx.save();
-            traceSpreadPath(ctx, 3 * u, cssW - 3 * u, 4.5 * u, cssH - 4 * u, 17 * u, cssH - 18 * u, midX, 2.2 * u, 1.5 * u, u);
-            ctx.clip();
-            const gWell = ctx.createRadialGradient(midX, yCenter, 2 * u, midX, yCenter, 38 * u);
-            gWell.addColorStop(0, "#110C0F");
-            gWell.addColorStop(0.65, "#181216");
-            gWell.addColorStop(1, "rgba(24, 18, 22, 0)");
-            ctx.fillStyle = gWell;
-            ctx.fillRect(midX - 42 * u, yCenter - 16 * u, 84 * u, 32 * u);
-            ctx.restore();
-        };
-        drawSpineCradle(11.5 * u);
-        drawSpineCradle(cssH - 16.5 * u);
-
-        const layers = [
-            { dx: 1.8, dyTop: 2.2, dyBot: 1.8, dipTop: 16.2, dipBot: 21.5, fill: "#181216", stroke: "rgba(212, 174, 106, 0.34)" },
-            { dx: 4.2, dyTop: 3.0, dyBot: 4.0, dipTop: 17.0, dipBot: 22.3, fill: "#22191F", stroke: "rgba(212, 174, 106, 0.42)" },
-            { dx: 6.8, dyTop: 3.9, dyBot: 6.4, dipTop: 17.8, dipBot: 23.1, fill: "#2B1F27", stroke: "rgba(212, 174, 106, 0.48)" },
-            { dx: 9.4, dyTop: 4.8, dyBot: 9.0, dipTop: 18.6, dipBot: 24.0, fill: "#42303C", stroke: "rgba(212, 174, 106, 0.56)" },
-        ];
-        for (let i = 0; i < layers.length; i += 1) {
-            const L = layers[i];
-            traceSpreadPath(
-                ctx,
-                L.dx * u,
-                cssW - L.dx * u,
-                L.dyTop * u,
-                cssH - L.dyBot * u,
-                L.dipTop * u,
-                cssH - L.dipBot * u,
-                midX,
-                2.0 * u,
-                -1.2 * u,
-                u
-            );
-            ctx.fillStyle = L.fill;
-            ctx.fill();
-            ctx.strokeStyle = L.stroke;
-            ctx.lineWidth = Math.max(0.65, 0.8 * u);
-            ctx.stroke();
-        }
-
-        ctx.save();
-        traceSpreadPath(ctx, 11.5 * u, cssW - 11.5 * u, 5.5 * u, cssH - 11.5 * u, 19.5 * u, cssH - 25.0 * u, midX, 1.8 * u, -1.3 * u, u);
-        ctx.clip();
-
-        const vellumGrad = ctx.createLinearGradient(0, 0, cssW, 0);
-        vellumGrad.addColorStop(0.0, "#140E12");
-        vellumGrad.addColorStop(0.06, "#181216");
-        vellumGrad.addColorStop(0.28, "#1E161B");
-        vellumGrad.addColorStop(0.45, "#181216");
-        vellumGrad.addColorStop(0.486, "#130D11");
-        vellumGrad.addColorStop(0.5, "#110C0F");
-        vellumGrad.addColorStop(0.514, "#130D11");
-        vellumGrad.addColorStop(0.55, "#181216");
-        vellumGrad.addColorStop(0.72, "#1E161B");
-        vellumGrad.addColorStop(0.94, "#181216");
-        vellumGrad.addColorStop(1.0, "#140E12");
-        ctx.fillStyle = vellumGrad;
-        ctx.fillRect(0, 0, cssW, cssH);
-
-        const washA = ctx.createRadialGradient(cssW * 0.18, cssH * 0.24, 12, cssW * 0.18, cssH * 0.24, cssW * 0.36);
-        washA.addColorStop(0, "rgba(212, 174, 106, 0.048)");
-        washA.addColorStop(1, "rgba(212, 174, 106, 0)");
-        ctx.fillStyle = washA;
-        ctx.fillRect(0, 0, cssW, cssH);
-
-        const washB = ctx.createRadialGradient(cssW * 0.86, cssH * 0.16, 12, cssW * 0.86, cssH * 0.16, cssW * 0.28);
-        washB.addColorStop(0, "rgba(66, 48, 60, 0.08)");
-        washB.addColorStop(1, "rgba(66, 48, 60, 0)");
-        ctx.fillStyle = washB;
-        ctx.fillRect(0, 0, cssW, cssH);
-
-        const vVig = ctx.createLinearGradient(0, 0, 0, cssH);
-        vVig.addColorStop(0, "rgba(17, 12, 15, 0.36)");
-        vVig.addColorStop(0.035, "rgba(17, 12, 15, 0)");
-        vVig.addColorStop(0.96, "rgba(17, 12, 15, 0)");
-        vVig.addColorStop(1, "rgba(17, 12, 15, 0.44)");
-        ctx.fillStyle = vVig;
-        ctx.fillRect(0, 0, cssW, cssH);
-
-        if (grainPat) {
-            ctx.fillStyle = grainPat;
-            ctx.fillRect(0, 0, cssW, cssH);
-        }
-
-        const curlLeft = ctx.createLinearGradient(midX - 110 * u, 0, midX - 20 * u, 0);
-        curlLeft.addColorStop(0, "rgba(244, 236, 232, 0)");
-        curlLeft.addColorStop(0.55, "rgba(244, 236, 232, 0.028)");
-        curlLeft.addColorStop(1, "rgba(244, 236, 232, 0)");
-        ctx.fillStyle = curlLeft;
-        ctx.fillRect(midX - 110 * u, 0, 90 * u, cssH);
-
-        const curlRight = ctx.createLinearGradient(midX + 20 * u, 0, midX + 110 * u, 0);
-        curlRight.addColorStop(0, "rgba(244, 236, 232, 0)");
-        curlRight.addColorStop(0.45, "rgba(212, 174, 106, 0.022)");
-        curlRight.addColorStop(1, "rgba(244, 236, 232, 0)");
-        ctx.fillStyle = curlRight;
-        ctx.fillRect(midX + 20 * u, 0, 90 * u, cssH);
-
-        drawPressedWitchSprig(ctx, 48 * u, cssH - 72 * u, 0.95 * u, false, 0.18);
-        drawPressedWitchSprig(ctx, cssW - 48 * u, 82 * u, 0.9 * u, true, 2.86);
-
-        const drawManuscriptHalf = (isRight) => {
-            const sign = isRight ? 1 : -1;
-            const outerX = isRight ? cssW - 26 * u : 26 * u;
-            const gutterStopX = midX + sign * 36 * u;
-            const fadeStartX = midX + sign * 116 * u;
-
-            const ruleGrad = ctx.createLinearGradient(gutterStopX, 0, fadeStartX, 0);
-            ruleGrad.addColorStop(0, "rgba(212, 174, 106, 0)");
-            ruleGrad.addColorStop(1, "rgba(212, 174, 106, 0.24)");
-
-            const innerRuleGrad = ctx.createLinearGradient(gutterStopX, 0, fadeStartX, 0);
-            innerRuleGrad.addColorStop(0, "rgba(212, 174, 106, 0)");
-            innerRuleGrad.addColorStop(1, "rgba(212, 174, 106, 0.10)");
-
-            const drawRuleSet = (inset, stroke, withFlourishes) => {
-                const scIn = inset * u;
-                const xO = outerX - sign * scIn;
-                const yTopO = 20.5 * u + scIn;
-                const yBotO = cssH - 26.5 * u - scIn;
-                const qX = isRight ? cssW * 0.76 : cssW * 0.24;
-                const hSpan = yBotO - yTopO;
-
-                ctx.strokeStyle = stroke;
-                ctx.lineWidth = Math.max(0.8, 1.0 * u);
-                ctx.beginPath();
-                ctx.moveTo(gutterStopX, yTopO + 7.5 * u);
-                ctx.bezierCurveTo(midX + sign * 68 * u, yTopO + 1.5 * u, qX, yTopO - 4.8 * u, xO, yTopO);
-                ctx.bezierCurveTo(
-                    xO + sign * 4.2 * u,
-                    yTopO + hSpan * 0.30,
-                    xO - sign * 2.2 * u,
-                    yTopO + hSpan * 0.72,
-                    xO,
-                    yBotO
-                );
-                ctx.bezierCurveTo(qX, yBotO + 4.4 * u, midX + sign * 68 * u, yBotO - 1.5 * u, gutterStopX, yBotO - 7.5 * u);
-                ctx.stroke();
-
-                if (withFlourishes) {
-                    const fx = xO - sign * 10 * u;
-                    ctx.beginPath();
-                    ctx.moveTo(xO - sign * 22 * u, yTopO + 0.5 * u);
-                    ctx.quadraticCurveTo(fx, yTopO + 2 * u, xO - sign * 2 * u, yTopO + 17 * u);
-                    ctx.moveTo(xO - sign * 22 * u, yBotO - 0.5 * u);
-                    ctx.quadraticCurveTo(fx, yBotO - 2 * u, xO - sign * 2 * u, yBotO - 17 * u);
-                    ctx.stroke();
-                }
-            };
-
-            drawRuleSet(0, ruleGrad, true);
-            drawRuleSet(4.5, innerRuleGrad, false);
-        };
-        drawManuscriptHalf(false);
-        drawManuscriptHalf(true);
-
-        const spineW = 24 * u;
-        const spineFold = ctx.createLinearGradient(midX - spineW, 0, midX + spineW, 0);
-        spineFold.addColorStop(0, "rgba(17, 12, 15, 0)");
-        spineFold.addColorStop(0.38, "rgba(17, 12, 15, 0.44)");
-        spineFold.addColorStop(0.48, "rgba(17, 12, 15, 0.78)");
-        spineFold.addColorStop(0.5, "rgba(17, 12, 15, 0.92)");
-        spineFold.addColorStop(0.52, "rgba(17, 12, 15, 0.78)");
-        spineFold.addColorStop(0.62, "rgba(17, 12, 15, 0.44)");
-        spineFold.addColorStop(1, "rgba(17, 12, 15, 0)");
-        ctx.fillStyle = spineFold;
-        ctx.fillRect(midX - spineW, 0, spineW * 2, cssH);
-
-        for (let i = 0; i < 5; i += 1) {
-            const sy = (0.16 + 0.17 * i) * cssH;
-            ctx.beginPath();
-            ctx.moveTo(midX - 6 * u, sy);
-            ctx.quadraticCurveTo(midX, sy - 2.2 * u, midX + 6 * u, sy);
-            ctx.quadraticCurveTo(midX, sy + 2.2 * u, midX - 6 * u, sy);
-            ctx.fillStyle = "rgba(17, 12, 15, 0.88)";
-            ctx.fill();
-
-            ctx.beginPath();
-            ctx.moveTo(midX - 4 * u, sy);
-            ctx.quadraticCurveTo(midX, sy - 0.8 * u, midX + 4 * u, sy + 0.1 * u);
-            ctx.strokeStyle = "rgba(212, 174, 106, 0.38)";
-            ctx.lineWidth = Math.max(0.7, 0.85 * u);
-            ctx.lineCap = "round";
-            ctx.stroke();
-        }
-
-        ctx.restore();
-
-        traceSpreadPath(ctx, 11.5 * u, cssW - 11.5 * u, 5.5 * u, cssH - 11.5 * u, 19.5 * u, cssH - 25.0 * u, midX, 1.8 * u, -1.3 * u, u);
-        ctx.strokeStyle = "rgba(212, 174, 106, 0.28)";
-        ctx.lineWidth = Math.max(0.7, 0.9 * u);
-        ctx.stroke();
-
-        ctx.restore();
-    }
-
-    let sharedGrainTile = null;
-    function getCompanionGrainPattern(ctx) {
-        if (!sharedGrainTile) {
-            const size = 96;
-            const tile = document.createElement("canvas");
-            tile.width = size;
-            tile.height = size;
-            const tctx = tile.getContext("2d");
-            if (!tctx) {
-                return null;
-            }
-            const img = tctx.createImageData(size, size);
-            const d = img.data;
-            let seed = 1337;
-            for (let i = 0; i < d.length; i += 4) {
-                seed = (seed * 1664525 + 1013904223) >>> 0;
-                const n = ((seed >>> 24) & 255) - 128;
-                const py = (i >> 2) / size | 0;
-                const laidLine = (py % 12 === 0) ? 5 : 0;
-                if (n > 0) {
-                    d[i] = 244;
-                    d[i + 1] = 236;
-                    d[i + 2] = 232;
-                    d[i + 3] = Math.min(16, Math.abs(n >> 3) + laidLine);
-                } else {
-                    d[i] = 15;
-                    d[i + 1] = 10;
-                    d[i + 2] = 13;
-                    d[i + 3] = Math.min(15, Math.abs(n >> 3));
-                }
-            }
-            tctx.putImageData(img, 0, 0);
-            sharedGrainTile = tile;
-        }
-        return ctx.createPattern(sharedGrainTile, "repeat");
-    }
-
-    function paintCompanionLeaf(canvas, cssW, cssH, dpr) {
-        const maxSide = Math.max(cssW, cssH, 1);
-        const effDpr = Math.min(dpr, 1.5, 4096 / maxSide);
-        const w = Math.max(1, Math.round(cssW * effDpr));
-        const h = Math.max(1, Math.round(cssH * effDpr));
-        if (canvas.width !== w || canvas.height !== h) {
-            canvas.width = w;
-            canvas.height = h;
-        }
-        const ctx = canvas.getContext("2d");
-        if (!ctx) {
-            return;
-        }
-        ctx.save();
-        ctx.setTransform(w / cssW, 0, 0, h / cssH, 0, 0);
-        ctx.clearRect(0, 0, cssW, cssH);
-
-        const compact = cssW < 560;
-        const padX = compact ? 5.5 : 8.5;
-        const padY = compact ? 5.5 : 8.0;
-        const r = Math.min(compact ? 14 : 20, cssW * 0.08, cssH * 0.08);
-        const bowH = compact ? 2.2 : 3.6;
-        const bowV = compact ? 1.8 : 2.8;
-
-        const traceLeaf = (ins) => {
-            const lx = padX + ins;
-            const rx = cssW - padX - ins;
-            const ty = padY + ins;
-            const by = cssH - padY - ins;
-            const mx = cssW * 0.5;
-            const my = cssH * 0.5;
-            const cr = Math.max(4, r - ins * 0.4);
-            ctx.beginPath();
-            ctx.moveTo(lx + cr, ty);
-            ctx.quadraticCurveTo(mx, ty - bowH, rx - cr, ty);
-            ctx.quadraticCurveTo(rx, ty, rx, ty + cr);
-            ctx.quadraticCurveTo(rx + bowV, my, rx, by - cr);
-            ctx.quadraticCurveTo(rx, by, rx - cr, by);
-            ctx.quadraticCurveTo(mx, by + bowH, lx + cr, by);
-            ctx.quadraticCurveTo(lx, by, lx, by - cr);
-            ctx.quadraticCurveTo(lx - bowV, my, lx, ty + cr);
-            ctx.quadraticCurveTo(lx, ty, lx + cr, ty);
-            ctx.closePath();
-        };
-
-        const fan = [
-            { ins: -3.2, fill: "#140E12", stroke: "rgba(212, 174, 106, 0.30)" },
-            { ins: -1.6, fill: "#20171D", stroke: "rgba(212, 174, 106, 0.42)" },
-        ];
-        for (let i = 0; i < fan.length; i += 1) {
-            const f = fan[i];
-            traceLeaf(f.ins);
-            ctx.fillStyle = f.fill;
-            ctx.fill();
-            ctx.strokeStyle = f.stroke;
-            ctx.lineWidth = 0.85;
-            ctx.stroke();
-        }
-
-        ctx.save();
-        traceLeaf(0);
-        ctx.clip();
-
-        const baseGrad = ctx.createLinearGradient(0, 0, cssW, 0);
-        baseGrad.addColorStop(0.0, "#150F13");
-        baseGrad.addColorStop(0.14, "#191317");
-        baseGrad.addColorStop(0.50, "#1F171C");
-        baseGrad.addColorStop(0.86, "#191317");
-        baseGrad.addColorStop(1.0, "#150F13");
-        ctx.fillStyle = baseGrad;
-        ctx.fillRect(0, 0, cssW, cssH);
-
-        const topGlow = ctx.createRadialGradient(cssW * 0.5, 0, 12, cssW * 0.5, 0, Math.min(cssW * 0.72, 540));
-        topGlow.addColorStop(0, "rgba(212, 174, 106, 0.048)");
-        topGlow.addColorStop(1, "rgba(212, 174, 106, 0)");
-        ctx.fillStyle = topGlow;
-        ctx.fillRect(0, 0, cssW, Math.min(cssH, 420));
-
-        const cornerGlow = ctx.createRadialGradient(cssW * 0.9, cssH * 0.92, 10, cssW * 0.9, cssH * 0.92, Math.min(cssW * 0.5, 360));
-        cornerGlow.addColorStop(0, "rgba(212, 174, 106, 0.028)");
-        cornerGlow.addColorStop(1, "rgba(212, 174, 106, 0)");
-        ctx.fillStyle = cornerGlow;
-        ctx.fillRect(0, 0, cssW, cssH);
-
-        const vVig = ctx.createLinearGradient(0, 0, 0, cssH);
-        vVig.addColorStop(0, "rgba(17, 12, 15, 0.24)");
-        vVig.addColorStop(0.04, "rgba(17, 12, 15, 0)");
-        vVig.addColorStop(0.96, "rgba(17, 12, 15, 0)");
-        vVig.addColorStop(1, "rgba(17, 12, 15, 0.36)");
-        ctx.fillStyle = vVig;
-        ctx.fillRect(0, 0, cssW, cssH);
-
-        const grain = getCompanionGrainPattern(ctx);
-        if (grain) {
-            ctx.fillStyle = grain;
-            ctx.fillRect(0, 0, cssW, cssH);
-        }
-
-        const sprigSc = compact ? 0.62 : 0.86;
-        if (cssH > 220) {
-            drawPressedWitchSprig(ctx, cssW - (compact ? 28 : 42), compact ? 54 : 68, sprigSc, true, 2.86);
-            drawPressedWitchSprig(ctx, compact ? 28 : 42, cssH - (compact ? 44 : 58), sprigSc, false, 0.18);
-        }
-
-        traceLeaf(compact ? 5.5 : 7.5);
-        ctx.strokeStyle = "rgba(212, 174, 106, 0.15)";
-        ctx.lineWidth = 0.85;
-        ctx.stroke();
-
-        const fl = compact ? 18 : 26;
-        const fi = compact ? 9.5 : 13.5;
-        ctx.strokeStyle = "rgba(212, 174, 106, 0.50)";
-        ctx.lineWidth = 1.05;
-        ctx.lineCap = "round";
-        const drawCorner = (cx, cy, sx, sy) => {
-            ctx.beginPath();
-            ctx.moveTo(cx + sx * fl, cy);
-            ctx.quadraticCurveTo(cx + sx * 3.5, cy + sy * 2.0, cx, cy + sy * fl);
-            ctx.moveTo(cx + sx * (fl * 0.54), cy + sy * 1.6);
-            ctx.quadraticCurveTo(cx + sx * (fl * 0.22), cy + sy * (fl * 0.28), cx + sx * 1.4, cy + sy * (fl * 0.56));
-            ctx.stroke();
-        };
-        drawCorner(fi, fi, 1, 1);
-        drawCorner(cssW - fi, fi, -1, 1);
-        drawCorner(fi, cssH - fi, 1, -1);
-        drawCorner(cssW - fi, cssH - fi, -1, -1);
-        ctx.restore();
-
-        traceLeaf(0);
-        ctx.strokeStyle = "rgba(212, 174, 106, 0.34)";
-        ctx.lineWidth = 1.0;
-        ctx.stroke();
-
-        ctx.restore();
-    }
-
-    function initCompanionLeaves() {
-        const panels = document.querySelectorAll("#parent-panel, #cm-panel");
-        for (let i = 0; i < panels.length; i += 1) {
-            const panel = panels[i];
-            const canvas = panel.querySelector(".folio-leaf-canvas");
-            if (!canvas) {
-                continue;
-            }
-            let lastW = 0;
-            let lastH = 0;
-            let pending = false;
-            const repaint = () => {
-                pending = false;
-                const rect = panel.getBoundingClientRect();
-                const cssW = Math.round(rect.width);
-                const cssH = Math.round(rect.height);
-                if (cssW < 8 || cssH < 8) {
-                    return;
-                }
-                if (cssW === lastW && cssH === lastH) {
-                    return;
-                }
-                lastW = cssW;
-                lastH = cssH;
-                const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-                paintCompanionLeaf(canvas, cssW, cssH, dpr);
-            };
-            const schedule = () => {
-                if (pending) return;
-                pending = true;
-                nextFrame(repaint);
-            };
-            if (typeof ResizeObserver === "function") {
-                const ro = new ResizeObserver(schedule);
-                ro.observe(panel);
-            } else {
-                window.addEventListener("resize", schedule, { passive: true });
-            }
-            if (typeof MutationObserver === "function") {
-                const mo = new MutationObserver(schedule);
-                mo.observe(panel, { attributes: true, attributeFilter: ["style", "class"] });
-            }
-            const forceRepaint = () => {
-                lastW = 0;
-                lastH = 0;
-                schedule();
-            };
-            rebakeCallbacks.push(forceRepaint);
-            if (document.fonts && document.fonts.ready) {
-                document.fonts.ready.then(forceRepaint);
-            }
-            schedule();
-        }
-    }
 
     function nowMs() {
         return window.performance && typeof window.performance.now === "function"
             ? window.performance.now()
             : Date.now();
+    }
+
+    function clamp(val, lo, hi) {
+        return val < lo ? lo : (val > hi ? hi : val);
+    }
+
+    function frac(x) {
+        return x - Math.floor(x);
+    }
+
+    function isLandscapePhoneViewport(w, h) {
+        return h <= 460 && w >= 600;
+    }
+
+    function isStackedViewport(w, h) {
+        return w < 960 && !isLandscapePhoneViewport(w, h);
+    }
+
+    function isDesktopSplitViewport(w, h) {
+        return w >= 960 || isLandscapePhoneViewport(w, h);
     }
 
     function nextFrame(cb) {
@@ -868,7 +391,7 @@ void main() {
         }
         return setTimeout(function () {
             cb(nowMs());
-        }, 16);
+        }, 33);
     }
 
     function replaceCanvasFor2D(canvas) {
@@ -887,10 +410,10 @@ void main() {
         return clone;
     }
 
-    function getWebGLContext(canvas, useAlpha) {
+    function getWebGLContext(canvas) {
         const opts = {
-            alpha: Boolean(useAlpha),
-            premultipliedAlpha: Boolean(useAlpha),
+            alpha: true,
+            premultipliedAlpha: true,
             antialias: false,
             depth: false,
             stencil: false,
@@ -911,9 +434,7 @@ void main() {
 
     function compileShader(gl, type, src) {
         const sh = gl.createShader(type);
-        if (!sh) {
-            return null;
-        }
+        if (!sh) return null;
         gl.shaderSource(sh, src);
         gl.compileShader(sh);
         if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
@@ -923,18 +444,27 @@ void main() {
         return sh;
     }
 
-    function createProgram(gl, vsSrc, fsSrc) {
+    function createProgram(gl, vsSrc, fsSrc, attribBindings) {
         const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
         const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
         if (!vs || !fs) {
+            if (vs) gl.deleteShader(vs);
+            if (fs) gl.deleteShader(fs);
             return null;
         }
         const prog = gl.createProgram();
         if (!prog) {
+            gl.deleteShader(vs);
+            gl.deleteShader(fs);
             return null;
         }
         gl.attachShader(prog, vs);
         gl.attachShader(prog, fs);
+        if (attribBindings) {
+            for (let i = 0; i < attribBindings.length; i += 1) {
+                gl.bindAttribLocation(prog, attribBindings[i][0], attribBindings[i][1]);
+            }
+        }
         gl.linkProgram(prog);
         gl.deleteShader(vs);
         gl.deleteShader(fs);
@@ -945,616 +475,1046 @@ void main() {
         return prog;
     }
 
-    function setupQuad(gl, prog) {
-        const buf = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-        const loc = gl.getAttribLocation(prog, "aPos");
-        gl.enableVertexAttribArray(loc);
-        gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-    }
-
-    function resizeCanvas(canvas, gl, maxDpr) {
-        const rect = canvas.getBoundingClientRect();
-        if (rect.width < 2 || rect.height < 2) {
-            return null;
-        }
-        const dpr = Math.min(window.devicePixelRatio || 1, maxDpr || 1.25);
-        const w = Math.max(1, Math.round(rect.width * dpr));
-        const h = Math.max(1, Math.round(rect.height * dpr));
-        const changed = canvas.width !== w || canvas.height !== h;
-        if (changed) {
-            canvas.width = w;
-            canvas.height = h;
-        }
-        if (gl) {
-            gl.viewport(0, 0, w, h);
-        }
-        return { cssW: rect.width, cssH: rect.height, dpr, changed };
-    }
-
-    function readLiveAccent() {
-        const badge = document.getElementById("gm-wisdom-badge");
-        const glBody = document.getElementById("gl-overview-body");
-        if (glBody && !glBody.hidden) {
-            return [0.831, 0.682, 0.416];
-        }
-        if (badge) {
-            if (badge.classList.contains("is-darley")) {
-                return [0.769, 0.212, 0.227];
-            }
-            if (badge.classList.contains("is-godolphin")) {
-                return [0.306, 0.557, 0.769];
-            }
-        }
-        return [0.831, 0.682, 0.416];
-    }
-
-    function createMotes(count) {
-        const motes = [];
-        for (let i = 0; i < count; i += 1) {
-            const z = 0.25 + ((i * 73) % 100) / 100 * 0.75;
-            motes.push({
-                x: 0.04 + ((i * 0.6180339887) % 1) * 0.92,
-                y: 0.05 + ((i * 0.3819660113 + 0.17) % 1) * 0.90,
-                vx: 0,
-                vy: -(0.007 + z * 0.011),
-                z,
-                size: 0.7 + z * 1.0,
-                phase: i * 1.37,
-                swayAmp: 0.0032 + (i % 5) * 0.0011,
-                swayFreq: 0.45 + (i % 7) * 0.11,
-            });
-        }
-        return motes;
-    }
-
-    function initBookCanvas2DFallback(book, canvas, staticCanvas, state, reducedMotion) {
-        const ctx = canvas.getContext("2d");
-        if (!ctx) {
-            canvas.style.display = "none";
-            return;
-        }
-        const isLoginBook = Boolean(book && book.id === "login-book");
-        let lastDraw = 0;
-        let lastSingle = null;
-        let forceRebake2d = false;
-
-        function draw(now) {
-            const dims = !document.hidden ? resizeCanvas(canvas, null, 1.25) : null;
-            if (dims) {
-                const isActive = state.flareActive || (now - state.lastMoveAt) < 900;
-                if (forceRebake2d || reducedMotion || isActive || (now - lastDraw) >= 42) {
-                    lastDraw = now;
-                    const single = window.innerWidth <= 960;
-                    if (forceRebake2d || dims.changed || single !== lastSingle) {
-                        forceRebake2d = false;
-                        lastSingle = single;
-                        paintSculptedGrimoireBase(staticCanvas, dims.cssW, dims.cssH, dims.dpr, single, isLoginBook);
-                    }
-                    const w = canvas.width;
-                    const h = canvas.height;
-                    ctx.clearRect(0, 0, w, h);
-                    ctx.drawImage(staticCanvas, 0, 0, w, h);
-                }
-            }
-            if (!reducedMotion) {
-                nextFrame(draw);
-            }
-        }
-        rebakeCallbacks.push(() => {
-            forceRebake2d = true;
-            draw(nowMs());
-        });
-        if (typeof ResizeObserver === "function") {
-            const ro = new ResizeObserver(() => {
-                if (reducedMotion) {
-                    draw(nowMs());
-                }
-            });
-            ro.observe(canvas);
-        } else {
-            window.addEventListener("resize", () => {
-                if (reducedMotion) {
-                    draw(nowMs());
-                }
-            }, { passive: true });
-        }
-        draw(nowMs());
-        if (!reducedMotion) {
-            nextFrame(draw);
-        }
-    }
-
-    function initBookAtmosphereFx(book, fxCanvas, reducedMotion) {
-        if (!fxCanvas) {
-            return;
-        }
-        if (reducedMotion) {
-            fxCanvas.style.display = "none";
-            return;
-        }
-        const ctx = fxCanvas.getContext("2d");
-        if (!ctx) {
-            fxCanvas.style.display = "none";
-            return;
-        }
-        fxCanvas.style.display = "block";
-        const isLogin = Boolean(book && book.id === "login-book");
-        const motes = createMotes(isLogin ? 22 : 14);
-        const start = nowMs();
-        let lastDraw = 0;
-
-        function draw(now) {
-            if (!document.hidden && (now - lastDraw) >= 42) {
-                const dims = resizeCanvas(fxCanvas, null, 1.25);
-                if (dims) {
-                    lastDraw = now;
-                    const w = fxCanvas.width;
-                    const h = fxCanvas.height;
-                    const dpr = dims.dpr;
-                    const t = (now - start) * 0.001;
-                    ctx.clearRect(0, 0, w, h);
-
-                    for (let i = 0; i < motes.length; i += 1) {
-                        const m = motes[i];
-                        const nx = (m.x + Math.sin(t * m.swayFreq + m.phase) * m.swayAmp + 1) % 1;
-                        const ny = ((m.y + t * m.vy) % 1 + 1) % 1;
-
-                        let edgeBias = 1.0;
-                        if (!isLogin) {
-                            const dx = Math.abs(nx - 0.5) * 2.0;
-                            const dy = Math.abs(ny - 0.5) * 2.0;
-                            const marginDist = Math.max(dx, dy);
-                            edgeBias = marginDist > 0.72 ? 1.0 : 0.24;
-                        } else if (nx > 0.52) {
-                            edgeBias = 0.35;
-                        }
-
-                        const twinkle = 0.28 + 0.72 * Math.pow(0.5 + 0.5 * Math.sin(t * (1.2 + m.z * 1.6) + m.phase), 1.6);
-                        const alpha = (isLogin ? 0.44 : 0.28) * twinkle * edgeBias * (0.45 + 0.55 * m.z);
-                        if (alpha < 0.015) {
-                            continue;
-                        }
-                        const px = nx * w;
-                        const py = ny * h;
-                        const r = Math.max(0.9, m.size * (isLogin ? 1.25 : 0.95) * dpr);
-                        const rgb = "232, 198, 130";
-
-                        const g = ctx.createRadialGradient(px, py, 0, px, py, r * 3.4);
-                        g.addColorStop(0, `rgba(${rgb}, ${alpha.toFixed(3)})`);
-                        g.addColorStop(0.35, `rgba(${rgb}, ${(alpha * 0.42).toFixed(3)})`);
-                        g.addColorStop(1, `rgba(${rgb}, 0)`);
-                        ctx.fillStyle = g;
-                        ctx.beginPath();
-                        ctx.arc(px, py, r * 3.4, 0, Math.PI * 2);
-                        ctx.fill();
-                    }
-                }
-            }
-            nextFrame(draw);
-        }
-        nextFrame(draw);
-    }
-
-    function attachBookShader(book, canvas, fxCanvas, reducedMotion) {
-        if (!book || !canvas) {
-            return;
-        }
-
-        const staticCanvas = document.createElement("canvas");
-        const state = {
-            targetX: 0.5,
-            targetY: 0.5,
-            mouseX: 0.5,
-            mouseY: 0.5,
-            targetActive: 0.0,
-            active: 0.0,
-            velX: 0,
-            velY: 0,
-            lastMoveAt: 0,
-            flareX: 0.5,
-            flareY: 0.5,
-            flareStart: 0,
-            flareActive: false,
-            sparks: [],
-        };
-
-        initBookAtmosphereFx(book, fxCanvas, reducedMotion);
-
-        if (!reducedMotion) {
-            book.addEventListener("pointermove", (ev) => {
-                const rect = book.getBoundingClientRect();
-                if (rect.width < 8 || rect.height < 8) {
-                    return;
-                }
-                state.targetX = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-                state.targetY = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
-                state.targetActive = 1.0;
-                state.lastMoveAt = nowMs();
-            }, { passive: true });
-            book.addEventListener("pointerleave", () => {
-                state.targetActive = 0.0;
-            }, { passive: true });
-        }
-
-        const gl = getWebGLContext(canvas, true);
-        if (!gl) {
-            initBookCanvas2DFallback(book, canvas, staticCanvas, state, reducedMotion);
-            return;
-        }
-
-        let prog = null;
-        let locs = null;
-        let bookTex = null;
-        let contextLost = false;
-        let lastSingle = null;
-        let lastBakedW = 0;
-        let lastBakedH = 0;
-        let forceRebake = false;
-
-        function setupGL() {
-            prog = createProgram(gl, VS_SRC, BOOK_FS_SRC);
-            if (!prog) {
-                return false;
-            }
-            gl.useProgram(prog);
-            setupQuad(gl, prog);
-            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-            gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-            bookTex = gl.createTexture();
-            if (!bookTex) {
-                return false;
-            }
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, bookTex);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-
-            locs = {
-                uBookTex: gl.getUniformLocation(prog, "uBookTex"),
-                uCssSize: gl.getUniformLocation(prog, "uCssSize"),
-                uTime: gl.getUniformLocation(prog, "uTime"),
-                uMouse: gl.getUniformLocation(prog, "uMouse"),
-                uMouseActive: gl.getUniformLocation(prog, "uMouseActive"),
-                uSingle: gl.getUniformLocation(prog, "uSinglePage"),
-                uAccent: gl.getUniformLocation(prog, "uAccent"),
-                uFlarePos: gl.getUniformLocation(prog, "uFlarePos"),
-                uFlare: gl.getUniformLocation(prog, "uFlare"),
-            };
-            gl.uniform1i(locs.uBookTex, 0);
-            lastBakedW = 0;
-            lastBakedH = 0;
-            return true;
-        }
-
-        if (!setupGL()) {
-            const fallbackCanvas = replaceCanvasFor2D(canvas);
-            initBookCanvas2DFallback(book, fallbackCanvas, staticCanvas, state, reducedMotion);
-            return;
-        }
-
-        canvas.addEventListener("webglcontextlost", (ev) => {
-            ev.preventDefault();
-            contextLost = true;
-        }, false);
-        canvas.addEventListener("webglcontextrestored", () => {
-            contextLost = false;
-            setupGL();
-        }, false);
-
-        const isLoginBook = Boolean(book && book.id === "login-book");
-        const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048;
-        const start = nowMs();
-        let lastDraw = 0;
-        let rafPending = false;
-
-        function draw(now, force) {
-            const dims = !contextLost && !document.hidden ? resizeCanvas(canvas, gl, 1.25) : null;
-            if (!dims) {
-                return;
-            }
-            const single = window.innerWidth <= 960;
-            const needsBake = forceRebake || dims.cssW !== lastBakedW || dims.cssH !== lastBakedH || single !== lastSingle;
-            if (!force && !needsBake && !state.flareActive && (now - lastDraw) < 38) {
-                return;
-            }
-            lastDraw = now;
-            if (needsBake) {
-                forceRebake = false;
-                lastBakedW = dims.cssW;
-                lastBakedH = dims.cssH;
-                lastSingle = single;
-                const maxSide = Math.max(dims.cssW, dims.cssH, 1);
-                const bakeDpr = Math.min(dims.dpr, 1.5, maxTex / maxSide);
-                paintSculptedGrimoireBase(staticCanvas, dims.cssW, dims.cssH, bakeDpr, single, isLoginBook);
-                gl.activeTexture(gl.TEXTURE0);
-                gl.bindTexture(gl.TEXTURE_2D, bookTex);
-                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, staticCanvas);
-            }
-            state.mouseX += (state.targetX - state.mouseX) * 0.12;
-            state.mouseY += (state.targetY - state.mouseY) * 0.12;
-            state.active += (state.targetActive - state.active) * 0.08;
-            let flareVal = 0.0;
-            if (state.flareActive) {
-                const elapsed = (now - state.flareStart) * 0.001;
-                if (elapsed >= 1.05) {
-                    state.flareActive = false;
-                } else {
-                    flareVal = Math.max(0, 1.0 - elapsed / 1.05);
-                }
-            }
-            const acc = readLiveAccent();
-            gl.uniform2f(locs.uCssSize, dims.cssW, dims.cssH);
-            gl.uniform1f(locs.uTime, (now - start) * 0.001);
-            gl.uniform2f(locs.uMouse, state.mouseX, state.mouseY);
-            gl.uniform1f(locs.uMouseActive, state.active);
-            gl.uniform1f(locs.uSingle, single ? 1.0 : 0.0);
-            gl.uniform3f(locs.uAccent, acc[0], acc[1], acc[2]);
-            gl.uniform2f(locs.uFlarePos, state.flareX, state.flareY);
-            gl.uniform1f(locs.uFlare, flareVal);
-            gl.clearColor(0, 0, 0, 0);
-            gl.clear(gl.COLOR_BUFFER_BIT);
-            gl.drawArrays(gl.TRIANGLES, 0, 3);
-        }
-
-        function scheduleDraw() {
-            if (rafPending) return;
-            rafPending = true;
-            nextFrame((now) => {
-                rafPending = false;
-                draw(now, true);
-            });
-        }
-
-        function tick(now) {
-            draw(now, false);
-            if (!reducedMotion) {
-                nextFrame(tick);
-            }
-        }
-
-        rebakeCallbacks.push(() => {
-            forceRebake = true;
-            scheduleDraw();
-        });
-        flareTargets.push((nx, ny) => {
-            state.flareX = typeof nx === "number" ? nx : 0.5;
-            state.flareY = typeof ny === "number" ? ny : 0.45;
-            state.flareStart = nowMs();
-            state.flareActive = true;
-            scheduleDraw();
-        });
-
-        if (document.fonts && document.fonts.ready) {
-            document.fonts.ready.then(() => {
-                forceRebake = true;
-                scheduleDraw();
-            });
-        }
-
-        if (typeof ResizeObserver === "function") {
-            const ro = new ResizeObserver(() => scheduleDraw());
-            ro.observe(canvas);
-        } else {
-            window.addEventListener("resize", () => scheduleDraw(), { passive: true });
-        }
-        document.addEventListener("visibilitychange", () => {
-            if (!document.hidden) scheduleDraw();
-        });
-        canvas.addEventListener("webglcontextrestored", () => scheduleDraw(), false);
-        scheduleDraw();
-        if (!reducedMotion) {
-            nextFrame(tick);
-        }
-    }
-
-    function initBookShader(reducedMotion) {
-        const spreads = [
-            ["dashboard-book", "book-shader-canvas", "book-fx-canvas"],
-            ["login-book", "login-shader-canvas", "login-fx-canvas"],
+    function buildParticleGeometry() {
+        const data = new Float32Array(PARTICLE_COUNT * VERTS_PER_QUAD * FLOATS_PER_VERT);
+        const corners = [
+            [-1, -1], [1, -1], [1, 1],
+            [-1, -1], [1, 1], [-1, 1],
         ];
-        for (let i = 0; i < spreads.length; i += 1) {
-            const ids = spreads[i];
-            attachBookShader(
-                document.getElementById(ids[0]),
-                document.getElementById(ids[1]),
-                document.getElementById(ids[2]),
-                reducedMotion
-            );
+        const surgeCount = PARTICLE_COUNT - IDLE_EMBER_COUNT;
+        let ptr = 0;
+        for (let i = 0; i < PARTICLE_COUNT; i += 1) {
+            const isSurge = i >= IDLE_EMBER_COUNT;
+            const tier = isSurge ? 1 : 0;
+            let xBase;
+            if (!isSurge) {
+                const u = frac((i + 0.5) / IDLE_EMBER_COUNT + frac(i * 0.6180339887) * 0.08);
+                xBase = 0.56 + u * 0.38;
+            } else {
+                const slot = i - IDLE_EMBER_COUNT;
+                const u = frac((slot + 0.35) / surgeCount + frac(i * 0.6180339887) * 0.07);
+                xBase = 0.50 + u * 0.46;
+            }
+            const phase = frac(i * 0.3819660113 + tier * 0.193);
+            const randA = frac(Math.sin(i * 12.9898 + 78.233) * 43758.5453);
+            const randB = frac(Math.sin(i * 93.9898 + 17.131) * 24634.6345);
+
+            for (let c = 0; c < VERTS_PER_QUAD; c += 1) {
+                data[ptr++] = corners[c][0];
+                data[ptr++] = corners[c][1];
+                data[ptr++] = xBase;
+                data[ptr++] = phase;
+                data[ptr++] = randA;
+                data[ptr++] = randB;
+                data[ptr++] = tier;
+                data[ptr++] = i;
+            }
         }
+        return data;
     }
 
-    function measureLoadingStage(canvas, dpr) {
-        const cRect = canvas.getBoundingClientRect();
-        const stage = document.getElementById("loading-magic-stage");
-        if (stage && cRect.width > 1 && cRect.height > 1) {
-            const sRect = stage.getBoundingClientRect();
-            if (sRect.width > 1 && sRect.height > 1) {
+    const PARTICLE_VERT_DATA = buildParticleGeometry();
+
+    const GODDESS_COLORS = {
+        darley: [0.90, 0.28, 0.32],
+        godolphin: [0.34, 0.64, 0.92],
+        byerley: [0.94, 0.74, 0.35],
+    };
+
+    let wisdomBadgeEl = null;
+    let utilDailiesEl = null;
+
+    function getWisdomBadge() {
+        if (!wisdomBadgeEl || !wisdomBadgeEl.isConnected) {
+            wisdomBadgeEl = document.getElementById("gm-wisdom-badge");
+        }
+        return wisdomBadgeEl;
+    }
+
+    function getUtilDailiesEl() {
+        if (!utilDailiesEl || !utilDailiesEl.isConnected) {
+            utilDailiesEl = document.getElementById("utilities-left-dailies");
+        }
+        return utilDailiesEl;
+    }
+
+    function readLiveProfile(stageKind, host) {
+        const body = document.body;
+        const ds = body ? body.dataset : null;
+        const view = ds && ds.view ? ds.view : "gm";
+        const mode = ds && ds.mode ? ds.mode : "";
+        const running = Boolean(ds && ds.running === "1");
+
+        if (stageKind === "loading") {
+            return {
+                accent: [0.95, 0.64, 0.30],
+                forgeGain: 0.0,
+                emberGain: 0.0,
+                activeCount: 0,
+                grainGain: 0.006,
+                grainAttenMode: 0.0,
+                forgeCenter: [0.50, 0.56],
+                faceShield: [0.50, 0.56, 0.22, 0.22],
+                running: false,
+                goddessMix: 0.0,
+                allowFlare: false,
+            };
+        }
+
+        if (stageKind === "login") {
+            return {
+                accent: [0.85, 0.26, 0.36],
+                forgeGain: 0.0,
+                emberGain: 0.0,
+                activeCount: 0,
+                grainGain: 0.006,
+                grainAttenMode: -1.0,
+                forgeCenter: [0.26, 0.52],
+                faceShield: [0.25, 0.44, 0.15, 0.22],
+                running: false,
+                goddessMix: 0.0,
+                allowFlare: false,
+            };
+        }
+
+        if (stageKind === "utilities") {
+            const dailiesPane = getUtilDailiesEl();
+            const isDailies = Boolean(
+                (host && host.dataset && host.dataset.utilFolio === "dailies")
+                || (dailiesPane && !dailiesPane.hidden)
+            );
+            if (isDailies) {
                 return {
-                    ux: (sRect.left + sRect.width * 0.5 - cRect.left) / cRect.width,
-                    uy: (sRect.top + sRect.height * 0.5 - cRect.top) / cRect.height,
-                    radius: Math.max(12, Math.min(sRect.width, sRect.height) * 0.5 * dpr),
+                    accent: [0.88, 0.31, 0.44],
+                    forgeGain: 0.0,
+                    emberGain: 0.0,
+                    activeCount: 0,
+                    grainGain: 0.006,
+                    grainAttenMode: 0.0,
+                    forgeCenter: [0.72, 0.56],
+                    faceShield: [0.66, 0.42, 0.14, 0.18],
+                    running: false,
+                    goddessMix: 0.0,
+                    allowFlare: false,
                 };
             }
+            return {
+                accent: [0.88, 0.31, 0.44],
+                forgeGain: 0.0,
+                emberGain: 0.26,
+                activeCount: 6,
+                grainGain: 0.006,
+                grainAttenMode: 1.0,
+                forgeCenter: [0.72, 0.56],
+                faceShield: [0.68, 0.38, 0.14, 0.18],
+                running: false,
+                goddessMix: 0.0,
+                allowFlare: false,
+            };
         }
-        const cw = Math.max(1, cRect.width * dpr);
-        const ch = Math.max(1, cRect.height * dpr);
+
+        if (mode === "parent_farmer") {
+            return {
+                accent: [0.92, 0.66, 0.32],
+                forgeGain: 0.0,
+                emberGain: 0.0,
+                activeCount: 0,
+                grainGain: 0.006,
+                grainAttenMode: 1.0,
+                forgeCenter: [0.72, 0.56],
+                faceShield: [0.66, 0.42, 0.14, 0.18],
+                running: false,
+                goddessMix: 0.0,
+                allowFlare: false,
+            };
+        }
+
+        if (view === "gl") {
+            return {
+                accent: running ? [0.98, 0.72, 0.34] : [0.92, 0.58, 0.30],
+                forgeGain: running ? 1.0 : 0.0,
+                emberGain: running ? 1.18 : 0.28,
+                activeCount: running ? PARTICLE_COUNT : IDLE_EMBER_COUNT,
+                grainGain: running ? 0.014 : 0.006,
+                grainAttenMode: 1.0,
+                forgeCenter: [0.72, 0.56],
+                faceShield: [0.66, 0.40, 0.13, 0.16],
+                running: running,
+                goddessMix: 0.0,
+                allowFlare: running,
+            };
+        }
+
+        let accent = running ? [0.98, 0.72, 0.32] : [0.88, 0.35, 0.31];
+        let goddessActive = 0.0;
+        const hoverGoddess = ds && ds.goddessHover ? ds.goddessHover : "";
+        if (hoverGoddess && GODDESS_COLORS[hoverGoddess]) {
+            accent = GODDESS_COLORS[hoverGoddess];
+            goddessActive = 0.85;
+        } else {
+            const badge = getWisdomBadge();
+            if (badge && badge.classList) {
+                if (badge.classList.contains("is-darley")) {
+                    accent = GODDESS_COLORS.darley;
+                    goddessActive = 0.75;
+                } else if (badge.classList.contains("is-godolphin")) {
+                    accent = GODDESS_COLORS.godolphin;
+                    goddessActive = 0.75;
+                } else if (badge.classList.contains("is-byerley")) {
+                    accent = GODDESS_COLORS.byerley;
+                    goddessActive = 0.75;
+                }
+            }
+        }
+
+        const isTraineeArt = Boolean(host && host.dataset && host.dataset.artMode === "trainee");
         return {
-            ux: 0.5,
-            uy: 0.435,
-            radius: Math.max(12, Math.min(cw, ch) * 0.22),
+            accent: accent,
+            forgeGain: running ? 1.0 : 0.0,
+            emberGain: running ? 1.18 : 0.30,
+            activeCount: running ? PARTICLE_COUNT : IDLE_EMBER_COUNT,
+            grainGain: running ? 0.014 : 0.006,
+            grainAttenMode: 1.0,
+            forgeCenter: [0.72, 0.56],
+            faceShield: isTraineeArt ? [0.64, 0.40, 0.15, 0.18] : [0.66, 0.42, 0.125, 0.155],
+            running: running,
+            goddessMix: goddessActive,
+            allowFlare: running,
         };
     }
 
-    function runLoadingCanvas2D(screen, canvas, mouse, reducedMotion, cleanup) {
-        const ctx = canvas.getContext("2d");
-        if (!ctx) {
-            canvas.style.display = "none";
-            cleanup(null);
-            return;
+    const stages = [];
+    const parallax = {
+        x: 0,
+        y: 0,
+        targetX: 0,
+        targetY: 0,
+        lastCssX: 0,
+        lastCssY: 0,
+        winW: window.innerWidth || 1440,
+        winH: window.innerHeight || 900,
+    };
+    let reducedMotion = false;
+    let rafActive = false;
+    let masterLastTick = 0;
+
+    function computeBackingSize(cssW, cssH) {
+        const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+        let w = Math.round(cssW * dpr);
+        let h = Math.round(cssH * dpr);
+        if (w > 1600) {
+            const s = 1600 / w;
+            w = 1600;
+            h = Math.round(h * s);
         }
-        const motes = createMotes(26);
-        const start2d = nowMs();
-        let lastDraw2d = 0;
-
-        function draw2d(now) {
-            if (screen.classList.contains("hidden") || screen.style.display === "none") {
-                cleanup(null);
-                return;
-            }
-            if (!reducedMotion && (now - lastDraw2d) < 34) {
-                nextFrame(draw2d);
-                return;
-            }
-            lastDraw2d = now;
-            const dims = resizeCanvas(canvas, null, 1.25);
-            if (!document.hidden && dims) {
-                const w = canvas.width;
-                const h = canvas.height;
-                const dpr = dims.dpr;
-                mouse.x += (mouse.tx - mouse.x) * 0.08;
-                mouse.y += (mouse.ty - mouse.y) * 0.08;
-
-                ctx.fillStyle = "#110C0F";
-                ctx.fillRect(0, 0, w, h);
-
-                const t = (now - start2d) * 0.001;
-                const stage = measureLoadingStage(canvas, dpr);
-                const cx = stage.ux * w;
-                const cy = stage.uy * h;
-                const rOuter = stage.radius * 2.6;
-                const breath = 0.88 + 0.12 * Math.sin(t * 1.45);
-
-                const plum = ctx.createRadialGradient(cx, cy, 0, cx, cy, rOuter);
-                plum.addColorStop(0, "rgba(43, 31, 39, 0.48)");
-                plum.addColorStop(0.5, "rgba(24, 18, 22, 0.22)");
-                plum.addColorStop(1, "rgba(17, 12, 15, 0)");
-                ctx.fillStyle = plum;
-                ctx.fillRect(0, 0, w, h);
-
-                const rGold = stage.radius * 1.5;
-                const gold = ctx.createRadialGradient(cx, cy, 0, cx, cy, rGold);
-                gold.addColorStop(0, `rgba(212, 174, 106, ${(0.18 * breath).toFixed(3)})`);
-                gold.addColorStop(0.4, `rgba(212, 174, 106, ${(0.09 * breath).toFixed(3)})`);
-                gold.addColorStop(1, "rgba(212, 174, 106, 0)");
-                ctx.fillStyle = gold;
-                ctx.fillRect(0, 0, w, h);
-
-                for (let i = 0; i < motes.length; i += 1) {
-                    const m = motes[i];
-                    const mx = ((m.x + t * 0.006 * m.z) % 1) * w;
-                    const my = (((m.y - t * 0.012 * m.z) % 1 + 1) % 1) * h;
-                    const d = Math.sqrt((mx - cx) * (mx - cx) + (my - cy) * (my - cy)) / Math.max(rOuter, 1);
-                    if (d < 0.95) {
-                        const tw = 0.35 + 0.65 * Math.sin(t * (1.8 + m.z * 2.4) + m.phase);
-                        const alpha = Math.max(0, (1 - d) * 0.42 * tw);
-                        const sz = Math.max(0.8, m.size * 0.55 * dpr);
-                        ctx.fillStyle = `rgba(245, 221, 164, ${alpha.toFixed(3)})`;
-                        ctx.beginPath();
-                        ctx.arc(mx, my, sz, 0, Math.PI * 2);
-                        ctx.fill();
-                    }
-                }
-            }
-            if (!reducedMotion) {
-                nextFrame(draw2d);
-            }
+        if (h > 1200) {
+            const s = 1200 / h;
+            h = 1200;
+            w = Math.round(w * s);
         }
-        draw2d(start2d);
+        return {
+            w: Math.max(1, w),
+            h: Math.max(1, h),
+        };
     }
 
-    function initLoadingShader(reducedMotion) {
-        const screen = document.getElementById("loading-screen");
-        const canvas = document.getElementById("loading-shader-canvas");
-        if (!screen || !canvas || screen.classList.contains("hidden")) {
-            return;
+    function isStageDomVisible(stage) {
+        if (stage.disposed || stage.failed) return false;
+        const host = stage.host;
+        if (!host || host.hidden || host.style.display === "none") return false;
+        if (stage.opts.hideWhenDone && host.classList.contains("hidden")) return false;
+        const viewEl = stage.viewEl;
+        if (viewEl) {
+            if (viewEl.hidden || viewEl.style.display === "none") return false;
+            if (stage.opts.requireActiveClass && !viewEl.classList.contains("active")) return false;
         }
-        const mouse = { tx: 0.5, ty: 0.5, x: 0.5, y: 0.5 };
-        let cleanedUp = false;
-        function cleanup(webgl) {
-            if (cleanedUp) {
-                return;
-            }
-            cleanedUp = true;
-            if (webgl && typeof webgl.getExtension === "function") {
-                const ext = webgl.getExtension("WEBGL_lose_context");
+        const coverEl = stage.coverEl;
+        if (coverEl && (coverEl.hidden || coverEl.style.display === "none")) return false;
+        return stage.inViewport && stage.cssW >= 2 && stage.cssH >= 2;
+    }
+
+    function disposeStage(stage) {
+        if (stage.disposed) return;
+        stage.disposed = true;
+        if (stage.bgCanvas) {
+            stage.bgCanvas.style.display = "none";
+        }
+        if (stage.gl && typeof stage.gl.getExtension === "function") {
+            try {
+                const ext = stage.gl.getExtension("WEBGL_lose_context");
                 if (ext && typeof ext.loseContext === "function") {
                     ext.loseContext();
                 }
+            } catch (_e) {
             }
         }
+        stage.gl = null;
+        if (stage.ro) {
+            try {
+                stage.ro.disconnect();
+            } catch (_e) {
+            }
+            stage.ro = null;
+        }
+        if (stage.io) {
+            try {
+                stage.io.disconnect();
+            } catch (_e) {
+            }
+            stage.io = null;
+        }
+        if (stage.mo) {
+            try {
+                stage.mo.disconnect();
+            } catch (_e) {
+            }
+            stage.mo = null;
+        }
+    }
 
-        const gl = getWebGLContext(canvas, true);
+    function initStageGL(stage) {
+        if (stage.gl || stage.failed || stage.disposed) return Boolean(stage.gl);
+        const gl = getWebGLContext(stage.bgCanvas);
         if (!gl) {
-            runLoadingCanvas2D(screen, canvas, mouse, reducedMotion, cleanup);
-            return;
+            stage.failed = true;
+            const c2 = replaceCanvasFor2D(stage.bgCanvas);
+            if (c2) {
+                stage.bgCanvas = c2;
+                c2.style.display = "none";
+            }
+            return false;
         }
 
-        const prog = createProgram(gl, VS_SRC, LOADING_FS_SRC);
-        if (!prog) {
+        const progBg = createProgram(gl, BG_VS_SRC, BG_FS_SRC, [
+            [0, "aPos"],
+        ]);
+        const progPt = createProgram(gl, PT_VS_SRC, PT_FS_SRC, [
+            [0, "aCorner"],
+            [1, "aSeed"],
+            [2, "aTier"],
+        ]);
+        if (!progBg || !progPt) {
+            if (progBg) gl.deleteProgram(progBg);
+            if (progPt) gl.deleteProgram(progPt);
             if (typeof gl.getExtension === "function") {
-                const ext = gl.getExtension("WEBGL_lose_context");
-                if (ext && typeof ext.loseContext === "function") {
-                    ext.loseContext();
+                try {
+                    const ext = gl.getExtension("WEBGL_lose_context");
+                    if (ext && typeof ext.loseContext === "function") {
+                        ext.loseContext();
+                    }
+                } catch (_e) {
                 }
             }
-            const fallbackCanvas = replaceCanvasFor2D(canvas);
-            runLoadingCanvas2D(screen, fallbackCanvas, mouse, reducedMotion, cleanup);
+            stage.failed = true;
+            const c2 = replaceCanvasFor2D(stage.bgCanvas);
+            if (c2) {
+                stage.bgCanvas = c2;
+                c2.style.display = "none";
+            }
+            return false;
+        }
+
+        const bgBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, bgBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+
+        const ptBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, ptBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, PARTICLE_VERT_DATA, gl.STATIC_DRAW);
+
+        gl.clearColor(0.0, 0.0, 0.0, 0.0);
+
+        stage.gl = gl;
+        stage.progBg = progBg;
+        stage.progPt = progPt;
+        stage.bgBuf = bgBuf;
+        stage.ptBuf = ptBuf;
+        stage.bgLocs = {
+            uAspect: gl.getUniformLocation(progBg, "uAspect"),
+            uBreath: gl.getUniformLocation(progBg, "uBreath"),
+            uTime: gl.getUniformLocation(progBg, "uTime"),
+            uGrainOffset: gl.getUniformLocation(progBg, "uGrainOffset"),
+            uAccent: gl.getUniformLocation(progBg, "uAccent"),
+            uAnchor: gl.getUniformLocation(progBg, "uAnchor"),
+            uForgeGain: gl.getUniformLocation(progBg, "uForgeGain"),
+            uGoddessMix: gl.getUniformLocation(progBg, "uGoddessMix"),
+            uGrainGain: gl.getUniformLocation(progBg, "uGrainGain"),
+            uGrainAttenMode: gl.getUniformLocation(progBg, "uGrainAttenMode"),
+            uIgnitionEnv: gl.getUniformLocation(progBg, "uIgnitionEnv"),
+            uIgnitionEase: gl.getUniformLocation(progBg, "uIgnitionEase"),
+            uParallax: gl.getUniformLocation(progBg, "uParallax"),
+            uFaceShield: gl.getUniformLocation(progBg, "uFaceShield"),
+            uHudShield: gl.getUniformLocation(progBg, "uHudShield"),
+            uHudShieldRight: gl.getUniformLocation(progBg, "uHudShieldRight"),
+            uLogShield: gl.getUniformLocation(progBg, "uLogShield"),
+        };
+        stage.ptLocs = {
+            uCssSize: gl.getUniformLocation(progPt, "uCssSize"),
+            uSimTime: gl.getUniformLocation(progPt, "uSimTime"),
+            uRunning: gl.getUniformLocation(progPt, "uRunning"),
+            uEmberGain: gl.getUniformLocation(progPt, "uEmberGain"),
+            uFaceShield: gl.getUniformLocation(progPt, "uFaceShield"),
+            uHudShield: gl.getUniformLocation(progPt, "uHudShield"),
+            uHudShieldRight: gl.getUniformLocation(progPt, "uHudShieldRight"),
+            uLogShield: gl.getUniformLocation(progPt, "uLogShield"),
+            uHemiClip: gl.getUniformLocation(progPt, "uHemiClip"),
+            uParallax: gl.getUniformLocation(progPt, "uParallax"),
+            uStacked: gl.getUniformLocation(progPt, "uStacked"),
+            uAccent: gl.getUniformLocation(progPt, "uAccent"),
+        };
+
+        stage.bgCanvas.addEventListener("webglcontextlost", function (ev) {
+            if (ev && typeof ev.preventDefault === "function") {
+                ev.preventDefault();
+            }
+            stage.contextLost = true;
+        }, false);
+
+        stage.bufW = 0;
+        stage.bufH = 0;
+        syncCanvasBackingStore(stage);
+        return true;
+    }
+
+    function syncCanvasBackingStore(stage) {
+        if (!stage.gl || stage.contextLost || stage.cssW < 2 || stage.cssH < 2) return;
+        const size = computeBackingSize(stage.cssW, stage.cssH);
+        if (stage.bufW !== size.w || stage.bufH !== size.h) {
+            stage.bgCanvas.width = size.w;
+            stage.bgCanvas.height = size.h;
+            stage.bufW = size.w;
+            stage.bufH = size.h;
+            stage.gl.viewport(0, 0, size.w, size.h);
+        }
+    }
+
+    function rectToUvBox(elRect, stageRect, padPxX, padPxY) {
+        const padX = padPxX / stageRect.width;
+        const padY = padPxY / stageRect.height;
+        return [
+            clamp((elRect.left - stageRect.left) / stageRect.width - padX, 0.0, 1.0),
+            clamp((elRect.top - stageRect.top) / stageRect.height - padY, 0.0, 1.0),
+            clamp((elRect.right - stageRect.left) / stageRect.width + padX, 0.0, 1.0),
+            clamp((elRect.bottom - stageRect.top) / stageRect.height + padY, 0.0, 1.0),
+        ];
+    }
+
+    function measureStageLayout(stage) {
+        if (stage.disposed || stage.failed || !stage.bgCanvas) return false;
+        const prevW = stage.cssW;
+        const prevH = stage.cssH;
+        const rect = stage.bgCanvas.getBoundingClientRect();
+        if (rect.width < 2 || rect.height < 2) {
+            stage.cssW = 0;
+            stage.cssH = 0;
+            return false;
+        }
+        stage.cssW = rect.width;
+        stage.cssH = rect.height;
+        const desktopSplit = isDesktopSplitViewport(rect.width, rect.height);
+        const stacked = isStackedViewport(rect.width, rect.height);
+
+        let hudShield = [0, 0, 0, 0];
+        const hudEl = stage.hudShieldEl;
+        if (hudEl) {
+            const hudRect = hudEl.getBoundingClientRect();
+            if (hudRect.width >= 2 && hudRect.height >= 2) {
+                let left = hudRect.left;
+                let top = hudRect.top;
+                let right = hudRect.right;
+                let bottom = hudRect.bottom;
+                const extraEl = stage.extraShieldEl;
+                if (extraEl) {
+                    const exRect = extraEl.getBoundingClientRect();
+                    if (exRect.width >= 2 && exRect.height >= 2) {
+                        if (exRect.left < left) left = exRect.left;
+                        if (exRect.top < top) top = exRect.top;
+                        if (exRect.right > right) right = exRect.right;
+                        if (exRect.bottom > bottom) bottom = exRect.bottom;
+                    }
+                }
+                hudShield = rectToUvBox(
+                    { left: left, top: top, right: right, bottom: bottom },
+                    rect,
+                    24,
+                    20
+                );
+            }
+        } else if (stage.opts.kind === "career" && desktopSplit) {
+            hudShield = [0.0, 0.0, 0.48, 1.0];
+        } else if (stage.opts.kind === "career" && stacked) {
+            hudShield = [0.0, 0.42, 1.0, 1.0];
+        }
+        stage.hudShield = hudShield;
+
+        let hudShieldRight = [0, 0, 0, 0];
+        const hudRightEl = stage.hudShieldRightEl;
+        if (hudRightEl) {
+            const rightRect = hudRightEl.getBoundingClientRect();
+            if (rightRect.width >= 2 && rightRect.height >= 2 && rightRect.height < rect.height * 0.45) {
+                hudShieldRight = rectToUvBox(rightRect, rect, 20, 18);
+            } else if (stage.hudTurnFallbackEl) {
+                const turnRect = stage.hudTurnFallbackEl.getBoundingClientRect();
+                if (turnRect.width >= 2 && turnRect.height >= 2) {
+                    let left = turnRect.left;
+                    let top = turnRect.top;
+                    let right = turnRect.right;
+                    let bottom = turnRect.bottom;
+                    const metaEl = stage.hudMetaFallbackEl;
+                    if (metaEl) {
+                        const metaRect = metaEl.getBoundingClientRect();
+                        if (
+                            metaRect.width >= 2
+                            && metaRect.height >= 2
+                            && (metaRect.bottom - rect.top) < rect.height * 0.45
+                        ) {
+                            if (metaRect.left < left) left = metaRect.left;
+                            if (metaRect.top < top) top = metaRect.top;
+                            if (metaRect.right > right) right = metaRect.right;
+                            if (metaRect.bottom > bottom) bottom = metaRect.bottom;
+                        }
+                    }
+                    hudShieldRight = rectToUvBox(
+                        { left: left, top: top, right: right, bottom: bottom },
+                        rect,
+                        20,
+                        18
+                    );
+                }
+            }
+        }
+        if (hudShieldRight[2] <= hudShieldRight[0] && stage.opts.kind === "career" && desktopSplit) {
+            hudShieldRight = [0.76, 0.0, 1.0, 0.22];
+        }
+        stage.hudShieldRight = hudShieldRight;
+
+        let logShield = [0, 0, 0, 0];
+        const logEl = stage.logShieldEl || stage.logFallbackEl;
+        if (logEl) {
+            const logRect = logEl.getBoundingClientRect();
+            if (logRect.width >= 2 && logRect.height >= 2) {
+                logShield = rectToUvBox(logRect, rect, 18, 16);
+            }
+        }
+        stage.logShield = logShield;
+
+        if (stage.gl) {
+            syncCanvasBackingStore(stage);
+        }
+        return Math.abs(stage.cssW - prevW) > 0.5 || Math.abs(stage.cssH - prevH) > 0.5;
+    }
+
+    function drawStage(stage, now, dt) {
+        if (stage.disposed || stage.failed || stage.contextLost) return;
+        if (stage.opts.hideWhenDone && (stage.host.classList.contains("hidden") || stage.host.style.display === "none")) {
+            disposeStage(stage);
             return;
         }
-        gl.useProgram(prog);
-        setupQuad(gl, prog);
+        if (!isStageDomVisible(stage)) return;
+        if (!stage.gl && !initStageGL(stage)) return;
+        if (stage.bufW < 1 || stage.bufH < 1) {
+            syncCanvasBackingStore(stage);
+            if (stage.bufW < 1 || stage.bufH < 1) return;
+        }
 
-        const uRes = gl.getUniformLocation(prog, "uRes");
-        const uTime = gl.getUniformLocation(prog, "uTime");
-        const uMouse = gl.getUniformLocation(prog, "uMouse");
-        const uCenter = gl.getUniformLocation(prog, "uCenter");
-        const uRadius = gl.getUniformLocation(prog, "uRadius");
-        const start = nowMs();
+        const prof = readLiveProfile(stage.opts.kind, stage.host);
+        const targetRun = prof.running ? 1.0 : 0.0;
+        const targetForge = prof.forgeGain || 0.0;
+        const targetGoddess = prof.goddessMix || 0.0;
 
-        function draw(now) {
-            if (screen.classList.contains("hidden") || screen.style.display === "none") {
-                cleanup(gl);
-                return;
+        if (stage.hasDrawn && !reducedMotion && prof.allowFlare && stage.prevRunning < 0.5 && targetRun >= 0.5) {
+            stage.ignitionStart = now;
+            stage.ignitionActive = true;
+        }
+        stage.prevRunning = targetRun;
+
+        if (reducedMotion || !stage.hasDrawn) {
+            stage.curRunning = targetRun;
+            stage.curForgeGain = targetForge;
+            stage.curGoddessMix = targetGoddess;
+            stage.curAccent[0] = prof.accent[0];
+            stage.curAccent[1] = prof.accent[1];
+            stage.curAccent[2] = prof.accent[2];
+            stage.curEmberGain = prof.emberGain;
+            stage.curGrainGain = prof.grainGain;
+        } else {
+            const runBlend = clamp(dt * 3.6, 0.0, 1.0);
+            const colBlend = clamp(dt * 5.8, 0.0, 1.0);
+            stage.curRunning += (targetRun - stage.curRunning) * runBlend;
+            stage.curForgeGain += (targetForge - stage.curForgeGain) * runBlend;
+            stage.curGoddessMix += (targetGoddess - stage.curGoddessMix) * colBlend;
+            stage.curAccent[0] += (prof.accent[0] - stage.curAccent[0]) * colBlend;
+            stage.curAccent[1] += (prof.accent[1] - stage.curAccent[1]) * colBlend;
+            stage.curAccent[2] += (prof.accent[2] - stage.curAccent[2]) * colBlend;
+            stage.curEmberGain += (prof.emberGain - stage.curEmberGain) * runBlend;
+            stage.curGrainGain += (prof.grainGain - stage.curGrainGain) * runBlend;
+            if (!prof.running && stage.curRunning < 0.002) {
+                stage.curRunning = 0.0;
             }
-            const dims = !document.hidden ? resizeCanvas(canvas, gl, 1.25) : null;
-            if (dims) {
-                const stage = measureLoadingStage(canvas, dims.dpr);
-                mouse.x += (mouse.tx - mouse.x) * 0.08;
-                mouse.y += (mouse.ty - mouse.y) * 0.08;
-                gl.uniform2f(uRes, canvas.width, canvas.height);
-                gl.uniform1f(uTime, (now - start) * 0.001);
-                gl.uniform2f(uMouse, mouse.x, mouse.y);
-                gl.uniform2f(uCenter, stage.ux, stage.uy);
-                gl.uniform1f(uRadius, stage.radius);
-                gl.drawArrays(gl.TRIANGLES, 0, 3);
-            }
-            if (!reducedMotion) {
-                nextFrame(draw);
+            if (!prof.running && stage.curForgeGain < 0.002) {
+                stage.curForgeGain = 0.0;
             }
         }
-        draw(start);
+
+        const paceMs = (prof.running || stage.curRunning > 0.05 || stage.ignitionActive) ? 14 : 40;
+        if (!reducedMotion && stage.hasDrawn && (now - stage.lastDraw) < paceMs) {
+            return;
+        }
+
+        const drawDt = stage.hasDrawn ? clamp((now - stage.lastDraw) * 0.001, 0.0, 0.1) : 0.0;
+        stage.lastDraw = now;
+        stage.hasDrawn = true;
+
         if (!reducedMotion) {
-            nextFrame(draw);
+            stage.simTime += drawDt * (0.38 + 1.18 * stage.curRunning);
         }
+
+        let ignitionEase = 0.0;
+        let ignitionEnv = 0.0;
+        if (!reducedMotion && stage.ignitionActive) {
+            const el = (now - stage.ignitionStart) * 0.001;
+            if (el >= IGNITION_DURATION_SEC || !prof.allowFlare) {
+                stage.ignitionActive = false;
+            } else if (el >= 0) {
+                const p = el / IGNITION_DURATION_SEC;
+                const inv = 1.0 - p;
+                ignitionEase = 1.0 - inv * inv * inv;
+                const ramp = clamp(p / 0.14, 0.0, 1.0);
+                const smoothRamp = ramp * ramp * (3.0 - 2.0 * ramp);
+                ignitionEnv = smoothRamp * Math.pow(inv, 1.7);
+            }
+        }
+
+        const elapsedSec = reducedMotion ? 1.5 : ((now - stage.startMs) * 0.001);
+        const breathRate = 1.45;
+        const breathAmp = 0.12;
+        const breathVal = (1.0 - breathAmp * 0.5) + breathAmp * Math.sin((elapsedSec % 628.3185) * breathRate);
+        const isIdle = !prof.running && stage.curRunning < 0.04;
+        if (isIdle) {
+            stage.curGrainGain = prof.grainGain;
+        }
+        const grainStep = (reducedMotion || isIdle)
+            ? 1.0
+            : (Math.floor(elapsedSec * 14.0) % 192);
+        const grainGain = reducedMotion ? Math.min(stage.curGrainGain, 0.006) : stage.curGrainGain;
+
+        const stacked = isStackedViewport(stage.cssW, stage.cssH);
+        const loginStacked = stage.opts.kind === "login"
+            && stage.cssW <= 820
+            && !isLandscapePhoneViewport(stage.cssW, stage.cssH);
+        let grainAttenMode = prof.grainAttenMode;
+        if (stacked && grainAttenMode > 0.5) {
+            grainAttenMode = 2.0;
+        } else if (loginStacked) {
+            grainAttenMode = 2.0;
+        }
+
+        const aspect = Math.max(stage.cssW, 2.0) / Math.max(stage.cssH, 2.0);
+        const isArtStacked = stacked && (stage.opts.kind === "career" || stage.opts.kind === "utilities");
+        const fs = isArtStacked ? [0.54, 0.21, 0.16, 0.14] : prof.faceShield;
+        const hs = stage.hudShield;
+        const hsr = stage.hudShieldRight;
+        const ls = stage.logShield;
+        const fc = isArtStacked ? [0.64, 0.28] : prof.forgeCenter;
+
+        const gl = stage.gl;
+
+        gl.disable(gl.BLEND);
+        gl.useProgram(stage.progBg);
+        gl.bindBuffer(gl.ARRAY_BUFFER, stage.bgBuf);
+        gl.disableVertexAttribArray(1);
+        gl.disableVertexAttribArray(2);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+        const bLoc = stage.bgLocs;
+        gl.uniform1f(bLoc.uAspect, aspect);
+        gl.uniform1f(bLoc.uBreath, breathVal);
+        gl.uniform1f(bLoc.uTime, elapsedSec % 628.3185);
+        gl.uniform2f(bLoc.uGrainOffset, grainStep * 17.31, grainStep * 43.19);
+        gl.uniform3f(bLoc.uAccent, stage.curAccent[0], stage.curAccent[1], stage.curAccent[2]);
+        gl.uniform2f(bLoc.uAnchor, fc[0], fc[1]);
+        gl.uniform1f(bLoc.uForgeGain, stage.curForgeGain);
+        gl.uniform1f(bLoc.uGoddessMix, stage.curGoddessMix);
+        gl.uniform1f(bLoc.uGrainGain, grainGain);
+        gl.uniform1f(bLoc.uGrainAttenMode, grainAttenMode);
+        gl.uniform1f(bLoc.uIgnitionEnv, ignitionEnv);
+        gl.uniform1f(bLoc.uIgnitionEase, ignitionEase);
+        gl.uniform2f(bLoc.uParallax, reducedMotion ? 0.0 : parallax.x, reducedMotion ? 0.0 : parallax.y);
+        gl.uniform4f(bLoc.uFaceShield, fs[0], fs[1], fs[2], fs[3]);
+        gl.uniform4f(bLoc.uHudShield, hs[0], hs[1], hs[2], hs[3]);
+        gl.uniform4f(bLoc.uHudShieldRight, hsr[0], hsr[1], hsr[2], hsr[3]);
+        gl.uniform4f(bLoc.uLogShield, ls[0], ls[1], ls[2], ls[3]);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+        const drawCount = (!prof.running && stage.curRunning > 0.03 && prof.activeCount > 0)
+            ? PARTICLE_COUNT
+            : prof.activeCount;
+        const count = clamp(drawCount, 0, PARTICLE_COUNT);
+        if (!reducedMotion && count > 0 && stage.curEmberGain > 0.008) {
+            const hemiClipX = stacked ? 0.0 : (0.50 - 0.02 * stage.curRunning);
+            const hemiClipY = stacked ? 0.42 : 0.0;
+
+            gl.enable(gl.BLEND);
+            gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ZERO, gl.ONE);
+            gl.useProgram(stage.progPt);
+            gl.bindBuffer(gl.ARRAY_BUFFER, stage.ptBuf);
+            const stride = FLOATS_PER_VERT * 4;
+            gl.enableVertexAttribArray(0);
+            gl.enableVertexAttribArray(1);
+            gl.enableVertexAttribArray(2);
+            gl.vertexAttribPointer(0, 2, gl.FLOAT, false, stride, 0);
+            gl.vertexAttribPointer(1, 4, gl.FLOAT, false, stride, 8);
+            gl.vertexAttribPointer(2, 2, gl.FLOAT, false, stride, 24);
+
+            const pLoc = stage.ptLocs;
+            gl.uniform2f(pLoc.uCssSize, stage.cssW, stage.cssH);
+            gl.uniform1f(pLoc.uSimTime, stage.simTime);
+            gl.uniform1f(pLoc.uRunning, stage.curRunning);
+            gl.uniform1f(pLoc.uEmberGain, stage.curEmberGain);
+            gl.uniform4f(pLoc.uFaceShield, fs[0], fs[1], fs[2], fs[3]);
+            gl.uniform4f(pLoc.uHudShield, hs[0], hs[1], hs[2], hs[3]);
+            gl.uniform4f(pLoc.uHudShieldRight, hsr[0], hsr[1], hsr[2], hsr[3]);
+            gl.uniform4f(pLoc.uLogShield, ls[0], ls[1], ls[2], ls[3]);
+            gl.uniform2f(pLoc.uHemiClip, hemiClipX, hemiClipY);
+            gl.uniform2f(pLoc.uParallax, parallax.x, parallax.y);
+            gl.uniform1f(pLoc.uStacked, stacked ? 1.0 : 0.0);
+            gl.uniform3f(pLoc.uAccent, stage.curAccent[0], stage.curAccent[1], stage.curAccent[2]);
+
+            gl.drawArrays(gl.TRIANGLES, 0, count * VERTS_PER_QUAD);
+        }
+    }
+
+    function updateParallax(dt) {
+        if (reducedMotion) return;
+        const blend = 1.0 - Math.exp(-dt * 5.2);
+        parallax.x += (parallax.targetX - parallax.x) * blend;
+        parallax.y += (parallax.targetY - parallax.y) * blend;
+        if (Math.abs(parallax.x - parallax.lastCssX) > 0.002 || Math.abs(parallax.y - parallax.lastCssY) > 0.002) {
+            parallax.lastCssX = parallax.x;
+            parallax.lastCssY = parallax.y;
+            const rootStyle = document.documentElement && document.documentElement.style;
+            if (rootStyle) {
+                rootStyle.setProperty("--px", parallax.x.toFixed(4));
+                rootStyle.setProperty("--py", parallax.y.toFixed(4));
+            }
+        }
+    }
+
+    function renderStaticReducedFrame() {
+        const now = nowMs();
+        for (let i = 0; i < stages.length; i += 1) {
+            drawStage(stages[i], now, 0);
+        }
+    }
+
+    function masterTick(now) {
+        rafActive = false;
+        if (reducedMotion) return;
+
+        const dt = masterLastTick > 0 ? clamp((now - masterLastTick) * 0.001, 0.0, 0.1) : 0.016;
+        masterLastTick = now;
+
+        if (!document.hidden) {
+            updateParallax(dt);
+            for (let i = 0; i < stages.length; i += 1) {
+                drawStage(stages[i], now, dt);
+            }
+        }
+
+        let anyLive = false;
+        for (let i = 0; i < stages.length; i += 1) {
+            if (!stages[i].disposed && !stages[i].failed) {
+                anyLive = true;
+                break;
+            }
+        }
+        if (anyLive) {
+            rafActive = true;
+            nextFrame(masterTick);
+        }
+    }
+
+    function ensureLoop() {
+        if (reducedMotion) {
+            renderStaticReducedFrame();
+            return;
+        }
+        if (!rafActive) {
+            rafActive = true;
+            nextFrame(masterTick);
+        }
+    }
+
+    let pendingMeasureTimer = 0;
+
+    function scheduleMeasureAll(delayMs) {
+        if (pendingMeasureTimer) {
+            clearTimeout(pendingMeasureTimer);
+            pendingMeasureTimer = 0;
+        }
+        pendingMeasureTimer = setTimeout(function () {
+            pendingMeasureTimer = 0;
+            parallax.winW = window.innerWidth || 1440;
+            parallax.winH = window.innerHeight || 900;
+            for (let i = 0; i < stages.length; i += 1) {
+                measureStageLayout(stages[i]);
+            }
+            if (reducedMotion) {
+                renderStaticReducedFrame();
+            }
+        }, delayMs || 0);
+    }
+
+    function attachStage(host, bgCanvas, fxCanvas, opts) {
+        if (!host || !bgCanvas) return;
+        if (fxCanvas) {
+            fxCanvas.style.display = "none";
+        }
+
+        const viewEl = opts.viewSelector ? document.querySelector(opts.viewSelector) : null;
+        const coverEl = opts.coverSelector ? document.querySelector(opts.coverSelector) : null;
+        const hudShieldEl = opts.hudShieldSelector ? host.querySelector(opts.hudShieldSelector) : null;
+        const extraShieldEl = opts.extraShieldSelector ? host.querySelector(opts.extraShieldSelector) : null;
+        const hudShieldRightEl = opts.hudShieldRightSelector ? host.querySelector(opts.hudShieldRightSelector) : null;
+        const hudTurnFallbackEl = opts.hudTurnFallbackSelector ? host.querySelector(opts.hudTurnFallbackSelector) : null;
+        const hudMetaFallbackEl = opts.hudMetaFallbackSelector ? host.querySelector(opts.hudMetaFallbackSelector) : null;
+        const logShieldEl = opts.logShieldSelector ? host.querySelector(opts.logShieldSelector) : null;
+        const logFallbackEl = opts.logFallbackSelector ? host.querySelector(opts.logFallbackSelector) : null;
+        const initProf = readLiveProfile(opts.kind, host);
+
+        const stage = {
+            host: host,
+            bgCanvas: bgCanvas,
+            opts: opts,
+            viewEl: viewEl,
+            coverEl: coverEl,
+            hudShieldEl: hudShieldEl,
+            extraShieldEl: extraShieldEl,
+            hudShieldRightEl: hudShieldRightEl,
+            hudTurnFallbackEl: hudTurnFallbackEl,
+            hudMetaFallbackEl: hudMetaFallbackEl,
+            logShieldEl: logShieldEl,
+            logFallbackEl: logFallbackEl,
+            gl: null,
+            progBg: null,
+            progPt: null,
+            bgBuf: null,
+            ptBuf: null,
+            bgLocs: null,
+            ptLocs: null,
+            ro: null,
+            io: null,
+            mo: null,
+            cssW: 0,
+            cssH: 0,
+            bufW: 0,
+            bufH: 0,
+            hudShield: [0, 0, 0, 0],
+            hudShieldRight: [0, 0, 0, 0],
+            logShield: [0, 0, 0, 0],
+            inViewport: true,
+            disposed: false,
+            failed: false,
+            contextLost: false,
+            hasDrawn: false,
+            startMs: nowMs(),
+            lastDraw: 0,
+            simTime: 0,
+            prevRunning: initProf.running ? 1.0 : 0.0,
+            curRunning: initProf.running ? 1.0 : 0.0,
+            curForgeGain: initProf.forgeGain || 0.0,
+            curGoddessMix: initProf.goddessMix || 0.0,
+            curAccent: [initProf.accent[0], initProf.accent[1], initProf.accent[2]],
+            curEmberGain: initProf.emberGain,
+            curGrainGain: initProf.grainGain,
+            ignitionActive: false,
+            ignitionStart: 0,
+        };
+
+        if (opts.hideWhenDone && typeof MutationObserver === "function") {
+            const mo = new MutationObserver(function () {
+                if (host.classList.contains("hidden") || host.style.display === "none") {
+                    disposeStage(stage);
+                }
+            });
+            mo.observe(host, { attributes: true, attributeFilter: ["class", "style"] });
+            stage.mo = mo;
+        }
+
+        if (typeof ResizeObserver === "function") {
+            const ro = new ResizeObserver(function () {
+                const changed = measureStageLayout(stage);
+                if (reducedMotion && (changed || !stage.hasDrawn)) {
+                    drawStage(stage, nowMs(), 0);
+                }
+            });
+            ro.observe(bgCanvas);
+            if (hudShieldEl) {
+                ro.observe(hudShieldEl);
+            }
+            if (hudShieldRightEl) {
+                ro.observe(hudShieldRightEl);
+            }
+            if (hudTurnFallbackEl) {
+                ro.observe(hudTurnFallbackEl);
+            }
+            if (hudMetaFallbackEl) {
+                ro.observe(hudMetaFallbackEl);
+            }
+            if (logShieldEl) {
+                ro.observe(logShieldEl);
+            }
+            stage.ro = ro;
+        }
+
+        if (typeof IntersectionObserver === "function") {
+            const io = new IntersectionObserver(function (entries) {
+                if (!entries || !entries.length) return;
+                const ent = entries[entries.length - 1];
+                stage.inViewport = Boolean(ent.isIntersecting);
+                if (stage.inViewport) {
+                    const changed = measureStageLayout(stage);
+                    if (reducedMotion && (changed || !stage.hasDrawn)) {
+                        drawStage(stage, nowMs(), 0);
+                    }
+                }
+            }, { threshold: 0 });
+            io.observe(bgCanvas);
+            stage.io = io;
+        }
+
+        measureStageLayout(stage);
+        stages.push(stage);
     }
 
     window.SweepyArt = {
-        triggerFlare: function (nx, ny) {
-            for (let i = 0; i < flareTargets.length; i += 1) {
-                flareTargets[i](nx, ny);
+        triggerFlare: function () {
+            const now = nowMs();
+            for (let i = 0; i < stages.length; i += 1) {
+                const st = stages[i];
+                if (st.disposed || st.failed) continue;
+                const prof = readLiveProfile(st.opts.kind, st.host);
+                if (prof.allowFlare && !reducedMotion) {
+                    st.ignitionStart = now;
+                    st.ignitionActive = true;
+                }
+            }
+            scheduleMeasureAll(16);
+            if (reducedMotion) {
+                renderStaticReducedFrame();
+            } else {
+                ensureLoop();
             }
         },
     };
 
     function boot() {
-        const reduced = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-        initLoadingShader(reduced);
-        initBookShader(reduced);
-        initCompanionLeaves();
+        reducedMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+        parallax.winW = window.innerWidth || 1440;
+        parallax.winH = window.innerHeight || 900;
+
+        attachStage(
+            document.getElementById("loading-screen"),
+            document.getElementById("loading-shader-canvas"),
+            null,
+            {
+                kind: "loading",
+                hideWhenDone: true,
+                hudShieldSelector: ".loading-lockup",
+            }
+        );
+        attachStage(
+            document.getElementById("login-book"),
+            document.getElementById("login-shader-canvas"),
+            document.getElementById("login-fx-canvas"),
+            {
+                kind: "login",
+                hideWhenDone: false,
+                viewSelector: "#login-view",
+                requireActiveClass: true,
+                hudShieldSelector: ".login-sheet",
+            }
+        );
+        attachStage(
+            document.getElementById("utilities-book"),
+            document.getElementById("utilities-shader-canvas"),
+            document.getElementById("utilities-fx-canvas"),
+            {
+                kind: "utilities",
+                hideWhenDone: false,
+                viewSelector: "#utilities-panel",
+                requireActiveClass: false,
+                hudShieldSelector: ".util-stage-hud",
+                logShieldSelector: ".util-pane-exports",
+            }
+        );
+
+        window.addEventListener("resize", function () {
+            scheduleMeasureAll(40);
+        }, { passive: true });
+
+        if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") {
+            document.fonts.ready.then(function () {
+                scheduleMeasureAll(16);
+            });
+        }
+
+        if (!reducedMotion) {
+            window.addEventListener("pointermove", function (e) {
+                if (parallax.winW > 1 && parallax.winH > 1) {
+                    parallax.targetX = clamp((e.clientX / parallax.winW) * 2.0 - 1.0, -1.0, 1.0);
+                    parallax.targetY = clamp((e.clientY / parallax.winH) * 2.0 - 1.0, -1.0, 1.0);
+                }
+            }, { passive: true });
+
+            window.addEventListener("blur", function () {
+                parallax.targetX = 0;
+                parallax.targetY = 0;
+            }, { passive: true });
+
+            document.addEventListener("mouseleave", function () {
+                parallax.targetX = 0;
+                parallax.targetY = 0;
+            }, { passive: true });
+        }
+
+        if (typeof MutationObserver === "function") {
+            const layoutMo = new MutationObserver(function () {
+                scheduleMeasureAll(32);
+            });
+            if (document.body) {
+                layoutMo.observe(document.body, {
+                    attributes: true,
+                    attributeFilter: ["data-view", "data-mode", "data-running", "class"],
+                });
+            }
+            const watchNodes = [
+                document.getElementById("login-view"),
+                document.getElementById("dashboard-view"),
+                document.querySelector("#dashboard-view > .book-cover"),
+                document.getElementById("dashboard-book"),
+                document.getElementById("utilities-panel"),
+                document.getElementById("utilities-book"),
+                document.getElementById("utilities-left-dailies"),
+            ];
+            for (let i = 0; i < watchNodes.length; i += 1) {
+                if (watchNodes[i]) {
+                    layoutMo.observe(watchNodes[i], {
+                        attributes: true,
+                        attributeFilter: ["class", "style", "hidden", "data-art-mode", "data-util-folio", "data-standby"],
+                    });
+                }
+            }
+        }
+
+        const bootNow = nowMs();
+        for (let i = 0; i < stages.length; i += 1) {
+            drawStage(stages[i], bootNow, 0);
+        }
+        if (!reducedMotion) {
+            ensureLoop();
+        }
     }
 
     if (document.readyState === "loading") {

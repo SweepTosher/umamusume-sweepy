@@ -24,13 +24,16 @@ from sweepy.config import (
     scenario_label,
 )
 from sweepy.race_binary import decode_player_rank
-from sweepy.skill_shop import terminal_skill_bundle
+from sweepy.skill_shop import terminal_skill_bundle, terminal_skill_name
 from sweepy.stripper import strip_career_state
 from sweepy.umadump_export import (
     FINAL_CAREER_TURN,
+    build_career_archive_export,
     build_final_turn_payload,
+    build_replays_export,
     export_filename,
     is_final_turn,
+    scrub_export_secrets,
 )
 
 
@@ -235,7 +238,9 @@ _CRANE_COUNT_VALUES = (6, 7, 8, 9, 10, 11, 12, 13)
 _CRANE_COUNT_WEIGHTS = (234, 189, 153, 124, 100, 81, 66, 53)
 
 
-def _sample_crane_plushie_count() -> int:
+def _sample_crane_plushie_count(timing: Any = None) -> int:
+    if timing is not None and callable(getattr(timing, "weighted_choice", None)):
+        return int(timing.weighted_choice(_CRANE_COUNT_VALUES, _CRANE_COUNT_WEIGHTS))
     return random.choices(_CRANE_COUNT_VALUES, weights=_CRANE_COUNT_WEIGHTS, k=1)[0]
 
 
@@ -245,8 +250,8 @@ def _crane_retry_ladder(first_count: int) -> tuple[int, ...]:
     return (first_count, 0)
 
 
-def _build_crane_result(chara: Any, *, count: int | None = None) -> dict[str, Any]:
-    resolved = _sample_crane_plushie_count() if count is None else int(count)
+def _build_crane_result(chara: Any, *, count: int | None = None, timing: Any = None) -> dict[str, Any]:
+    resolved = _sample_crane_plushie_count(timing) if count is None else int(count)
     if resolved <= 0:
         return {
             "result_state": 1,
@@ -260,6 +265,7 @@ def _build_crane_result(chara: Any, *, count: int | None = None) -> dict[str, An
     else:
         raw_cid = int(chara_map.get("chara_id") or 0)
         chara_id = raw_cid if raw_cid >= 1000 else 1001
+    use_timing_face = timing is not None and callable(getattr(timing, "randint", None))
     return {
         "result_state": 3,
         "result_value": resolved,
@@ -269,7 +275,11 @@ def _build_crane_result(chara: Any, *, count: int | None = None) -> dict[str, An
                 "chara_id": chara_id,
                 "dress_id": _CRANE_DEFAULT_DRESS_ID,
                 "motion": _CRANE_NORMAL_MOTION,
-                "face": random.choice(_CRANE_PRIZE_FACES),
+                "face": (
+                    _CRANE_PRIZE_FACES[int(timing.randint(0, len(_CRANE_PRIZE_FACES) - 1))]
+                    if use_timing_face
+                    else random.choice(_CRANE_PRIZE_FACES)
+                ),
             }
             for i in range(resolved)
         ],
@@ -309,6 +319,12 @@ class MacroCareerRunner:
         self._latest_account_data: dict[str, Any] | None = None
         self._latest_account_data_version: int = 0
         self._final_turn_payload: dict[str, Any] | None = None
+        self._latest_career_state: dict[str, Any] | None = None
+        self._archive_manifest: dict[str, Any] = {}
+        self._archive_turns: list[dict[str, Any]] = []
+        self._archive_last_turn_key: tuple[int, int] | None = None
+        self._archive_replays: list[dict[str, Any]] = []
+        self._archive_replay_keys: set[tuple[int, int, int, str]] = set()
         self._terminal_skills_bought: bool = False
 
         self._viewer_id_hash: str = ""
@@ -322,6 +338,8 @@ class MacroCareerRunner:
         self._pending_square_attempt: dict[str, Any] | None = None
         self._command_attempts: list[list[int]] = []
         self._prev_endpoint_was_master_square: bool = False
+        self._master_square_streak: int = 0
+        self._last_training_failed: bool = False
         self._rejected_skills: list[int] = []
         self._rejected_wisdom: bool = False
         self._rejected_turn: int = 0
@@ -468,7 +486,35 @@ class MacroCareerRunner:
             }
 
     def _capture_final_turn_export(self, state: dict[str, Any]) -> None:
-        chara = state.get("chara_info") if isinstance(state, dict) else None
+        if not isinstance(state, dict):
+            return
+        chara = state.get("chara_info") if isinstance(state.get("chara_info"), dict) else None
+        cleaned = scrub_export_secrets(state)
+        with self._lock:
+            self._latest_career_state = cleaned
+            if chara is not None:
+                t_val = int(chara.get("turn") or 0)
+                p_val = int(chara.get("playing_state") or 0)
+                if not self._archive_manifest and int(chara.get("card_id") or 0) > 0:
+                    self._archive_manifest = {
+                        "card_id": int(chara.get("card_id") or 0),
+                        "single_mode_chara_id": int(chara.get("single_mode_chara_id") or 0),
+                        "scenario_id": int(self._scenario_id),
+                        "mode": self._model_mode,
+                        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    }
+                key = (t_val, p_val)
+                if t_val > 0 and key != self._archive_last_turn_key:
+                    self._archive_last_turn_key = key
+                    snap_entry = {
+                        "turn": t_val,
+                        "playing_state": p_val,
+                        "ts": round(time.time(), 3),
+                        "state": cleaned,
+                    }
+                    self._archive_turns.append(snap_entry)
+                    if len(self._archive_turns) > 120:
+                        del self._archive_turns[:-120]
         if not is_final_turn(chara):
             return
         payload = build_final_turn_payload(state)
@@ -476,6 +522,73 @@ class MacroCareerRunner:
             return
         with self._lock:
             self._final_turn_payload = payload
+
+    def _record_replay(
+        self,
+        *,
+        turn: int,
+        program_id: int,
+        rank: int,
+        scenario_b64: str,
+        kind: str = "career",
+    ) -> None:
+        if not scenario_b64:
+            return
+        digest = hashlib.sha256(scenario_b64.encode("ascii", errors="ignore")).hexdigest()[:16]
+        key = (int(turn), int(program_id), int(rank), digest)
+        with self._lock:
+            if key in self._archive_replay_keys:
+                return
+            self._archive_replay_keys.add(key)
+            self._archive_replays.append(
+                {
+                    "turn": int(turn),
+                    "program_id": int(program_id),
+                    "kind": str(kind),
+                    "rank": int(rank),
+                    "race_scenario_b64": scenario_b64,
+                    "ts": round(time.time(), 3),
+                }
+            )
+            if len(self._archive_replays) > 40:
+                del self._archive_replays[:-40]
+
+    def career_archive_export(self) -> dict[str, Any] | None:
+        with self._lock:
+            final_payload = self._final_turn_payload
+            latest_state = self._latest_career_state
+            turns = list(self._archive_turns)
+            log = [dict(item) for item in self._history]
+            manifest = dict(self._archive_manifest)
+        if final_payload is None and latest_state is None and not turns and not log:
+            return None
+        fallback_final = final_payload or (build_final_turn_payload(latest_state) if isinstance(latest_state, dict) else None)
+        chara = (fallback_final or {}).get("chara_info") or (latest_state or {}).get("chara_info") or {}
+        if not manifest and isinstance(chara, dict):
+            manifest = {
+                "card_id": int(chara.get("card_id") or 0),
+                "scenario_id": int(self._scenario_id),
+                "mode": self._model_mode,
+            }
+        payload = build_career_archive_export(manifest, turns, log, fallback_final)
+        return {
+            "json": payload,
+            "filename": export_filename(chara if isinstance(chara, dict) else None, suffix="career"),
+            "turn": chara.get("turn") if isinstance(chara, dict) else None,
+            "turn_count": len(turns),
+            "replay_count": len(self._archive_replays),
+        }
+
+    def race_replays_export(self) -> dict[str, Any]:
+        with self._lock:
+            replays = list(self._archive_replays)
+            manifest = dict(self._archive_manifest)
+        chara = {"card_id": manifest.get("card_id")} if manifest.get("card_id") else {}
+        return {
+            "json": build_replays_export(replays),
+            "filename": export_filename(chara, name="race_replays", suffix="replays"),
+            "count": len(replays),
+        }
 
     def final_turn_export(self) -> dict[str, Any] | None:
         with self._lock:
@@ -623,6 +736,12 @@ class MacroCareerRunner:
         self._result = None
         self._latest_account_data = None
         self._final_turn_payload = None
+        self._latest_career_state = None
+        self._archive_manifest = {}
+        self._archive_turns = []
+        self._archive_last_turn_key = None
+        self._archive_replays = []
+        self._archive_replay_keys = set()
         self._terminal_skills_bought = False
         self._pending_drained_stories = []
         self._pending_settled_races = []
@@ -634,6 +753,8 @@ class MacroCareerRunner:
         self._pending_square_attempt = None
         self._command_attempts = []
         self._prev_endpoint_was_master_square = False
+        self._master_square_streak = 0
+        self._last_training_failed = False
         self._rejected_skills = []
         self._rejected_wisdom = False
         self._rejected_turn = 0
@@ -696,7 +817,13 @@ class MacroCareerRunner:
                 break
             time.sleep(min(0.05, rem))
 
-    def _sleep_turn_pacing(self) -> None:
+    def _sleep_turn_pacing(
+        self,
+        *,
+        turn: int = 0,
+        low_energy: bool = False,
+        after_failure: bool = False,
+    ) -> None:
         self._check_stop()
         if self._fast_sleep:
             return
@@ -705,10 +832,72 @@ class MacroCareerRunner:
             return
         if callable(getattr(timing, "sample_turn_delay", None)):
             if not bool(getattr(timing, "disabled", False)):
-                self._sleep_fixed(float(timing.sample_turn_delay()))
+                try:
+                    target = float(
+                        timing.sample_turn_delay(
+                            turn=turn,
+                            low_energy=low_energy,
+                            after_failure=after_failure,
+                        )
+                    )
+                except TypeError:
+                    target = float(timing.sample_turn_delay())
+                rem_fn = getattr(timing, "remaining_wait", None)
+                last_ts = getattr(self.client, "_last_raw_call_ts", None)
+                wait_s = float(rem_fn(target, last_ts, min_micro=0.14)) if callable(rem_fn) else target
+                self._sleep_fixed(wait_s)
             return
         if callable(getattr(timing, "sleep_turn", None)):
             timing.sleep_turn()
+
+    def _sleep_endpoint_pacing(
+        self,
+        endpoint: str,
+        *,
+        streak: int = 0,
+        item_count: int = 1,
+        scale: float = 1.0,
+        fallback_floor: float = 0.0,
+        allow_distraction: bool = True,
+    ) -> None:
+        self._check_stop()
+        if self._fast_sleep:
+            return
+        timing = getattr(self.client, "timing", None)
+        if timing is None or bool(getattr(timing, "disabled", False)):
+            if fallback_floor > 0.0:
+                self._sleep_fixed(fallback_floor)
+            return
+        sample_fn = getattr(timing, "sample_endpoint_delay", None)
+        if not callable(sample_fn):
+            if fallback_floor > 0.0:
+                self._sleep_fixed(fallback_floor)
+            return
+        try:
+            target = float(
+                sample_fn(
+                    endpoint,
+                    streak=streak,
+                    item_count=item_count,
+                    scale=scale,
+                    allow_distraction=allow_distraction,
+                )
+            )
+        except TypeError:
+            target = float(sample_fn(endpoint))
+        rem_fn = getattr(timing, "remaining_wait", None)
+        last_ts = getattr(self.client, "_last_raw_call_ts", None)
+        wait_s = float(rem_fn(target, last_ts, min_micro=0.12)) if callable(rem_fn) else target
+        self._sleep_fixed(max(fallback_floor, wait_s))
+
+    def _sleep_retry_pacing(self, base_min: float, base_max: float) -> None:
+        self._check_stop()
+        if self._fast_sleep:
+            return
+        timing = getattr(self.client, "timing", None)
+        retry_fn = getattr(timing, "sample_retry_delay", None) if timing is not None else None
+        wait_s = float(retry_fn(base_min, base_max)) if callable(retry_fn) else ((base_min + base_max) * 0.5)
+        self._sleep_fixed(wait_s)
 
     def _rpc(self, endpoint: str, payload: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         self._check_stop()
@@ -1057,6 +1246,7 @@ class MacroCareerRunner:
             if not is_model_unlocked(active_scen, self._model_mode):
                 raise ModeSealedError(f"{model_label(self._model_mode)} is sealed for {scenario_label(active_scen)}")
             self._scenario_id = active_scen
+            self._sleep_endpoint_pacing(self._scenario_ep("load"), allow_distraction=False)
             loaded = _normalize_career_state(_unwrap_envelope(self._load_career(active_scen)))
             self._update_telemetry(loaded)
             turn = int((loaded.get("chara_info") or {}).get("turn") or 1)
@@ -1068,7 +1258,7 @@ class MacroCareerRunner:
         )
 
     def _drain_single_choice_events(self, state: dict[str, Any]) -> bool:
-        for _ in range(64):
+        for ev_idx in range(64):
             self._check_stop()
             events = state.get("unchecked_event_array") or []
             if not isinstance(events, list) or not events:
@@ -1098,6 +1288,7 @@ class MacroCareerRunner:
                 chara_id = int(raw_chara_id.strip())
             else:
                 chara_id = 0
+            self._sleep_endpoint_pacing(self._scenario_ep("check_event"), streak=ev_idx)
             res = self._rpc(
                 self._scenario_ep("check_event"),
                 {
@@ -1123,14 +1314,19 @@ class MacroCareerRunner:
         rec_err_cls = _state_recovery_error_cls()
         turn = max(1, int(chara.get("turn") or 1))
         endpoint = self._scenario_ep("minigame_end")
-        ladder = _crane_retry_ladder(_sample_crane_plushie_count())
+        timing = getattr(self.client, "timing", None)
+        ladder = _crane_retry_ladder(_sample_crane_plushie_count(timing))
         for idx, count in enumerate(ladder):
             self._check_stop()
             chara_now = state.get("chara_info") if isinstance(state.get("chara_info"), dict) else chara
             if int(chara_now.get("playing_state") or 0) != 6:
                 return True
             turn_now = max(1, int(chara_now.get("turn") or turn))
-            mg_result = _build_crane_result(chara_now, count=count)
+            mg_result = _build_crane_result(chara_now, count=count, timing=timing)
+            if idx == 0:
+                self._sleep_endpoint_pacing(endpoint, item_count=count)
+            else:
+                self._sleep_retry_pacing(0.35, 0.85)
             try:
                 res = self._rpc(
                     endpoint,
@@ -1205,8 +1401,8 @@ class MacroCareerRunner:
             if isinstance(fresh.get("home_info"), dict):
                 state["home_info"] = fresh["home_info"]
 
-    @staticmethod
     def _decode_race_payload(
+        self,
         payload: dict[str, Any],
         state: dict[str, Any],
         sm_cid: int,
@@ -1231,6 +1427,9 @@ class MacroCareerRunner:
         rank = default_rank
         if isinstance(scenario_b64, str) and isinstance(horses, list) and sm_cid > 0:
             rank = decode_player_rank(scenario_b64, horses, sm_cid)
+            turn = int(((state.get("chara_info") or {}).get("turn")) or self._telemetry_turn or 0)
+            kind = "venus" if self._scenario_id == 5 else "career"
+            self._record_replay(turn=turn, program_id=pid, rank=rank, scenario_b64=scenario_b64, kind=kind)
         return rank, pid
 
     def _reload_career_state(
@@ -1248,6 +1447,7 @@ class MacroCareerRunner:
             state.pop("race_reward_info", None)
         if reset_master_square:
             self._prev_endpoint_was_master_square = False
+            self._master_square_streak = 0
         if update_telemetry:
             self._update_telemetry(state)
         return loaded
@@ -1294,6 +1494,7 @@ class MacroCareerRunner:
                 entry_res = None
                 self._record_history(turn, "Race", f"Program {pid} already entered", "Starting")
             else:
+                self._sleep_endpoint_pacing(self._scenario_ep("race_entry"))
                 try:
                     entry_res = self._rpc(
                         self._scenario_ep("race_entry"),
@@ -1329,6 +1530,10 @@ class MacroCareerRunner:
                 and 1 <= running_style <= 4
                 and pid > 0
             ):
+                self._sleep_endpoint_pacing(
+                    self._scenario_ep("change_running_style"),
+                    allow_distraction=False,
+                )
                 try:
                     style_res = self._rpc(
                         self._scenario_ep("change_running_style"),
@@ -1343,6 +1548,7 @@ class MacroCareerRunner:
         sm_cid = int((state.get("chara_info") or {}).get("single_mode_chara_id") or 0)
 
         if phase == "start":
+            self._sleep_endpoint_pacing(self._scenario_ep("race_start"))
             try:
                 start_res = self._rpc(
                     self._scenario_ep("race_start"),
@@ -1380,6 +1586,7 @@ class MacroCareerRunner:
             refused_once = False
             while can_clock and rank > clock_limit and clocks_available > 0:
                 cont_type = 1 if free_clocks > 0 else 2
+                self._sleep_endpoint_pacing(self._scenario_ep("continue"))
                 try:
                     cont_res = self._rpc(
                         self._scenario_ep("continue"),
@@ -1417,6 +1624,7 @@ class MacroCareerRunner:
                 if self._drain_single_choice_events(state):
                     return
 
+                self._sleep_endpoint_pacing(self._scenario_ep("race_start"), scale=0.82)
                 retry_res = self._rpc(
                     self._scenario_ep("race_start"),
                     {"is_short": 1, "current_turn": turn},
@@ -1436,7 +1644,7 @@ class MacroCareerRunner:
         result_rank = rank
         if phase == "end":
             for _end_try in range(4):
-                self._sleep_fixed(0.16)
+                self._sleep_endpoint_pacing(self._scenario_ep("race_end"), fallback_floor=0.16)
                 try:
                     end_res = self._rpc(
                         self._scenario_ep("race_end"),
@@ -1452,6 +1660,7 @@ class MacroCareerRunner:
                         if clocks_available <= 0:
                             raise
                         cont_type = 1 if free_clocks > 0 else 2
+                        self._sleep_endpoint_pacing(self._scenario_ep("continue"))
                         cont_res = self._rpc(
                             self._scenario_ep("continue"),
                             {"current_turn": turn, "continue_type": cont_type},
@@ -1467,6 +1676,7 @@ class MacroCareerRunner:
                         _merge_career_state(state, cont_data)
                         if self._drain_single_choice_events(state):
                             return
+                        self._sleep_endpoint_pacing(self._scenario_ep("race_start"), scale=0.82)
                         retry_res = self._rpc(
                             self._scenario_ep("race_start"),
                             {"is_short": 1, "current_turn": turn},
@@ -1499,6 +1709,7 @@ class MacroCareerRunner:
                 break
 
         if phase == "out":
+            self._sleep_endpoint_pacing(self._scenario_ep("race_out"))
             try:
                 out_res = self._rpc(
                     self._scenario_ep("race_out"),
@@ -1549,6 +1760,7 @@ class MacroCareerRunner:
         sm_cid = int(chara.get("single_mode_chara_id") or 0)
 
         if phase == "entry":
+            self._sleep_endpoint_pacing("single_mode_venus/venus_race_entry")
             try:
                 entry_res = self._rpc(
                     "single_mode_venus/venus_race_entry",
@@ -1564,6 +1776,7 @@ class MacroCareerRunner:
             phase = "start"
 
         if phase == "start":
+            self._sleep_endpoint_pacing("single_mode_venus/venus_race_start")
             try:
                 start_res = self._rpc(
                     "single_mode_venus/venus_race_start",
@@ -1590,6 +1803,7 @@ class MacroCareerRunner:
             refused_once = False
             while self.burn_clocks and rank > 1 and clocks_available > 0:
                 cont_type = 1 if free_clocks > 0 else 2
+                self._sleep_endpoint_pacing("single_mode_venus/venus_race_continue")
                 try:
                     cont_res = self._rpc(
                         "single_mode_venus/venus_race_continue",
@@ -1605,6 +1819,7 @@ class MacroCareerRunner:
                     if cur_ps not in (13, 14):
                         return
                     if cur_ps == 13:
+                        self._sleep_endpoint_pacing("single_mode_venus/venus_race_start", scale=0.82)
                         retry_res = self._rpc(
                             "single_mode_venus/venus_race_start",
                             {"is_short": 1, "current_turn": turn},
@@ -1638,6 +1853,7 @@ class MacroCareerRunner:
                 if self._drain_single_choice_events(state):
                     return
 
+                self._sleep_endpoint_pacing("single_mode_venus/venus_race_start", scale=0.82)
                 try:
                     retry_res = self._rpc(
                         "single_mode_venus/venus_race_start",
@@ -1660,7 +1876,7 @@ class MacroCareerRunner:
 
         result_rank = rank
         if phase == "end":
-            self._sleep_fixed(0.16)
+            self._sleep_endpoint_pacing("single_mode_venus/venus_race_end", fallback_floor=0.16)
             try:
                 end_res = self._rpc(
                     "single_mode_venus/venus_race_end",
@@ -1679,6 +1895,7 @@ class MacroCareerRunner:
             phase = "out"
 
         if phase == "out":
+            self._sleep_endpoint_pacing("single_mode_venus/venus_race_out")
             try:
                 out_res = self._rpc(
                     "single_mode_venus/venus_race_out",
@@ -1712,8 +1929,11 @@ class MacroCareerRunner:
         turn = int((state.get("chara_info") or {}).get("turn") or payload.get("current_turn") or 1)
 
         if endpoint.endswith("/master_square"):
-            if self._prev_endpoint_was_master_square:
-                self._sleep_fixed(0.08)
+            self._sleep_endpoint_pacing(
+                endpoint,
+                streak=self._master_square_streak,
+                fallback_floor=0.08 if self._prev_endpoint_was_master_square else 0.0,
+            )
             self._sync_rejected_squares(state)
             prev_live = state.get("live_data_set")
             before_songs = (
@@ -1736,6 +1956,7 @@ class MacroCareerRunner:
             _merge_career_state(state, _unwrap_envelope(res))
             self._reload_career_state(state, reset_master_square=False)
             self._prev_endpoint_was_master_square = True
+            self._master_square_streak += 1
             sq_id = payload.get("square_id", "")
             after_songs = set((state.get("live_data_set") or {}).get("master_live_id_array") or [])
             gained = sorted(after_songs - before_songs) if before_songs is not None else []
@@ -1771,6 +1992,8 @@ class MacroCareerRunner:
 
         if endpoint.endswith("/spirit_use"):
             self._prev_endpoint_was_master_square = False
+            self._master_square_streak = 0
+            self._sleep_endpoint_pacing(endpoint)
             try:
                 res = self._rpc(endpoint, payload)
             except _state_recovery_error_cls() as exc:
@@ -1789,8 +2012,10 @@ class MacroCareerRunner:
 
         if endpoint.endswith("/factor_select"):
             self._prev_endpoint_was_master_square = False
+            self._master_square_streak = 0
             req_turn = int(payload.get("current_turn") or turn)
             skill_ids = payload.get("skill_id_array")
+            self._sleep_endpoint_pacing(endpoint)
             try:
                 if callable(getattr(self.client, "factor_select", None)):
                     res = self.client.factor_select(skill_id_array=skill_ids, current_turn=req_turn)
@@ -1820,8 +2045,10 @@ class MacroCareerRunner:
 
         if endpoint.endswith("/finish"):
             self._prev_endpoint_was_master_square = False
+            self._master_square_streak = 0
             req_turn = int(payload.get("current_turn") or turn)
             lottery_id = int(payload.get("factor_lottery_id") or 1)
+            self._sleep_endpoint_pacing(endpoint)
             if callable(getattr(self.client, "finish_career", None)):
                 res = self.client.finish_career(current_turn=req_turn, factor_lottery_id=lottery_id)
             else:
@@ -1835,6 +2062,8 @@ class MacroCareerRunner:
             return
 
         if endpoint.endswith("/gain_skills"):
+            self._prev_endpoint_was_master_square = False
+            self._master_square_streak = 0
             raw_arr = payload.get("gain_skill_info_array")
             if not isinstance(raw_arr, list):
                 raw_arr = payload.get("skill_select_array") or payload.get("skill_Select_array") or []
@@ -1846,6 +2075,7 @@ class MacroCareerRunner:
             if not skill_items:
                 raise BrainAPIError("gain_skills missing skill items")
             req_turn = int(payload.get("current_turn") or turn)
+            self._sleep_endpoint_pacing(endpoint, item_count=len(skill_items))
             try:
                 if callable(getattr(self.client, "gain_skills", None)):
                     res = self.client.gain_skills(skill_items, req_turn)
@@ -1859,7 +2089,14 @@ class MacroCareerRunner:
                     raise
                 if len(skill_items) > 1 and callable(getattr(self.client, "gain_skills", None)):
                     bought_any = False
-                    for item in skill_items:
+                    for sk_idx, item in enumerate(skill_items):
+                        self._sleep_endpoint_pacing(
+                            endpoint,
+                            streak=sk_idx,
+                            item_count=1,
+                            scale=0.35,
+                            allow_distraction=False,
+                        )
                         try:
                             res_i = self.client.gain_skills([item], req_turn)
                             _merge_career_state(state, _unwrap_envelope(res_i))
@@ -1887,12 +2124,13 @@ class MacroCareerRunner:
                 return
             _merge_career_state(state, _unwrap_envelope(res))
             self._reload_career_state(state)
-            sids_str = ", ".join(str(it["skill_id"]) for it in skill_items)
+            sids_str = ", ".join(terminal_skill_name(it["skill_id"]) for it in skill_items)
             label = f"Learned skill {sids_str}" if len(skill_items) == 1 else f"Learned {len(skill_items)} skills ({sids_str})"
             self._record_history(turn, "Skill", label, f"SP left: {(state.get('chara_info') or {}).get('skill_point', 0)}")
             return
 
         self._prev_endpoint_was_master_square = False
+        self._master_square_streak = 0
 
         if endpoint.endswith("/load"):
             self._reload_career_state(state, reset_master_square=False)
@@ -1915,8 +2153,18 @@ class MacroCareerRunner:
                         cmd_type = int(row.get("command_type") or 0)
                         break
             is_training = cmd_type == 1 or eff_cmd_id in _TRAINING_COMMAND_IDS
+            chara_before = state.get("chara_info") if isinstance(state.get("chara_info"), dict) else {}
+            hp_before = int(chara_before.get("vital") or 100)
+            max_hp_before = max(1, int(chara_before.get("max_vital") or 100))
             pre_turn, pre_sum, pre_sp = _stat_sum_and_sp(state.get("chara_info"))
-            self._sleep_turn_pacing()
+            try:
+                self._sleep_turn_pacing(
+                    turn=turn,
+                    low_energy=(hp_before < max_hp_before * 0.45),
+                    after_failure=self._last_training_failed,
+                )
+            except TypeError:
+                self._sleep_turn_pacing()
             try:
                 res = self._rpc(endpoint, payload)
             except _state_recovery_error_cls() as exc:
@@ -1958,6 +2206,7 @@ class MacroCareerRunner:
                 and post_turn > pre_turn
                 and (post_sum < pre_sum or (post_sum == pre_sum and post_sp <= pre_sp))
             )
+            self._last_training_failed = training_failed
             if training_failed:
                 with self._lock:
                     self._trainings_failed += 1
@@ -1978,8 +2227,16 @@ class MacroCareerRunner:
 
         if endpoint.endswith(("/check_event", "/live_start", "/minigame_end")):
             req_payload = dict(payload)
+            timing = getattr(self.client, "timing", None)
             if endpoint.endswith("/minigame_end") and not isinstance(req_payload.get("result"), dict):
-                req_payload["result"] = _build_crane_result(state.get("chara_info"))
+                req_payload["result"] = _build_crane_result(state.get("chara_info"), timing=timing)
+            if endpoint.endswith("/check_event"):
+                self._sleep_endpoint_pacing("check_event_choice")
+            elif endpoint.endswith("/live_start"):
+                self._sleep_endpoint_pacing(endpoint)
+            else:
+                mg_res_pre = req_payload.get("result") if isinstance(req_payload.get("result"), dict) else {}
+                self._sleep_endpoint_pacing(endpoint, item_count=int(mg_res_pre.get("result_value") or 0))
             res = self._rpc(endpoint, req_payload)
             _merge_career_state(state, _unwrap_envelope(res))
             self._update_telemetry(state)
@@ -2011,6 +2268,7 @@ class MacroCareerRunner:
             )
             return
 
+        self._sleep_endpoint_pacing(endpoint)
         res = self._rpc(endpoint, payload)
         _merge_career_state(state, _unwrap_envelope(res))
         self._update_telemetry(state)
@@ -2091,7 +2349,7 @@ class MacroCareerRunner:
                 if status in (502, 504) and transient_retries < 2:
                     transient_retries += 1
                     self._record_history(turn, "Recovery", f"Brain gateway timeout ({status}); retry {transient_retries}/2", "retry")
-                    self._sleep_fixed(1.5)
+                    self._sleep_retry_pacing(1.15, 2.25)
                     continue
                 if status == 422 and code == "stat_regression" and stat_resets < 2:
                     stat_resets += 1
@@ -2104,7 +2362,7 @@ class MacroCareerRunner:
                 self._record_history(turn, "Recovery", note, "retry")
                 self._close_brain_career(brain)
                 self._resume_pending = True
-                self._sleep_fixed(1.0)
+                self._sleep_retry_pacing(0.75, 1.55)
                 self._reload_career_state(state)
                 turn = self._telemetry_turn
                 continue
@@ -2137,6 +2395,9 @@ class MacroCareerRunner:
     ) -> None:
         self.client = client
         self.brain = brain
+        timing = getattr(client, "timing", None)
+        if timing is not None and callable(getattr(timing, "begin_run", None)):
+            timing.begin_run("career")
 
         try:
             self._set_viewer_hash(client)
@@ -2176,9 +2437,11 @@ class MacroCareerRunner:
                         self._execute_rpc_step(params, state)
                     elif op in ("race_macro", "race_resume_macro"):
                         self._prev_endpoint_was_master_square = False
+                        self._master_square_streak = 0
                         self._execute_race_macro(op, params, state)
                     elif op == "venus_race_macro":
                         self._prev_endpoint_was_master_square = False
+                        self._master_square_streak = 0
                         self._execute_venus_race_macro(params, state)
                     elif op == "terminal_skills":
                         if not _autobuy_skills_enabled(self._runtime_dir):

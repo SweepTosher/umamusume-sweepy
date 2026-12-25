@@ -464,6 +464,8 @@ object PrivateFiles {
     }
 }
 
+internal const val DEFAULT_LEGEND = 10026
+
 data class RuntimeSettings(
     val apiUrl: String,
     val apiKey: String,
@@ -473,6 +475,7 @@ data class RuntimeSettings(
     val selectedMode: String = DEFAULT_MODEL_MODE,
     val cmConfig: LinkedHashMap<String, Any?>,
     val parentConfig: LinkedHashMap<String, Any?> = defaultParentConfigMap(),
+    val dailyConfig: Map<String, Any?> = mapOf("daily_legend_race_id" to DEFAULT_LEGEND),
 )
 
 val PARENT_FILTER_ROW_WIDTHS: List<Int> = listOf(14, 4, 2, 4, 2, 4, 4, 4, 2)
@@ -692,6 +695,7 @@ class RuntimeStore(runtimeDir: Path) {
         "selected_mode" to normalizeModelMode(settings.selectedMode),
         "cm_config" to normalizeCmConfig(settings.cmConfig),
         "parent_config" to normalizeParentConfig(settings.parentConfig),
+        "dailies_config" to settings.dailyConfig,
     )
 
     private fun ensureDefaults() {
@@ -758,6 +762,9 @@ class RuntimeStore(runtimeDir: Path) {
             selectedMode = selMode,
             cmConfig = normalizeCmConfig(raw["cm_config"]),
             parentConfig = normalizeParentConfig(raw["parent_config"]),
+            dailyConfig = JsonCodec.asMap(raw["dailies_config"]).orEmpty().toMutableMap().apply {
+                if (JsonCodec.asInt(get("daily_legend_race_id")) <= 0) put("daily_legend_race_id", DEFAULT_LEGEND)
+            },
         )
     }
 
@@ -778,6 +785,7 @@ class RuntimeStore(runtimeDir: Path) {
             selectedMode = selMode,
             cmConfig = normalizeCmConfig(settings.cmConfig),
             parentConfig = normalizeParentConfig(settings.parentConfig),
+            dailyConfig = settings.dailyConfig,
         )
         memoryApiKey = cleanKey
         if (persistApiKey) {
@@ -849,6 +857,19 @@ class RuntimeStore(runtimeDir: Path) {
         val cur = loadSettings()
         val merged = LinkedHashMap<String, Any?>(cur.cmConfig).apply { putAll(patch) }
         saveSettings(cur.copy(cmConfig = normalizeCmConfig(merged))).cmConfig
+    }
+
+    fun setDailyConfig(body: Map<String, Any?>): Map<String, Any?> = synchronized(lock) {
+        val cur = loadSettings()
+        val config = JsonCodec.asMap(body["config"]) ?: return cur.dailyConfig
+        val next = mapOf(
+            "daily_race_id" to JsonCodec.asInt(config["daily_race_id"], 4).coerceIn(1, 8),
+            "daily_legend_race_id" to (JsonCodec.asInt(config["daily_legend_race_id"]).takeIf { it > 0 } ?: DEFAULT_LEGEND),
+            "humanize_timings" to (config["humanize_timings"] != false),
+            "club_shoe_id" to JsonCodec.asInt(config["club_shoe_id"]).takeIf { it in listOf(1, 4, 7, 10, 13) }.let { it ?: 1 },
+            "tt_opponent_strength" to JsonCodec.asInt(config["tt_opponent_strength"], 2).coerceIn(1, 3),
+        )
+        saveSettings(cur.copy(dailyConfig = next), persistApiKey = false).dailyConfig
     }
 
     fun setParentConfig(

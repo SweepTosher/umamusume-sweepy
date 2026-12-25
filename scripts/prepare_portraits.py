@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Import full uncropped trainee PNG portraits into public/chara/.
-
-Copies source PNGs verbatim (without destructive cropping) so the browser UI can
-dynamically frame, resize, and adapt deadspace in real time per image and layout
-state, while never referencing external desktop folders at runtime.
-"""
 
 from __future__ import annotations
 

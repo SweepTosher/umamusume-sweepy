@@ -29,6 +29,7 @@ from sweepy.config import (
     is_model_unlocked,
     is_scenario_supported,
     model_label,
+    normalize_dailies_config,
     normalize_model_mode,
     normalize_parent_config,
     normalize_scenario_id,
@@ -36,6 +37,7 @@ from sweepy.config import (
     scenario_label,
     supported_scenario_ids,
 )
+from sweepy.dailies import DAILY_LEGENDS, DailyChoreRunner
 from sweepy.macro_runner import MacroCareerRunner
 from sweepy.qr_svg import render_qr_svg
 from sweepy.stripper import (
@@ -44,7 +46,11 @@ from sweepy.stripper import (
     trained_chara_index,
     unwrap_data,
 )
-from sweepy.umadump_export import export_filename
+from sweepy.umadump_export import (
+    build_collection_export,
+    build_veterans_export,
+    export_filename,
+)
 from uma_headless import SteamTicketError
 from uma_headless.device import read_device_state
 
@@ -157,6 +163,7 @@ class SweepyAppState:
             runtime_dir=self.config.runtime_dir,
         )
         self.runner.set_burn_clocks(self.config.load_settings()["burn_clocks"])
+        self.dailies = DailyChoreRunner()
 
         self._provider_factory = provider_factory
         self._bootstrap_fn = bootstrap_fn
@@ -425,6 +432,7 @@ class SweepyAppState:
         sel_mode = normalize_model_mode(settings.get("selected_mode"), DEFAULT_MODEL_MODE)
         if not is_model_unlocked(sel_scen, sel_mode):
             sel_mode = DEFAULT_MODEL_MODE
+        key_seed, key_rotated = self.config.consume_api_key_seed_info()
         base: dict[str, Any] = {
             "ok": True,
             "logged_in": logged_in,
@@ -435,7 +443,8 @@ class SweepyAppState:
                 "api_key_masked": _mask_api_key(settings["api_key"]),
                 "online": brain_online,
                 "health": brain_health,
-                "api_key_seed": self.config.consume_api_key_seed(),
+                "api_key_seed": key_seed,
+                "api_key_rotated": key_rotated,
             },
             "api_url": settings["api_url"],
             "has_api_key": bool(settings["api_key"]),
@@ -454,6 +463,10 @@ class SweepyAppState:
             "parent_config": parent_cfg,
             "parent_catalog": self.catalog.parent_metadata() if parent_enabled else None,
             "veterans": self.catalog.format_veterans(raw_acc) if cm_enabled and logged_in and raw_acc is not None else [],
+            "dailies_config": normalize_dailies_config(settings.get("dailies_config")),
+            "daily_legends": DAILY_LEGENDS,
+            "dailies": self.dailies.snapshot(),
+            "account_summary": self.catalog.format_account_summary(raw_acc) if logged_in and raw_acc is not None else None,
             "device_state": dict(self._device_state) if isinstance(self._device_state, dict) else None,
             "runner": runner_snapshot,
             "account": account,
@@ -665,6 +678,7 @@ class SweepyAppState:
     def _teardown(self, *, forget_credentials: bool) -> None:
         with self._auth_lock:
             self.runner.stop()
+            self.dailies.stop()
             with self._lock:
                 client = self._client
                 provider = self._provider
@@ -880,6 +894,8 @@ class SweepyAppState:
                 if not any(is_model_unlocked(sid, req_mode) for sid in supported_scenario_ids()):
                     raise ModeSealedError(f"{model_label(req_mode)} is sealed")
 
+            if self.dailies.running:
+                raise ValueError("Stop Auto-Dailies before resuming a career")
             probe_data, active_scen = self._probe_active_career(client)
             if req_scen is not None and active_scen != req_scen:
                 raise ValueError(
@@ -950,7 +966,7 @@ class SweepyAppState:
 
     def _save_rotated_key(self, api_key: str) -> None:
         try:
-            self.config.update_settings(api_key=str(api_key))
+            self.config.set_rotated_api_key(str(api_key))
         except (OSError, ValueError) as exc:
             print(f"sweepy: brain key not persisted: {exc}", file=sys.stderr)
 
@@ -980,6 +996,150 @@ class SweepyAppState:
             "ok": True,
             "runner": self.runner.snapshot(),
         }
+
+    def _merge_refreshed_account(self, raw_data: dict[str, Any]) -> dict[str, Any]:
+        latest = unwrap_data(raw_data)
+        with self._lock:
+            prev = self._raw_account_data if isinstance(self._raw_account_data, dict) else {}
+            merged = dict(prev)
+            merged.update(latest)
+            if prev.get("trained_chara_array") and not latest.get("trained_chara_array") and not latest.get("trained_chara"):
+                merged["trained_chara_array"] = prev["trained_chara_array"]
+            self._raw_account_data = merged
+            self._dashboard = self.catalog.format_account_status(merged)
+            return merged
+
+    def account_summary(self, *, refresh: bool = False) -> dict[str, Any]:
+        with self._lock:
+            client = self._client
+            raw_acc = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
+        if client is None:
+            raise ValueError("Not logged in")
+        if refresh and not self.runner.running and not self.dailies.running:
+            fresh = client.login(read_info=False)
+            if isinstance(fresh, dict):
+                raw_acc = self._merge_refreshed_account(fresh)
+        if raw_acc is None:
+            raise ValueError("No account data loaded")
+        dashboard = self.catalog.format_account_status(raw_acc)
+        summary = self.catalog.format_account_summary(raw_acc)
+        with self._lock:
+            self._dashboard = dashboard
+        vets = self.catalog.format_veterans(raw_acc)
+        return {
+            "ok": True,
+            "account": dashboard,
+            "summary": summary,
+            "veterans": vets,
+        }
+
+    def collection_export(self, *, refresh: bool = False) -> dict[str, Any]:
+        with self._lock:
+            client = self._client
+            raw_acc = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
+        if client is None:
+            raise ValueError("Not logged in")
+        if refresh and not self.runner.running and not self.dailies.running:
+            fresh = client.login(read_info=False)
+            if isinstance(fresh, dict):
+                raw_acc = self._merge_refreshed_account(fresh)
+        if raw_acc is None:
+            raise ValueError("No account data loaded")
+        payload = build_collection_export(raw_acc)
+        return {
+            "ok": True,
+            "json": payload,
+            "filename": export_filename({}, name="collection", suffix="umadump"),
+            "counts": {
+                "cards": len(payload.get("card_list") or []),
+                "supports": len(payload.get("support_card_list") or []),
+                "items": len(payload.get("item_list") or []),
+            },
+        }
+
+    def veterans_export(self, *, refresh: bool = False) -> dict[str, Any]:
+        with self._lock:
+            client = self._client
+            raw_acc = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
+        if client is None:
+            raise ValueError("Not logged in")
+        if refresh and not self.runner.running and not self.dailies.running:
+            res = client.load_trained_charas()
+            inner = unwrap_data(res)
+            if inner:
+                with self._lock:
+                    merged = dict(self._raw_account_data or {})
+                    if isinstance(inner.get("trained_chara_array"), list):
+                        merged["trained_chara_array"] = inner["trained_chara_array"]
+                    elif isinstance(inner.get("trained_chara"), list):
+                        merged["trained_chara_array"] = inner["trained_chara"]
+                    if isinstance(inner.get("trained_chara_favorite_array"), list):
+                        merged["trained_chara_favorite_array"] = inner["trained_chara_favorite_array"]
+                    self._raw_account_data = merged
+                    self._dashboard = self.catalog.format_account_status(merged)
+                    raw_acc = merged
+        if raw_acc is None:
+            raise ValueError("No account data loaded")
+        payload = build_veterans_export(raw_acc)
+        return {
+            "ok": True,
+            "json": payload,
+            "filename": export_filename({}, name="trained_chara_data", suffix="umadump"),
+            "count": len(payload.get("trained_chara_array") or []),
+        }
+
+    def career_archive_export(self) -> dict[str, Any]:
+        export = self.runner.career_archive_export()
+        if export is None:
+            raise ValueError("No career archive captured in this session yet")
+        return {"ok": True, **export}
+
+    def race_replays_export(self) -> dict[str, Any]:
+        export = self.runner.race_replays_export()
+        return {"ok": True, **export}
+
+    def dailies_status(self) -> dict[str, Any]:
+        snap = self.dailies.snapshot()
+        settings = self.config.load_settings()
+        snap["config"] = normalize_dailies_config(settings.get("dailies_config"))
+        return {"ok": True, "dailies": snap}
+
+    def set_dailies_config(self, body: dict[str, Any]) -> dict[str, Any]:
+        patch = body.get("config") if isinstance(body.get("config"), dict) else body
+        if not isinstance(patch, dict):
+            raise ValueError("Invalid dailies config payload")
+        saved = self.config.set_dailies_config(patch)
+        return {"ok": True, "dailies_config": saved}
+
+    def start_dailies(self, body: dict[str, Any]) -> dict[str, Any]:
+        with self._auth_lock:
+            with self._lock:
+                client = self._client
+                raw_acc = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
+            if client is None:
+                raise ValueError("Not logged in")
+            if self.runner.running:
+                raise ValueError("Stop the career runner before running Auto-Dailies")
+            if self.dailies.running:
+                return {"ok": True, "already_running": True, "dailies": self.dailies.snapshot()}
+            patch = body.get("config") if isinstance(body.get("config"), dict) else None
+            if patch is not None:
+                cfg = self.config.set_dailies_config(patch)
+            else:
+                cfg = normalize_dailies_config(self.config.load_settings().get("dailies_config"))
+            tasks = body.get("tasks") if isinstance(body, dict) else None
+            snap = self.dailies.start(
+                client,
+                tasks=tasks if tasks is not None else "all",
+                config=cfg,
+                raw_account=raw_acc,
+                on_account_refresh=self._merge_refreshed_account,
+            )
+            return {"ok": True, "dailies": snap, "dailies_config": cfg}
+
+    def stop_dailies(self) -> dict[str, Any]:
+        self.dailies.stop()
+        return {"ok": True, "dailies": self.dailies.snapshot()}
 
 
     def _forget_device_state(self) -> None:
@@ -1135,6 +1295,9 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
             if path.startswith("/assets/parent/icons/"):
                 self._send_subdir_file("assets/parent/icons", path[21:], ".webp")
                 return
+            if path.startswith("/assets/sweepy_art/"):
+                self._send_subdir_file("assets/sweepy_art", path[19:], ".webp")
+                return
             if path == "/data/portrait_manifest.json":
                 self._send_file(app_state.public_dir / "data" / "portrait_manifest.json")
                 return
@@ -1158,6 +1321,41 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                 if path == "/api/career/final-turn-export":
                     export = app_state.final_turn_export()
                     if parse_qs(target.query).get("download") == ["1"]:
+                        safe_name = str(export.get("filename") or "umadump.json").replace('"', "").replace(";", "")
+                        raw_json = json.dumps(export["json"], indent=2, ensure_ascii=False).encode("utf-8")
+                        self._send_bytes(
+                            200,
+                            "application/json; charset=utf-8",
+                            raw_json,
+                            extra_headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+                        )
+                        return
+                    self._send_json(200, export)
+                    return
+                if path == "/api/account/summary":
+                    fresh = parse_qs(target.query).get("fresh") == ["1"]
+                    self._send_json(200, app_state.account_summary(refresh=fresh))
+                    return
+                if path == "/api/utilities/dailies":
+                    self._send_json(200, app_state.dailies_status())
+                    return
+                if path in (
+                    "/api/export/collection",
+                    "/api/export/veterans",
+                    "/api/export/career",
+                    "/api/export/replays",
+                ):
+                    qs = parse_qs(target.query)
+                    fresh = qs.get("fresh") == ["1"]
+                    if path == "/api/export/collection":
+                        export = app_state.collection_export(refresh=fresh)
+                    elif path == "/api/export/veterans":
+                        export = app_state.veterans_export(refresh=fresh)
+                    elif path == "/api/export/career":
+                        export = app_state.career_archive_export()
+                    else:
+                        export = app_state.race_replays_export()
+                    if qs.get("download") == ["1"]:
                         safe_name = str(export.get("filename") or "umadump.json").replace('"', "").replace(";", "")
                         raw_json = json.dumps(export["json"], indent=2, ensure_ascii=False).encode("utf-8")
                         self._send_bytes(
@@ -1240,6 +1438,15 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                     return
                 if path == "/api/career/runner/stop":
                     self._send_json(200, app_state.stop_runner())
+                    return
+                if path == "/api/utilities/dailies/config":
+                    self._send_json(200, app_state.set_dailies_config(body))
+                    return
+                if path == "/api/utilities/dailies/run":
+                    self._send_json(200, app_state.start_dailies(body))
+                    return
+                if path == "/api/utilities/dailies/stop":
+                    self._send_json(200, app_state.stop_dailies())
                     return
             except ModeSealedError as exc:
                 self._send_json(403, {"ok": False, "error": "mode_sealed", "detail": str(exc)})

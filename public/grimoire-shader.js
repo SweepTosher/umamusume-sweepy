@@ -613,22 +613,6 @@ void main() {
             };
         }
 
-        if (mode === "parent_farmer") {
-            return {
-                accent: [0.92, 0.66, 0.32],
-                forgeGain: 0.0,
-                emberGain: 0.0,
-                activeCount: 0,
-                grainGain: 0.006,
-                grainAttenMode: 1.0,
-                forgeCenter: [0.72, 0.56],
-                faceShield: [0.66, 0.42, 0.14, 0.18],
-                running: false,
-                goddessMix: 0.0,
-                allowFlare: false,
-            };
-        }
-
         if (view === "gl") {
             return {
                 accent: running ? [0.98, 0.72, 0.34] : [0.92, 0.58, 0.30],

@@ -1170,7 +1170,6 @@ button:disabled {
 
 .career-proscenium {
   position: relative;
-  isolation: isolate;
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;
@@ -1713,7 +1712,7 @@ body[data-running="1"] #stop-career-btn:hover:not(:disabled) {
   background: #ffe2a2;
   box-shadow: 0 0 9px #ffb04f;
 }
-[data-standby="1"] .milestone-rail, [data-mode="parent_farmer"] .milestone-rail { display:none; }
+[data-standby="1"] .milestone-rail { display:none; }
 
 .run-modifiers {
   flex-direction: row;
@@ -2022,124 +2021,44 @@ body[data-running="1"] #stop-career-btn:hover:not(:disabled) {
 }
 
 body[data-mode="parent_farmer"] .topbar {
-  background: rgba(10, 7, 9, 0.94);
+  background: rgba(10, 7, 9, 0.92);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--rule-hair);
 }
 
-body[data-view="gm"][data-mode="parent_farmer"] .book-cover {
+body[data-mode="parent_farmer"] .book-cover {
   flex: 0 0 auto;
 }
 
-body[data-view="gm"][data-mode="parent_farmer"] .art-gm {
-  opacity: 0.22;
-}
-
-body[data-view="gm"][data-mode="parent_farmer"] .art-gl {
-  opacity: 0;
-}
-
-body[data-view="gm"][data-mode="parent_farmer"] .stage-art-vignette {
-  background:
-    linear-gradient(
-      to bottom,
-      rgba(10, 7, 9, 0.56) 0%,
-      rgba(10, 7, 9, 0.72) 14%,
-      rgba(10, 7, 9, 0.88) 28%,
-      rgba(10, 7, 9, 0.94) 100%
-    ),
-    radial-gradient(ellipse 68% 64% at 68% 30%, transparent 18%, rgba(10, 7, 9, 0.68) 100%);
-}
-
-body[data-view="gm"][data-mode="parent_farmer"] .atelier-grid {
-  max-width: 1440px;
+body[data-mode="parent_farmer"] .atelier-grid {
   min-height: 0;
-  padding: calc(var(--bar-h) + env(safe-area-inset-top, 0px) + 0.65rem) var(--edge-pad) 0.85rem;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: end;
-  gap: 0.8rem 1.8rem;
+  padding-bottom: 1.35rem;
 }
 
-body[data-view="gm"][data-mode="parent_farmer"] .apron-bay-vitals,
-body[data-view="gm"][data-mode="parent_farmer"] #overview-panel,
-body[data-view="gm"][data-mode="parent_farmer"] .run-modifiers,
-body[data-view="gm"][data-mode="parent_farmer"] .apron-bay-log,
-body[data-view="gm"][data-mode="parent_farmer"] #folio-kicker,
-body[data-view="gm"][data-mode="parent_farmer"] #folio-chara-sub,
-body[data-view="gm"][data-mode="parent_farmer"] .stage-meta-rail {
-  display: none;
-}
-
-body[data-view="gm"][data-mode="parent_farmer"] .atelier-left {
-  gap: 0.48rem;
+body[data-mode="parent_farmer"] .career-proscenium[data-standby="1"] .atelier-left {
   justify-content: flex-start;
   padding-bottom: 0;
 }
 
-body[data-view="gm"][data-mode="parent_farmer"] .career-proscenium[data-standby="1"] .atelier-left {
-  justify-content: flex-start;
-  padding-bottom: 0;
-}
-
-body[data-view="gm"][data-mode="parent_farmer"] .mode-bar {
-  justify-content: flex-start;
-  gap: 0.35rem 1.25rem;
-}
-
-body[data-view="gm"][data-mode="parent_farmer"] .hero-band {
-  flex-direction: row;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 0.5rem 1.35rem;
-}
-
-body[data-view="gm"][data-mode="parent_farmer"] .hero-trainee-lockup {
-  align-items: center;
-  gap: 0.72rem;
-}
-
-body[data-view="gm"][data-mode="parent_farmer"] #folio-showcase.trainee-card-wrap {
-  width: 44px;
-  height: 44px;
-  border-radius: 50%;
-}
-
-body[data-view="gm"][data-mode="parent_farmer"] .career-name {
-  font-size: clamp(1.38rem, 2.05vw, 1.88rem);
-  line-height: 1.06;
-}
-
-body[data-view="gm"][data-mode="parent_farmer"] .hero-turn {
-  flex-direction: row;
-  align-items: baseline;
-  gap: 0.45rem;
-  margin-left: 0;
-  padding-left: 0.95rem;
-  border-left: 1px solid rgba(241, 207, 142, 0.24);
-}
-
-body[data-view="gm"][data-mode="parent_farmer"] .stage-cmd-row {
-  margin-top: 0;
-}
-
-body[data-view="gm"][data-mode="parent_farmer"] .exec-status-line {
-  flex-basis: 100%;
-}
-
-body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
-  font-size: clamp(1.36rem, 1.95vw, 1.82rem);
+body[data-mode="parent_farmer"] .apron-bay-log .table-wrap {
+  max-height: 11.5rem;
 }
 
 .panel-band {
   position: relative;
-  z-index: 6;
+  z-index: 5;
   flex: 1 1 auto;
-  background: transparent;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  border-top: 0;
-  padding: 0.85rem var(--edge-pad) 2.2rem;
+  background: linear-gradient(
+    to bottom,
+    rgba(10, 7, 9, 0.80) 0%,
+    rgba(10, 7, 9, 0.94) 5.5rem,
+    rgba(10, 7, 9, 0.96) 100%
+  );
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  border-top: 1px solid var(--rule-hair);
+  padding: 1.15rem var(--edge-pad) 2.4rem;
 }
 
 .panel-sheet-inner {
@@ -3959,7 +3878,7 @@ body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
     justify-content: center;
   }
 
-  body[data-view="gm"][data-mode="parent_farmer"] .atelier-left {
+  body[data-mode="parent_farmer"] .atelier-left {
     justify-content: flex-start;
   }
 }
@@ -4119,29 +4038,6 @@ body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
 
   .career-proscenium[data-standby="1"] .hero-band {
     margin-top: 0.5rem;
-  }
-
-  body[data-view="gm"][data-mode="parent_farmer"] .stage-art-layer {
-    top: 0;
-    height: 100%;
-    bottom: 0;
-  }
-
-  body[data-view="gm"][data-mode="parent_farmer"] .atelier-grid {
-    grid-template-columns: minmax(0, 1fr) auto;
-    align-items: end;
-    padding: calc(var(--bar-h) + env(safe-area-inset-top, 0px) + 0.6rem) var(--edge-pad) 0.9rem;
-    background: transparent;
-  }
-
-  body[data-view="gm"][data-mode="parent_farmer"] .atelier-right {
-    order: 0;
-  }
-
-  body[data-view="gm"][data-mode="parent_farmer"] .stage-wing-right {
-    border-top: 0;
-    border-bottom: 0;
-    padding: 0;
   }
 
   .util-atelier,
@@ -4480,16 +4376,6 @@ body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
   .util-result-row {
     grid-template-columns: 6.2rem minmax(0, 1fr);
     gap: 0.5rem;
-  }
-
-  body[data-view="gm"][data-mode="parent_farmer"] .atelier-grid {
-    grid-template-columns: 1fr;
-    padding: calc(var(--bar-h) + env(safe-area-inset-top, 0px) + 0.6rem) var(--edge-pad) 0.85rem;
-  }
-
-  body[data-view="gm"][data-mode="parent_farmer"] .hero-band {
-    flex-direction: column;
-    align-items: flex-start;
   }
 
   .parent-filter-row {
@@ -5025,7 +4911,7 @@ body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
 #dashboard-book .stage-cmd-row button { min-width: 90px; }
 
 @media (min-width: 961px) {
-  body:not([data-mode="parent_farmer"]) #dashboard-book[data-standby="0"] .atelier-left {
+  #dashboard-book[data-standby="0"] .atelier-left {
     display: grid;
     grid-template-columns: minmax(0,1fr) minmax(0,1fr);
     grid-template-rows: auto auto auto auto minmax(170px,1fr);
@@ -5035,13 +4921,20 @@ body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
     min-height: min-content;
     padding: 0;
   }
+  body[data-mode="parent_farmer"] #dashboard-book[data-standby="0"] .atelier-left {
+    height: auto;
+    grid-template-rows: auto auto auto auto auto;
+  }
+  body[data-mode="parent_farmer"] #dashboard-book .apron-bay-log {
+    min-height: 0;
+  }
   .atelier-grid { grid-template-columns: clamp(550px,43vw,735px) 1fr; }
   .mode-bar, .hero-band, .run-modifiers, .apron-bay-log { grid-column: 1 / -1; }
   .run-modifiers { grid-row: 3; }
   .hero-band { gap: 11px; }
-  body:not([data-mode="parent_farmer"]) #dashboard-book .hero-turn { padding-left: 20px; border-left: 1px solid #f1cf8e44; }
-  body:not([data-mode="parent_farmer"]) #dashboard-book .turn-num { font-size: clamp(36px,3vw,52px); }
-  body:not([data-mode="parent_farmer"]) #dashboard-book .career-name { font-size: clamp(31px,2.7vw,49px); }
+  #dashboard-book .hero-turn { padding-left: 20px; border-left: 1px solid #f1cf8e44; }
+  #dashboard-book .turn-num { font-size: clamp(36px,3vw,52px); }
+  #dashboard-book .career-name { font-size: clamp(31px,2.7vw,49px); }
   .stage-meta-rail { gap: 10px 20px; }
   #dashboard-book .meta-chip strong, #dashboard-book .account-pill strong { font-size: 13px; }
   #dashboard-book .stage-cmd-row { margin: 3px 0 0; }
@@ -5071,12 +4964,6 @@ body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
 #utilities-book .util-dl-row dt { color: #dfd3c7; font-size: 13px; }
 #utilities-book .util-dl-row dd { font-size: 14px; }
 #utilities-book .util-shoes-row { gap: 10px; }
-body[data-mode="parent_farmer"] #dashboard-book .stage-art-layer {
-  background: #0b080a url(/assets/sweepy_art/cinema_parent.webp) center 25% / cover;
-}
-body[data-mode="parent_farmer"] #dashboard-book .stage-art-img { display: none; }
-body[data-mode="parent_farmer"] #dashboard-book .stage-art-vignette { background: #0b080ada; }
-body[data-mode="parent_farmer"] #dashboard-book .hero-trainee-lockup { width: auto; }
 @media (max-width: 960px) {
   :root {
     --phone-foot: calc(62px + env(safe-area-inset-bottom,0px));
@@ -5087,26 +4974,27 @@ body[data-mode="parent_farmer"] #dashboard-book .hero-trainee-lockup { width: au
     padding-left: max(var(--edge-pad),env(safe-area-inset-left,0px));
     padding-right: max(var(--edge-pad),env(safe-area-inset-right,0px));
   }
-  body:not([data-mode="parent_farmer"]) #dashboard-book .stage-art-layer {
+  #dashboard-book .stage-art-layer {
     position: absolute;
     top: calc(var(--bar-h) + env(safe-area-inset-top,0px));
     height: var(--portrait-h);
     bottom: auto;
   }
-  body[data-mode="parent_farmer"] #dashboard-book .stage-art-layer {
-    position: fixed;
-    inset: 0;
-    height: 100%;
-  }
   #dashboard-book .stage-art-img { object-position: 84% 14%; }
   #dashboard-book .stage-art-vignette {
     background: linear-gradient(0deg,#0a0709,transparent 65%),linear-gradient(90deg,#0a07099c, transparent 78%);
   }
-  body:not([data-mode="parent_farmer"]) #dashboard-book .atelier-grid {
+  #dashboard-book .atelier-grid {
     grid-template-columns: 1fr;
     padding-top: calc(var(--bar-h) + env(safe-area-inset-top,0px) + var(--portrait-h) - 84px);
     padding-bottom: calc(var(--phone-foot) + 14px);
     background: none;
+  }
+  body[data-mode="parent_farmer"] #dashboard-book .atelier-grid {
+    padding-bottom: 14px;
+  }
+  body[data-mode="parent_farmer"] #parent-panel {
+    padding-bottom: calc(var(--phone-foot) + 22px);
   }
   #dashboard-book .atelier-left { gap: 12px; min-width: 0; }
   #dashboard-book .mode-bar { gap: 8px; justify-content: space-between; }
@@ -5155,18 +5043,11 @@ body[data-mode="parent_farmer"] #dashboard-book .hero-trainee-lockup { width: au
   #parent-panel .parent-sched-controls .ink-action-btn { min-height: 36px; padding-inline: 0.38rem; }
   #parent-panel .parent-sched-controls .ink-action-group { flex-wrap: nowrap; }
   #parent-panel .parent-ctrl-tail button { min-height: 44px; }
-  body:not([data-mode="parent_farmer"]) #dashboard-book .stage-meta-rail { display: flex; gap: 8px 12px; }
-  body:not([data-mode="parent_farmer"]) #dashboard-book .stage-meta-rail .meta-chip:not(#race-summary) { display: none; }
-  body[data-mode="parent_farmer"] #dashboard-book .hero-turn {
-    flex-direction: row;
-    align-items: baseline;
-    padding-left: 0.65rem;
-  }
-  body[data-mode="parent_farmer"] #dashboard-book .turn-num { font-size: 22px; }
-  body[data-mode="parent_farmer"] #dashboard-book .career-name { font-size: clamp(20px, 5vw, 26px); }
+  #dashboard-book .stage-meta-rail { display: flex; gap: 8px 12px; }
+  #dashboard-book .stage-meta-rail .meta-chip:not(#race-summary) { display: none; }
   #dashboard-book .career-name { font-size: clamp(21px,5.7vw,31px); }
-  body:not([data-mode="parent_farmer"]) #dashboard-book[data-standby="0"] .career-pages { display: flex; border-bottom: 1px solid #efd8c32e; }
-  body:not([data-mode="parent_farmer"]) #dashboard-book[data-standby="0"] .career-pages button {
+  #dashboard-book[data-standby="0"] .career-pages { display: flex; border-bottom: 1px solid #efd8c32e; }
+  #dashboard-book[data-standby="0"] .career-pages button {
     flex: 1;
     height: 44px;
     color: #ccbcac;
@@ -5175,8 +5056,8 @@ body[data-mode="parent_farmer"] #dashboard-book .hero-trainee-lockup { width: au
     border: 0;
     border-bottom: 2px solid transparent;
   }
-  body:not([data-mode="parent_farmer"]) #dashboard-book[data-standby="0"] .career-pages button[aria-pressed="true"] { color: #ffedcb; border-color: #edbd77; }
-  body:not([data-mode="parent_farmer"]) #dashboard-book[data-standby="0"] .stage-cmd-row {
+  #dashboard-book[data-standby="0"] .career-pages button[aria-pressed="true"] { color: #ffedcb; border-color: #edbd77; }
+  #dashboard-book[data-standby="0"] .stage-cmd-row {
     display: flex;
     position: fixed;
     z-index: 20;
@@ -5189,8 +5070,8 @@ body[data-mode="parent_farmer"] #dashboard-book .hero-trainee-lockup { width: au
     padding: 0 max(var(--edge-pad),env(safe-area-inset-right)) env(safe-area-inset-bottom);
     margin: 0;
   }
-  body:not([data-mode="parent_farmer"]) #dashboard-book[data-standby="0"] .stage-cmd-row button { height: 44px; min-width: 80px; }
-  body:not([data-mode="parent_farmer"]) #dashboard-book[data-standby="0"] #hud-runner-badge {
+  #dashboard-book[data-standby="0"] .stage-cmd-row button { height: 44px; min-width: 80px; }
+  #dashboard-book[data-standby="0"] #hud-runner-badge {
     position: fixed;
     z-index: 21;
     bottom: calc(24px + env(safe-area-inset-bottom));
@@ -5199,9 +5080,9 @@ body[data-mode="parent_farmer"] #dashboard-book .hero-trainee-lockup { width: au
     padding: 0;
     font-size: 12px;
   }
-  body:not([data-mode="parent_farmer"]) #dashboard-book[data-standby="0"]:not([data-pane="overview"]) :is(.apron-bay-vitals,#overview-panel),
-  body:not([data-mode="parent_farmer"]) #dashboard-book[data-standby="0"]:not([data-pane="log"]) .apron-bay-log,
-  body:not([data-mode="parent_farmer"]) #dashboard-book[data-standby="0"]:not([data-pane="controls"]) .run-modifiers { display: none; }
+  #dashboard-book[data-standby="0"]:not([data-pane="overview"]) :is(.apron-bay-vitals,#overview-panel),
+  #dashboard-book[data-standby="0"]:not([data-pane="log"]) .apron-bay-log,
+  #dashboard-book[data-standby="0"]:not([data-pane="controls"]) .run-modifiers { display: none; }
   #dashboard-book .apron-bay-vitals, #dashboard-book .apron-bay-log { border-top: 0; padding-top: 4px; }
   #dashboard-book .run-modifiers, #dashboard-book .action-toggles { flex-direction: column; align-items: stretch; }
   #dashboard-book .toggle-line, #utilities-book .toggle-line, #dashboard-book .num-input { min-height: 44px; }
@@ -5223,7 +5104,7 @@ body[data-mode="parent_farmer"] #dashboard-book .hero-trainee-lockup { width: au
   #dashboard-book .stage-art-layer { position: fixed; top: 0; height: 100svh; }
   #dashboard-book .stage-art-img { object-position: right top; }
   #dashboard-book .stage-art-vignette { background: linear-gradient(90deg,#0a0709 8%,#0a0709ef 46%,transparent 74%); }
-  body:not([data-mode="parent_farmer"]) #dashboard-book .atelier-grid {
+  #dashboard-book .atelier-grid {
     padding-top: calc(var(--bar-h) + env(safe-area-inset-top) + 6px);
     grid-template-columns: minmax(325px,52vw) 1fr;
   }
@@ -5252,8 +5133,8 @@ body[data-mode="parent_farmer"] #dashboard-book .hero-trainee-lockup { width: au
   #dashboard-book .atelier-left { gap: 8px; }
   #dashboard-book .hero-trainee-lockup { position: relative; }
   #dashboard-book .hero-identity { flex: 1; }
-  body:not([data-mode="parent_farmer"]) #dashboard-book .hero-turn { position: absolute; right: 0; top: 0; }
-  body:not([data-mode="parent_farmer"]) #dashboard-book .career-name { padding-right: 82px; line-height: 1.2; }
+  #dashboard-book .hero-turn { position: absolute; right: 0; top: 0; }
+  #dashboard-book .career-name { padding-right: 82px; line-height: 1.2; }
   #dashboard-book .hero-sub { margin-top: 5px; }
   #dashboard-book .stage-art-vignette {
     background: linear-gradient(0deg,#0a0709,transparent 69%),linear-gradient(90deg,#0a0709eb 0%,#0a0709aa 38%,transparent 68%);

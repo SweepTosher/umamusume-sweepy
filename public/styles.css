@@ -2021,6 +2021,13 @@ body[data-running="1"] #stop-career-btn:hover:not(:disabled) {
   line-height: 1.5;
 }
 
+body[data-mode="parent_farmer"] .topbar {
+  background: rgba(10, 7, 9, 0.94);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--rule-hair);
+}
+
 body[data-view="gm"][data-mode="parent_farmer"] .book-cover {
   flex: 0 0 auto;
 }
@@ -2067,6 +2074,12 @@ body[data-view="gm"][data-mode="parent_farmer"] .stage-meta-rail {
 body[data-view="gm"][data-mode="parent_farmer"] .atelier-left {
   gap: 0.48rem;
   justify-content: flex-start;
+  padding-bottom: 0;
+}
+
+body[data-view="gm"][data-mode="parent_farmer"] .career-proscenium[data-standby="1"] .atelier-left {
+  justify-content: flex-start;
+  padding-bottom: 0;
 }
 
 body[data-view="gm"][data-mode="parent_farmer"] .mode-bar {
@@ -2093,7 +2106,17 @@ body[data-view="gm"][data-mode="parent_farmer"] #folio-showcase.trainee-card-wra
 }
 
 body[data-view="gm"][data-mode="parent_farmer"] .career-name {
-  font-size: clamp(1.42rem, 2.2vw, 1.95rem);
+  font-size: clamp(1.38rem, 2.05vw, 1.88rem);
+  line-height: 1.06;
+}
+
+body[data-view="gm"][data-mode="parent_farmer"] .hero-turn {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 0.45rem;
+  margin-left: 0;
+  padding-left: 0.95rem;
+  border-left: 1px solid rgba(241, 207, 142, 0.24);
 }
 
 body[data-view="gm"][data-mode="parent_farmer"] .stage-cmd-row {
@@ -2105,7 +2128,7 @@ body[data-view="gm"][data-mode="parent_farmer"] .exec-status-line {
 }
 
 body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
-  font-size: clamp(1.5rem, 2.2vw, 2rem);
+  font-size: clamp(1.36rem, 1.95vw, 1.82rem);
 }
 
 .panel-band {
@@ -2460,7 +2483,19 @@ body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
 }
 
 .parent-sched-controls {
-  align-items: flex-start;
+  align-items: flex-end;
+  gap: 0.7rem 1.45rem;
+}
+
+.parent-sched-controls .parent-field-auto,
+.parent-sched-controls .parent-field-apt {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.parent-sched-controls .parent-field-search {
+  flex: 1 1 13rem;
+  max-width: 22rem;
 }
 
 .parent-sched-controls .ink-action-group,
@@ -2581,6 +2616,20 @@ body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
   box-shadow: inset 0 0 0 1px rgba(226, 160, 74, 0.56);
 }
 
+.parent-turn-cell.is-search-miss {
+  opacity: 0.28;
+}
+
+.parent-turn-cell.is-search-miss:hover {
+  opacity: 0.72;
+}
+
+.parent-search-note {
+  font: 400 0.78rem/1.4 var(--f-ui);
+  color: var(--ink-parchment);
+  padding: 0.35rem 0;
+}
+
 .parent-turn-btn {
   flex: 1 1 auto;
   width: 100%;
@@ -2659,16 +2708,61 @@ body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
   height: 1.4rem;
   border: 0;
   background: transparent;
-  color: var(--tosho-brass-hi);
+  color: rgba(244, 224, 200, 0.42);
   font: 400 0.96rem/1 var(--f-mono);
-  opacity: 0;
+  opacity: 0.32;
   transition: opacity 0.14s ease, color 0.14s ease;
+}
+
+.parent-turn-plus.has-avail {
+  opacity: 0.46;
 }
 
 .parent-turn-cell:hover .parent-turn-plus,
 .parent-turn-btn:hover:not(:disabled) .parent-turn-plus,
 .parent-turn-btn:focus-visible .parent-turn-plus {
-  opacity: 0.85;
+  opacity: 0.95;
+  color: var(--tosho-brass-hi);
+}
+
+.parent-turn-hit {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.24rem;
+  padding: 0.15rem 0.25rem;
+  text-align: center;
+  max-width: 100%;
+}
+
+.parent-turn-hit-name {
+  font: 600 0.72rem/1.2 var(--f-ui);
+  color: var(--ink-bone);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.parent-turn-hit-more {
+  font: 400 0.62rem/1 var(--f-mono);
+  color: var(--ink-umber);
+}
+
+.parent-turn-avail {
+  font: 600 0.56rem/1 var(--f-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  opacity: 0.62;
+}
+
+.parent-turn-avail.is-g1 { color: var(--tosho-brass-hi); }
+.parent-turn-avail.is-g2 { color: #f09aa0; }
+.parent-turn-avail.is-g3 { color: var(--ok); }
+
+.parent-turn-cell:hover .parent-turn-avail {
+  opacity: 0.95;
 }
 
 .parent-turn-foot {
@@ -2919,6 +3013,7 @@ body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
 }
 
 .parent-ev-skills-wrap {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
@@ -3041,10 +3136,19 @@ body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
 }
 
 .parent-skill-suggest {
+  position: absolute;
+  top: calc(100% + 0.25rem);
+  left: 0;
+  z-index: 25;
+  width: min(100%, 24rem);
+  max-height: 14.5rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
-  border: 1px solid rgba(244, 224, 200, 0.14);
-  background: var(--surface-lacquer);
+  border: 1px solid rgba(244, 224, 200, 0.16);
+  background: #140e12;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.78);
 }
 
 .parent-skill-chip {
@@ -3107,6 +3211,10 @@ body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
   color: var(--ink-umber);
 }
 
+.parent-tab-num.is-search {
+  color: var(--tosho-brass-hi);
+}
+
 .parent-skill-name { color: var(--ink-bone); font-family: var(--f-ui); }
 .parent-skill-rank { color: var(--tosho-brass); font-size: 0.66rem; }
 
@@ -3133,6 +3241,7 @@ body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
   width: min(100%, 48rem);
   max-height: 86svh;
   overflow-y: auto;
+  overscroll-behavior: contain;
   background: #110c0f;
   border: 1px solid rgba(244, 224, 200, 0.10);
   border-radius: 2px;
@@ -3208,6 +3317,11 @@ body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
 .parent-pick-card.is-selected {
   background: rgba(226, 160, 74, 0.11);
   box-shadow: inset 2px 0 0 var(--tosho-brass);
+}
+
+.parent-pick-card.is-search-hit:not(.is-selected) {
+  background: rgba(216, 154, 168, 0.08);
+  box-shadow: inset 2px 0 0 var(--rose-plum);
 }
 
 .parent-pick-card.is-incompat {
@@ -4925,9 +5039,9 @@ body[data-view="gm"][data-mode="parent_farmer"] .turn-num {
   .mode-bar, .hero-band, .run-modifiers, .apron-bay-log { grid-column: 1 / -1; }
   .run-modifiers { grid-row: 3; }
   .hero-band { gap: 11px; }
-  #dashboard-book .hero-turn { padding-left: 20px; border-left: 1px solid #f1cf8e44; }
-  #dashboard-book .turn-num { font-size: clamp(36px,3vw,52px); }
-  #dashboard-book .career-name { font-size: clamp(31px,2.7vw,49px); }
+  body:not([data-mode="parent_farmer"]) #dashboard-book .hero-turn { padding-left: 20px; border-left: 1px solid #f1cf8e44; }
+  body:not([data-mode="parent_farmer"]) #dashboard-book .turn-num { font-size: clamp(36px,3vw,52px); }
+  body:not([data-mode="parent_farmer"]) #dashboard-book .career-name { font-size: clamp(31px,2.7vw,49px); }
   .stage-meta-rail { gap: 10px 20px; }
   #dashboard-book .meta-chip strong, #dashboard-book .account-pill strong { font-size: 13px; }
   #dashboard-book .stage-cmd-row { margin: 3px 0 0; }
@@ -4973,11 +5087,16 @@ body[data-mode="parent_farmer"] #dashboard-book .hero-trainee-lockup { width: au
     padding-left: max(var(--edge-pad),env(safe-area-inset-left,0px));
     padding-right: max(var(--edge-pad),env(safe-area-inset-right,0px));
   }
-  #dashboard-book .stage-art-layer {
+  body:not([data-mode="parent_farmer"]) #dashboard-book .stage-art-layer {
     position: absolute;
     top: calc(var(--bar-h) + env(safe-area-inset-top,0px));
     height: var(--portrait-h);
     bottom: auto;
+  }
+  body[data-mode="parent_farmer"] #dashboard-book .stage-art-layer {
+    position: fixed;
+    inset: 0;
+    height: 100%;
   }
   #dashboard-book .stage-art-img { object-position: 84% 14%; }
   #dashboard-book .stage-art-vignette {
@@ -5009,17 +5128,42 @@ body[data-mode="parent_farmer"] #dashboard-book .hero-trainee-lockup { width: au
   #utilities-book .util-chore-grid { row-gap: 0; }
   #utilities-book .util-dailies-actions { gap: 6px; }
   #utilities-book .util-dailies-actions button { padding-inline: 10px; }
-  #parent-panel .parent-sched-controls { display: grid; grid-template-columns: 1fr auto; gap: 10px; }
-  #parent-panel .parent-field-preset, #parent-panel .parent-sched-controls > .cm-field:nth-child(2) { grid-column: 1 / -1; }
-  #parent-panel .parent-field-search { grid-row: 4; }
-  #parent-panel .parent-ctrl-tail { grid-column: 2; grid-row: 4; }
+  #parent-panel .parent-folio-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    width: 100%;
+    gap: 0.25rem 0.5rem;
+  }
+  #parent-panel .parent-folio-tab {
+    justify-content: center;
+    font-size: 0.74rem;
+    gap: 0.3rem;
+    white-space: nowrap;
+  }
+  #parent-panel .parent-sched-controls {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 8px 12px;
+    align-items: end;
+  }
+  #parent-panel .parent-field-auto { grid-column: 1; grid-row: 1; }
+  #parent-panel .parent-field-apt { grid-column: 2; grid-row: 1; }
+  #parent-panel .parent-field-search { grid-column: 1; grid-row: 2; max-width: none; }
+  #parent-panel .parent-ctrl-tail { grid-column: 2; grid-row: 2; }
   #parent-panel .parent-sched-controls .cm-field { width: 100%; min-width: 0; }
   #parent-panel .parent-sched-controls .cm-select { width: 100%; }
-  #parent-panel .parent-sched-controls .ink-action-btn { min-height: 40px; }
+  #parent-panel .parent-sched-controls .ink-action-btn { min-height: 36px; padding-inline: 0.38rem; }
   #parent-panel .parent-sched-controls .ink-action-group { flex-wrap: nowrap; }
   #parent-panel .parent-ctrl-tail button { min-height: 44px; }
-  #dashboard-book .stage-meta-rail { display: flex; gap: 8px 12px; }
-  #dashboard-book .stage-meta-rail .meta-chip:not(#race-summary) { display: none; }
+  body:not([data-mode="parent_farmer"]) #dashboard-book .stage-meta-rail { display: flex; gap: 8px 12px; }
+  body:not([data-mode="parent_farmer"]) #dashboard-book .stage-meta-rail .meta-chip:not(#race-summary) { display: none; }
+  body[data-mode="parent_farmer"] #dashboard-book .hero-turn {
+    flex-direction: row;
+    align-items: baseline;
+    padding-left: 0.65rem;
+  }
+  body[data-mode="parent_farmer"] #dashboard-book .turn-num { font-size: 22px; }
+  body[data-mode="parent_farmer"] #dashboard-book .career-name { font-size: clamp(20px, 5vw, 26px); }
   #dashboard-book .career-name { font-size: clamp(21px,5.7vw,31px); }
   body:not([data-mode="parent_farmer"]) #dashboard-book[data-standby="0"] .career-pages { display: flex; border-bottom: 1px solid #efd8c32e; }
   body:not([data-mode="parent_farmer"]) #dashboard-book[data-standby="0"] .career-pages button {

@@ -37,6 +37,8 @@ const state = {
     parentYearView: "classic",
     parentMinApt: 7,
     parentAptOverride: null,
+    parentAptOverrideCard: "",
+    parentAutoNote: "",
     parentCalSearch: "",
     parentModalTurn: null,
     parentModalGrade: 0,
@@ -691,40 +693,11 @@ function getParentConfig(session) {
     return {
         filter_masks: masks,
         race_schedule: sched,
-        schedule_preset: matchParentSchedulePreset(sched, state.parentCatalog && state.parentCatalog.schedule_presets),
+        schedule_preset: Object.keys(sched).length ? "custom" : "none",
         filter_preset: masks.every((m, idx) => Number(m) === PARENT_FULL_MASKS[idx]) ? "all" : "custom",
         target_skills: targetSkills,
         event_locks: eventLocks,
     };
-}
-
-function matchParentSchedulePreset(sched, presets) {
-    const keys = Object.keys(sched || {}).sort();
-    if (keys.length === 0) {
-        return "none";
-    }
-    if (Array.isArray(presets)) {
-        for (const preset of presets) {
-            if (!preset || !preset.slug || !preset.schedule || typeof preset.schedule !== "object") {
-                continue;
-            }
-            const pKeys = Object.keys(preset.schedule).sort();
-            if (pKeys.length !== keys.length) {
-                continue;
-            }
-            let same = true;
-            for (let i = 0; i < keys.length; i += 1) {
-                if (keys[i] !== pKeys[i] || Number(sched[keys[i]]) !== Number(preset.schedule[pKeys[i]])) {
-                    same = false;
-                    break;
-                }
-            }
-            if (same) {
-                return String(preset.slug);
-            }
-        }
-    }
-    return "custom";
 }
 
 function getLiveWireAptitudes(session) {
@@ -757,6 +730,12 @@ function getLiveWireAptitudes(session) {
 
 function getEffectiveParentAptitudes(session) {
     const wire = getLiveWireAptitudes(session);
+    const career = session && session.account && session.account.career;
+    const cardKey = career && career.active === true ? String(career.card_id || career.name || "") : "";
+    if (state.parentAptOverride && cardKey && state.parentAptOverrideCard && state.parentAptOverrideCard !== cardKey) {
+        state.parentAptOverride = null;
+        state.parentAptOverrideCard = "";
+    }
     if (state.parentAptOverride) {
         return {
             ground: [...state.parentAptOverride.ground],
@@ -782,14 +761,26 @@ function getEffectiveParentAptitudes(session) {
 
 function getParentMandatoryTurns(session, catalog) {
     const career = session && session.account && session.account.career;
-    if (career && career.mandatory_turns && typeof career.mandatory_turns === "object") {
+    if (!career || career.active !== true) {
+        return {};
+    }
+    if (career.mandatory_turns && typeof career.mandatory_turns === "object" && Object.keys(career.mandatory_turns).length > 0) {
         return career.mandatory_turns;
     }
-    const charaId = career && (career.chara_id || (Number(career.card_id || 0) >= 100000 ? Math.floor(Number(career.card_id) / 100) : 0));
+    const charaId = career.chara_id || (Number(career.card_id || 0) >= 100000 ? Math.floor(Number(career.card_id) / 100) : 0);
     if (charaId && catalog && catalog.chara_routes && catalog.chara_routes[String(charaId)]) {
         return catalog.chara_routes[String(charaId)];
     }
     return {};
+}
+
+function parentRaceMatchesQuery(race, q) {
+    if (!q || !race) {
+        return false;
+    }
+    const surf = Number(race.ground) === 2 ? "dirt" : "turf";
+    const hay = `${race.name || ""} ${race.track || ""} ${race.distance || ""}m ${surf} ${race.grade_label || ""}`.toLowerCase();
+    return hay.includes(q);
 }
 
 function getParentRaceHistoryByProgram(session) {
@@ -838,34 +829,25 @@ function buildParentRaceLookup(catalog) {
 function autoSelectParentRaces(maxGrade) {
     const session = state.session;
     const catalog = state.parentCatalog || (session && session.parent_catalog) || {};
-    const turns = Array.isArray(catalog.turns) ? catalog.turns : [];
+    const byTurn = buildParentTurnMap(catalog);
     const apts = getEffectiveParentAptitudes(session);
     const minApt = Number(state.parentMinApt || 7);
     const mandatoryTurns = getParentMandatoryTurns(session, catalog);
-    const career = session && session.account && session.account.career;
-    const curTurn = Number((career && career.turn) || (session && session.runner && session.runner.turn) || 0);
-    const nextSched = {};
 
-    for (const tRow of turns) {
-        const t = Number(tRow.turn);
-        if (t < 14 || t > 72) {
-            continue;
+    const bestForTurn = (t) => {
+        const tRow = byTurn.get(t);
+        if (!tRow || !Array.isArray(tRow.races)) {
+            return null;
         }
-        if (curTurn > 1 && t < curTurn) {
-            continue;
-        }
-        if (mandatoryTurns[String(t)]) {
-            continue;
-        }
-        const compat = (tRow.races || []).filter((r) => {
+        const compat = tRow.races.filter((r) => {
             if (Number(r.grade) > maxGrade) {
                 return false;
             }
             const sc = raceAptGrades(r, apts);
             return sc.gApt >= minApt && sc.dApt >= minApt;
         });
-        if (compat.length === 0) {
-            continue;
+        if (!compat.length) {
+            return null;
         }
         compat.sort((a, b) => {
             if (Number(a.grade) !== Number(b.grade)) {
@@ -881,9 +863,95 @@ function autoSelectParentRaces(maxGrade) {
             }
             return Number(b.fans_1st || 0) - Number(a.fans_1st || 0);
         });
-        nextSched[String(t)] = Number(compat[0].program_id);
+        return compat[0];
+    };
+
+    const weightForRace = (t, r) => {
+        const g = Number(r.grade || 400);
+        const base = g === 100 ? 10000 : (g === 200 ? 2000 : 500);
+        const sc = raceAptGrades(r, apts);
+        const isSummer = (t >= 37 && t <= 40) || (t >= 61 && t <= 64);
+        const summerPen = isSummer && g >= 300 ? 120 : 0;
+        const fansBonus = Math.min(300, Math.floor(Number(r.fans_1st || 0) / 100));
+        return base + sc.min * 20 + sc.sum * 5 + fansBonus - summerPen;
+    };
+
+    const NEG = -1e12;
+    let dp = [0, NEG, NEG];
+    const trace = new Map();
+    const cands = new Map();
+
+    for (let t = 14; t <= 72; t += 1) {
+        const isMand = Boolean(mandatoryTurns[String(t)]);
+        const cand = isMand ? null : bestForTurn(t);
+        cands.set(t, cand);
+        const ndp = [NEG, NEG, NEG];
+        const step = [null, null, null];
+        if (isMand) {
+            for (const prevS of [0, 1]) {
+                if (dp[prevS] > NEG / 2) {
+                    const ns = prevS + 1;
+                    if (dp[prevS] > ndp[ns]) {
+                        ndp[ns] = dp[prevS];
+                        step[ns] = { prev: prevS, take: false };
+                    }
+                }
+            }
+            if (Math.max(ndp[0], ndp[1], ndp[2]) <= NEG / 2) {
+                let bestPrev = 0;
+                for (const s of [1, 2]) {
+                    if (dp[s] > dp[bestPrev]) bestPrev = s;
+                }
+                ndp[2] = dp[bestPrev];
+                step[2] = { prev: bestPrev, take: false };
+            }
+        } else {
+            let bestSkip = 0;
+            for (const s of [1, 2]) {
+                if (dp[s] > dp[bestSkip]) bestSkip = s;
+            }
+            ndp[0] = dp[bestSkip];
+            step[0] = { prev: bestSkip, take: false };
+            if (cand) {
+                const w = weightForRace(t, cand);
+                for (const prevS of [0, 1]) {
+                    if (dp[prevS] > NEG / 2) {
+                        const ns = prevS + 1;
+                        const val = dp[prevS] + w;
+                        if (val > ndp[ns]) {
+                            ndp[ns] = val;
+                            step[ns] = { prev: prevS, take: true };
+                        }
+                    }
+                }
+            }
+        }
+        dp = ndp;
+        trace.set(t, step);
     }
-    saveParentConfig({ race_schedule: nextSched, schedule_preset: Object.keys(nextSched).length ? "custom" : "none" });
+
+    let bestEnd = 0;
+    for (const s of [1, 2]) {
+        if (dp[s] > dp[bestEnd]) bestEnd = s;
+    }
+    const nextSched = {};
+    let curS = bestEnd;
+    for (let t = 72; t >= 14; t -= 1) {
+        const info = trace.get(t)[curS];
+        if (!info) {
+            break;
+        }
+        if (info.take) {
+            const c = cands.get(t);
+            if (c) {
+                nextSched[String(t)] = Number(c.program_id);
+            }
+        }
+        curS = info.prev;
+    }
+    const count = Object.keys(nextSched).length;
+    state.parentAutoNote = count === 0 ? "No matching races for current aptitudes" : "";
+    saveParentConfig({ race_schedule: nextSched, schedule_preset: count ? "custom" : "none" });
 }
 
 function summarizeParentConfig(cfg) {
@@ -908,9 +976,7 @@ async function saveParentConfig(patch) {
         target_skills: patch.target_skills ? [...patch.target_skills] : [...(prev.target_skills || [])],
         event_locks: patch.event_locks ? { ...patch.event_locks } : { ...(prev.event_locks || {}) },
     };
-    const presetCatalog = state.parentCatalog || (state.session && state.session.parent_catalog) || {};
-    const presetList = Array.isArray(presetCatalog.schedule_presets) ? presetCatalog.schedule_presets : [];
-    next.schedule_preset = matchParentSchedulePreset(next.race_schedule, presetList);
+    next.schedule_preset = Object.keys(next.race_schedule || {}).length ? "custom" : "none";
     next.filter_preset = next.filter_masks.every((m, idx) => Number(m) === PARENT_FULL_MASKS[idx]) ? "all" : "custom";
     state.parentConfig = next;
     state.parentEvRenderSig = "";
@@ -1030,8 +1096,13 @@ function renderParentTurnModal(session) {
     if (!listHost) {
         return;
     }
+    const prevScroll = listHost.scrollTop;
     listHost.innerHTML = "";
+    const q = String(state.parentCalSearch || "").trim().toLowerCase();
     const races = [...(tRow.races || [])].filter((r) => {
+        if (Number(r.program_id) === schedPid) {
+            return true;
+        }
         if (state.parentModalGrade !== 0) {
             if (state.parentModalGrade === 400) {
                 if (Number(r.grade) < 400) {
@@ -1050,6 +1121,13 @@ function renderParentTurnModal(session) {
         return true;
     });
     races.sort((a, b) => {
+        if (q) {
+            const qa = parentRaceMatchesQuery(a, q) ? 1 : 0;
+            const qb = parentRaceMatchesQuery(b, q) ? 1 : 0;
+            if (qa !== qb) {
+                return qb - qa;
+            }
+        }
         const sa = raceAptGrades(a, apts);
         const sb = raceAptGrades(b, apts);
         const ca = sa.min >= minApt ? 1 : 0;
@@ -1074,8 +1152,9 @@ function renderParentTurnModal(session) {
         const selected = pid === schedPid;
         const sc = raceAptGrades(r, apts);
         const incompat = sc.min < minApt;
+        const qHit = Boolean(q && parentRaceMatchesQuery(r, q));
 
-        const card = make("button", `parent-pick-card${selected ? " is-selected" : ""}${incompat ? " is-incompat" : ""}`);
+        const card = make("button", `parent-pick-card${selected ? " is-selected" : ""}${incompat ? " is-incompat" : ""}${qHit ? " is-search-hit" : ""}`);
         card.type = "button";
         card.disabled = running;
 
@@ -1107,9 +1186,9 @@ function renderParentTurnModal(session) {
         const aptBox = make("div", `parent-pick-apt${incompat ? " is-warn" : ""}`);
         aptBox.title = `Surface ${gGrade} / Distance ${dGrade}`;
         aptBox.append(
-            make("span", sc.gApt >= 5 ? "apt-ok" : "apt-bad", gGrade),
+            make("span", sc.gApt >= minApt ? "apt-ok" : "apt-bad", gGrade),
             make("span", "apt-sep", " / "),
-            make("span", sc.dApt >= 5 ? "apt-ok" : "apt-bad", dGrade)
+            make("span", sc.dApt >= minApt ? "apt-ok" : "apt-bad", dGrade)
         );
         card.append(aptBox);
 
@@ -1123,11 +1202,13 @@ function renderParentTurnModal(session) {
             } else {
                 nextSched[tKey] = pid;
             }
+            state.parentAutoNote = "";
             closeParentTurnModal();
             saveParentConfig({ race_schedule: nextSched });
         });
         listHost.append(card);
     }
+    listHost.scrollTop = prevScroll;
 }
 
 function renderParentPanel(session) {
@@ -1163,7 +1244,9 @@ function renderParentPanel(session) {
     const mandatoryTurns = getParentMandatoryTurns(session, catalog);
     const raceHistory = getParentRaceHistoryByProgram(session);
     const career = session && session.account && session.account.career;
-    const curTurn = Number((career && career.turn) || (session && session.runner && session.runner.turn) || 0);
+    const careerActive = Boolean(career && career.active === true);
+    const runnerFinished = Boolean(session && session.runner && session.runner.finished === true);
+    const curTurn = careerActive && !runnerFinished ? Number(career.turn || 0) : 0;
 
     const summaryPill = $("parent-summary-pill");
     if (summaryPill) {
@@ -1223,14 +1306,23 @@ function renderParentPanel(session) {
     const schedStats = $("parent-sched-stats");
     if (schedStats) {
         const hasStreak = streakTurns.size > 0;
-        schedStats.textContent = hasStreak ? "3+ consecutive" : "";
-        schedStats.classList.toggle("is-warn", hasStreak);
+        if (hasStreak) {
+            schedStats.textContent = "3+ consecutive races";
+            schedStats.classList.add("is-warn");
+        } else if (state.parentAutoNote) {
+            schedStats.textContent = state.parentAutoNote;
+            schedStats.classList.add("is-warn");
+        } else {
+            schedStats.textContent = "";
+            schedStats.classList.remove("is-warn");
+        }
     }
 
     const aptBar = $("parent-apt-bar");
     if (aptBar) {
         aptBar.innerHTML = "";
         const wireApts = getLiveWireAptitudes(session);
+        const cardKey = careerActive ? String(career.card_id || career.name || "") : "";
 
         const cycleApt = (kind, idx) => {
             const cur = getEffectiveParentAptitudes(state.session);
@@ -1239,6 +1331,8 @@ function renderParentPanel(session) {
             const arr = kind === "ground" ? nextGround : nextDist;
             arr[idx] = arr[idx] <= 1 ? 8 : arr[idx] - 1;
             state.parentAptOverride = { ground: nextGround, distance: nextDist };
+            state.parentAptOverrideCard = cardKey;
+            state.parentAutoNote = "";
             renderParentPanel(state.session);
         };
 
@@ -1265,10 +1359,12 @@ function renderParentPanel(session) {
         addChip("Long", apts.distance[3], "distance", 3);
 
         if (apts.source === "override" && apts.hasWire) {
-            const rst = make("button", "btn btn-sm btn-quiet", "Reset");
+            const rst = make("button", "text-btn btn-sm", "Reset");
             rst.type = "button";
             rst.addEventListener("click", () => {
                 state.parentAptOverride = null;
+                state.parentAptOverrideCard = "";
+                state.parentAutoNote = "";
                 renderParentPanel(state.session);
             });
             aptBar.append(rst);
@@ -1289,6 +1385,7 @@ function renderParentPanel(session) {
             btn.setAttribute("aria-pressed", String(active));
             btn.addEventListener("click", () => {
                 state.parentMinApt = item.id;
+                state.parentAutoNote = "";
                 renderParentPanel(state.session);
             });
             minAptHost.append(btn);
@@ -1301,36 +1398,28 @@ function renderParentPanel(session) {
             b.disabled = running;
         }
     }
-    const presetSel = $("parent-preset-select");
-    if (presetSel) {
-        const presets = Array.isArray(catalog.schedule_presets) ? catalog.schedule_presets : [];
-        const activeSlug = matchParentSchedulePreset(sched, presets);
-        const sig = `${presets.map((p) => `${p.slug}:${p.label}`).join("|")}|${activeSlug}`;
-        if (presetSel.dataset.sig !== sig) {
-            presetSel.innerHTML = "";
-            for (const preset of presets) {
-                const opt = document.createElement("option");
-                opt.value = String(preset.slug || "");
-                opt.textContent = String(preset.label || preset.slug || "");
-                if (preset.description) {
-                    opt.title = String(preset.description);
-                }
-                presetSel.append(opt);
-            }
-            if (activeSlug === "custom") {
-                const customOpt = document.createElement("option");
-                customOpt.value = "custom";
-                customOpt.textContent = "Custom";
-                presetSel.append(customOpt);
-            }
-            presetSel.dataset.sig = sig;
-        }
-        presetSel.value = activeSlug;
-        presetSel.disabled = running || presets.length === 0;
-    }
     const clearBtn = $("parent-sched-clear-btn");
     if (clearBtn) {
         clearBtn.disabled = running || schedKeys.length === 0;
+    }
+
+    const q = String(state.parentCalSearch || "").trim().toLowerCase();
+    const yearHits = new Map();
+    if (q) {
+        for (const yr of PARENT_YEARS) {
+            let hits = 0;
+            for (let t = yr.startTurn; t <= yr.endTurn; t += 1) {
+                const tRow = byTurn.get(t);
+                const goalInfo = mandatoryTurns[String(t)] || null;
+                const turnMatched = goalInfo
+                    ? parentRaceMatchesQuery(goalInfo, q)
+                    : Boolean(tRow && Array.isArray(tRow.races) && tRow.races.some((r) => parentRaceMatchesQuery(r, q)));
+                if (turnMatched) {
+                    hits += 1;
+                }
+            }
+            yearHits.set(yr.key, hits);
+        }
     }
 
     const yearTabsHost = $("parent-year-tabs");
@@ -1339,9 +1428,12 @@ function renderParentPanel(session) {
         const viewItems = [
             { key: "planned", label: "Planned", count: schedKeys.length },
             ...PARENT_YEARS.map((yr) => {
+                if (q) {
+                    return { key: yr.key, label: yr.title, count: yearHits.get(yr.key) || 0, isSearch: true };
+                }
                 let yc = 0;
                 for (let t = yr.startTurn; t <= yr.endTurn; t += 1) {
-                    if (sched[String(t)]) yc += 1;
+                    if (sched[String(t)] && !mandatoryTurns[String(t)]) yc += 1;
                 }
                 return { key: yr.key, label: yr.title, count: yc };
             }),
@@ -1354,7 +1446,7 @@ function renderParentPanel(session) {
             tab.setAttribute("aria-selected", String(active));
             tab.append(make("span", "folio-name", vi.label));
             if (vi.count > 0) {
-                tab.append(make("span", "parent-tab-num", String(vi.count)));
+                tab.append(make("span", `parent-tab-num${vi.isSearch ? " is-search" : ""}`, String(vi.count)));
             }
             tab.addEventListener("click", () => {
                 state.parentYearView = vi.key;
@@ -1367,7 +1459,6 @@ function renderParentPanel(session) {
     const calHost = $("parent-calendar-grid");
     if (calHost) {
         calHost.innerHTML = "";
-        const q = String(state.parentCalSearch || "").trim().toLowerCase();
 
         if (state.parentYearView === "planned") {
             let renderedAny = false;
@@ -1378,9 +1469,9 @@ function renderParentPanel(session) {
                     const schedPid = Number(sched[tKey] || 0);
                     const schedInfo = schedPid > 0 ? lookup.get(`${tKey}:${schedPid}`) : null;
                     const goalInfo = mandatoryTurns[tKey] || null;
-                    const activeRace = schedInfo || goalInfo;
+                    const activeRace = goalInfo || schedInfo;
                     if (!activeRace) continue;
-                    if (q && !`${activeRace.name} ${activeRace.track || ""} ${activeRace.distance}m ${activeRace.grade_label}`.toLowerCase().includes(q)) {
+                    if (q && !parentRaceMatchesQuery(activeRace, q)) {
                         continue;
                     }
                     const histRow = raceHistory.get(`${t}:${activeRace.program_id}`) || null;
@@ -1397,7 +1488,7 @@ function renderParentPanel(session) {
                     const r = it.activeRace;
                     const rid = Number(r.race_id);
                     const sc = raceAptGrades(r, apts);
-                    const isGoal = Boolean(it.goalInfo && !it.schedInfo);
+                    const isGoal = Boolean(it.goalInfo);
                     const isWarn = sc.min < minApt;
 
                     const wrap = make("div", "parent-plan-wrap");
@@ -1444,6 +1535,7 @@ function renderParentPanel(session) {
                             if (running) return;
                             const nextSched = { ...sched };
                             delete nextSched[it.tKey];
+                            state.parentAutoNote = "";
                             saveParentConfig({ race_schedule: nextSched });
                         });
                         wrap.append(card, rm);
@@ -1456,36 +1548,50 @@ function renderParentPanel(session) {
                 calHost.append(group);
             }
             if (!renderedAny) {
-                calHost.append(make("div", "parent-empty-state", "No races scheduled."));
+                calHost.append(make("div", "parent-empty-state", q ? "No scheduled races match that search." : "No races scheduled."));
             }
         } else {
             const yr = PARENT_YEARS.find((y) => y.key === state.parentYearView) || PARENT_YEARS[1];
+            if (q && (yearHits.get(yr.key) || 0) === 0) {
+                const otherHits = PARENT_YEARS
+                    .filter((other) => other.key !== yr.key && (yearHits.get(other.key) || 0) > 0)
+                    .map((other) => `${other.title} (${yearHits.get(other.key)})`);
+                const note = otherHits.length
+                    ? `No matches in ${yr.title}. Matches in ${otherHits.join(", ")}.`
+                    : "No races match that search.";
+                calHost.append(make("div", "parent-search-note", note));
+            }
             const grid = make("div", "parent-year-slots");
             for (let t = yr.startTurn; t <= yr.endTurn; t += 1) {
                 const tKey = String(t);
                 const tRow = byTurn.get(t);
-                const hasVolRaces = Boolean(tRow && Array.isArray(tRow.races) && tRow.races.length > 0);
+                const turnRaces = tRow && Array.isArray(tRow.races) ? tRow.races : [];
+                const hasVolRaces = turnRaces.length > 0;
                 const goalInfo = mandatoryTurns[tKey] || null;
                 const schedPid = Number(sched[tKey] || 0);
                 const schedInfo = schedPid > 0 ? lookup.get(`${tKey}:${schedPid}`) : null;
-                const histRow = raceHistory.get(`${t}:${schedPid || goalInfo?.program_id}`) || null;
-                const isPast = curTurn > 1 && t < curTurn;
-                const isCur = curTurn > 0 && t === curTurn;
+                const activeRace = goalInfo || schedInfo;
+                const isGoal = Boolean(goalInfo);
+                const histRow = raceHistory.get(`${t}:${activeRace ? activeRace.program_id : 0}`) || null;
+                const isPast = curTurn > 1 && curTurn <= 72 && t < curTurn;
+                const isCur = curTurn > 0 && curTurn <= 72 && t === curTurn;
                 if (!hasVolRaces && !goalInfo && !schedInfo) {
                     continue;
                 }
-                const activeRace = schedInfo || goalInfo;
-                const isGoal = Boolean(goalInfo && !schedInfo);
 
-                let isSearchHit = false;
-                if (q && tRow && Array.isArray(tRow.races)) {
-                    isSearchHit = tRow.races.some((r) => `${r.name} ${r.track} ${r.distance}m ${r.grade_label}`.toLowerCase().includes(q));
-                }
+                const searchMatches = (q && !isGoal)
+                    ? turnRaces
+                        .filter((r) => parentRaceMatchesQuery(r, q))
+                        .sort((a, b) => Number(a.grade) - Number(b.grade) || Number(b.fans_1st || 0) - Number(a.fans_1st || 0))
+                    : [];
+                const goalSearchHit = Boolean(q && isGoal && parentRaceMatchesQuery(goalInfo, q));
+                const isSearchHit = Boolean(q && (isGoal ? goalSearchHit : searchMatches.length > 0));
+                const isSearchMiss = Boolean(q && !isSearchHit);
 
-                const cell = make("div", `parent-turn-cell${schedInfo ? " has-race" : ""}${isCur ? " is-current" : ""}`);
+                const cell = make("div", `parent-turn-cell${activeRace ? " has-race" : ""}${isCur ? " is-current" : ""}${isSearchMiss ? " is-search-miss" : ""}`);
                 const btn = make(
                     "button",
-                    `parent-turn-btn${isPast ? " is-past" : ""}${isCur ? " is-current" : ""}${schedInfo ? " has-race" : ""}${isGoal ? " is-goal" : ""}${streakTurns.has(t) && schedInfo ? " is-streak" : ""}${isSearchHit ? " is-search-hit" : ""}`
+                    `parent-turn-btn${isPast ? " is-past" : ""}${isCur ? " is-current" : ""}${!isGoal && schedInfo ? " has-race" : ""}${isGoal ? " is-goal" : ""}${streakTurns.has(t) && !isGoal && schedInfo ? " is-streak" : ""}${isSearchHit ? " is-search-hit" : ""}`
                 );
                 btn.type = "button";
                 btn.disabled = isGoal;
@@ -1527,15 +1633,35 @@ function renderParentPanel(session) {
                             if (running) return;
                             const nextSched = { ...sched };
                             delete nextSched[tKey];
+                            state.parentAutoNote = "";
                             saveParentConfig({ race_schedule: nextSched });
                         });
                     }
                 } else {
-                    btn.title = `T${t} ${parentFullTurnLabel(t)} · Pick voluntary race`;
-                    btn.append(make("span", "parent-turn-plus", "+"));
+                    const compatRaces = turnRaces.filter((r) => raceAptGrades(r, apts).min >= minApt);
+                    compatRaces.sort((a, b) => Number(a.grade) - Number(b.grade) || Number(b.fans_1st || 0) - Number(a.fans_1st || 0));
+                    const bestCompat = compatRaces[0] || null;
+                    btn.title = bestCompat
+                        ? `T${t} ${parentFullTurnLabel(t)} · ${bestCompat.grade_label} ${bestCompat.name} (${compatRaces.length} matching)`
+                        : `T${t} ${parentFullTurnLabel(t)} · Pick voluntary race`;
+                    if (isSearchHit && searchMatches.length > 0) {
+                        const topMatch = searchMatches[0];
+                        const hitWrap = make("div", "parent-turn-hit");
+                        hitWrap.append(buildParentGradeBadge(topMatch.grade, topMatch.grade_label));
+                        hitWrap.append(make("span", "parent-turn-hit-name", topMatch.name));
+                        if (searchMatches.length > 1) {
+                            hitWrap.append(make("span", "parent-turn-hit-more", `+${searchMatches.length - 1} more`));
+                        }
+                        btn.append(hitWrap);
+                    } else {
+                        btn.append(make("span", `parent-turn-plus${bestCompat ? " has-avail" : ""}`, "+"));
+                    }
                     btn.addEventListener("click", () => openParentTurnModal(t));
                     if (isCur) {
                         foot.append(make("span", "parent-turn-tag is-now", "NOW"));
+                    } else if (bestCompat && Number(bestCompat.grade) <= 300) {
+                        const gCls = Number(bestCompat.grade) === 100 ? "is-g1" : (Number(bestCompat.grade) === 200 ? "is-g2" : "is-g3");
+                        foot.append(make("span", `parent-turn-avail ${gCls}`, bestCompat.grade_label));
                     }
                 }
 
@@ -2204,11 +2330,17 @@ function renderParentEventsBlock(session, cfg, running) {
     }
     lockedRecords.sort((a, b) => a.prio - b.prio);
 
+    const deckVisibleCount = deckRecords.filter((rec) => {
+        const isPinned = Object.prototype.hasOwnProperty.call(eventLocks, rec.key) ||
+            Object.prototype.hasOwnProperty.call(eventLocks, String(rec.ev.sid));
+        return !state.parentEvSkillOnly || isPinned || eventHasPositiveSkill(rec.ev);
+    }).length;
+
     const tabsHost = $("parent-ev-tabs");
     if (tabsHost) {
         tabsHost.innerHTML = "";
         const tabs = [
-            { id: "deck", label: "Deck", count: hasDeck ? deckRecords.length : 0 },
+            { id: "deck", label: "Deck", count: hasDeck ? deckVisibleCount : 0 },
             { id: "locked", label: "Active", count: lockedRecords.length },
             { id: "all", label: "All", count: 0 },
         ];
@@ -2271,6 +2403,7 @@ function renderParentEventsBlock(session, cfg, running) {
     const limit = eq ? Math.max(40, state.parentEvLimit) : state.parentEvLimit;
     const listHost = $("parent-event-list");
     if (listHost) {
+        const prevEvScroll = listHost.scrollTop;
         listHost.innerHTML = "";
         if (!filtered.length) {
             const emptyMsg = activeTab === "deck" && !hasDeck
@@ -2361,6 +2494,7 @@ function renderParentEventsBlock(session, cfg, running) {
             foot.append(moreBtn);
             listHost.append(foot);
         }
+        listHost.scrollTop = prevEvScroll;
     }
 }
 
@@ -4929,25 +5063,10 @@ function bindStatic() {
             autoBtn.addEventListener("click", () => autoSelectParentRaces(maxGrade));
         }
     }
-    const parentPresetSel = $("parent-preset-select");
-    if (parentPresetSel) {
-        parentPresetSel.addEventListener("change", (event) => {
-            const slug = String(event.target.value || "");
-            if (!slug || slug === "custom") {
-                return;
-            }
-            const catalog = state.parentCatalog || (state.session && state.session.parent_catalog) || {};
-            const presets = Array.isArray(catalog.schedule_presets) ? catalog.schedule_presets : [];
-            const found = presets.find((p) => p && String(p.slug) === slug);
-            if (!found || !found.schedule || typeof found.schedule !== "object") {
-                return;
-            }
-            saveParentConfig({ race_schedule: { ...found.schedule }, schedule_preset: slug });
-        });
-    }
     const parentClearBtn = $("parent-sched-clear-btn");
     if (parentClearBtn) {
         parentClearBtn.addEventListener("click", () => {
+            state.parentAutoNote = "";
             saveParentConfig({ race_schedule: {}, schedule_preset: "none" });
         });
     }
@@ -4972,13 +5091,15 @@ function bindStatic() {
             for (let i = 0; i < 4; i += 1) {
                 if ((apts.distance[i] || 1) >= minApt) dMask |= (1 << i);
             }
-            let sMask = 0;
-            for (let i = 0; i < 4; i += 1) {
-                if ((apts.style[i] || 1) >= minApt) sMask |= (1 << i);
-            }
             if (gMask > 0) nextMasks[4] = gMask;
             if (dMask > 0) nextMasks[1] = dMask;
-            if (sMask > 0) nextMasks[3] = sMask;
+            if (apts.hasWire) {
+                let sMask = 0;
+                for (let i = 0; i < 4; i += 1) {
+                    if ((apts.style[i] || 1) >= minApt) sMask |= (1 << i);
+                }
+                if (sMask > 0) nextMasks[3] = sMask;
+            }
             saveParentConfig({ filter_masks: nextMasks });
         });
     }
@@ -5001,7 +5122,7 @@ function bindStatic() {
         });
         parentSkillSearch.addEventListener("blur", (event) => {
             state.parentSkillFocused = false;
-            if (event.relatedTarget?.closest("button")) return;
+            if (event.relatedTarget?.closest("#parent-skill-suggest")) return;
             renderParentPanel(state.session);
         });
     }

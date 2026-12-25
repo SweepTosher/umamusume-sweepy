@@ -107,6 +107,47 @@ GLOBAL_208_RETRY_ENDPOINTS = frozenset(
     }
 )
 
+TERMINAL_RESULT_CODES = frozenset(
+    {
+        101,
+        104,
+        203,
+        212,
+        215,
+        917,
+        2505,
+        2512,
+    }
+)
+
+TRANSIENT_SERVER_RESULT_CODES = frozenset({100, 103, 105, 106})
+
+RACE_SIMULATOR_RETRY_CODES = frozenset({2000, 2001, 2002, 2003})
+
+RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+SAFE_102_READ_ONLY_ENDPOINTS = frozenset(
+    {
+        "load/index",
+        "single_mode/load",
+        "single_mode_team/load",
+        "single_mode_live/load",
+        "single_mode_free/load",
+        "single_mode_venus/load",
+        "single_mode_live/get_choice_reward",
+        "single_mode/get_choice_reward",
+        "single_mode_venus/get_choice_reward",
+        "single_mode_venus/spirit_history",
+        "pre_single_mode/index",
+        "trained_chara/load",
+        "present/index",
+        "mission/index",
+        "daily_race/index",
+        "team_stadium/index",
+        "circle_item_request/get_request_data",
+    }
+)
+
 STATE_CHANGING_OPERATIONS = frozenset(
     {
         "start",
@@ -170,6 +211,17 @@ class RecoveryPolicy:
 
 
 RECOVERY_POLICIES: dict[int, RecoveryPolicy] = {
+    100: RecoveryPolicy(retry_read_only=True, recovery="reconcile", max_retries=2),
+    101: RecoveryPolicy(recovery="abort"),
+    102: RecoveryPolicy(retry_read_only=True, recovery="reconcile", max_retries=2),
+    103: RecoveryPolicy(retry_read_only=True, recovery="reconcile", max_retries=2),
+    104: RecoveryPolicy(recovery="abort"),
+    105: RecoveryPolicy(retry_read_only=True, recovery="reconcile", max_retries=2),
+    106: RecoveryPolicy(retry_read_only=True, recovery="reconcile", max_retries=2),
+    200: RecoveryPolicy(retry_read_only=True, recovery="reconcile", max_retries=2),
+    201: RecoveryPolicy(recovery="rebootstrap_and_reconcile"),
+    202: RecoveryPolicy(recovery="rebootstrap_and_reconcile"),
+    203: RecoveryPolicy(recovery="abort"),
     205: RecoveryPolicy(
         retry_read_only=True,
         recovery="reconcile",
@@ -181,6 +233,8 @@ RECOVERY_POLICIES: dict[int, RecoveryPolicy] = {
         recovery="reconcile",
         max_retries=6,
     ),
+    212: RecoveryPolicy(recovery="abort"),
+    215: RecoveryPolicy(recovery="abort"),
     217: RecoveryPolicy(recovery="rebootstrap_and_reconcile"),
     394: RecoveryPolicy(
         retry_read_only=True,
@@ -195,6 +249,16 @@ RECOVERY_POLICIES: dict[int, RecoveryPolicy] = {
         max_retries=1,
     ),
     709: RecoveryPolicy(recovery="replace_identity_and_rebootstrap"),
+    917: RecoveryPolicy(recovery="abort"),
+    1503: RecoveryPolicy(recovery="rebootstrap_and_reconcile"),
+    2000: RecoveryPolicy(retry_read_only=True, recovery="reconcile", max_retries=2),
+    2001: RecoveryPolicy(retry_read_only=True, recovery="reconcile", max_retries=2),
+    2002: RecoveryPolicy(retry_read_only=True, recovery="reconcile", max_retries=2),
+    2003: RecoveryPolicy(retry_read_only=True, recovery="reconcile", max_retries=2),
+    2501: RecoveryPolicy(recovery="reconcile"),
+    2502: RecoveryPolicy(recovery="reconcile"),
+    2505: RecoveryPolicy(recovery="abort"),
+    2512: RecoveryPolicy(recovery="abort"),
 }
 
 
@@ -811,7 +875,12 @@ class UmaClient:
             "current_item_data_array",
         ):
             items = data.get(key)
-            if isinstance(items, list):
+            if isinstance(items, Mapping):
+                iid = items.get("item_id")
+                num = items.get("number")
+                if iid is not None and num is not None:
+                    self.item_map[int(iid)] = int(num)
+            elif isinstance(items, list):
                 for entry in items:
                     if isinstance(entry, Mapping):
                         iid = entry.get("item_id")
@@ -1009,6 +1078,58 @@ class UmaClient:
         if callable(self.on_api_log):
             self.on_api_log(direction, ep, data, req_id)
 
+    def _sleep_error_retry(
+        self,
+        kind: str = "dialog",
+        attempt: int = 0,
+        *,
+        retry_after: float | None = None,
+    ) -> float:
+        timing = self.timing
+        if timing is not None and callable(getattr(timing, "sample_error_retry_delay", None)):
+            wait_s = float(timing.sample_error_retry_delay(kind, attempt, retry_after=retry_after))
+        elif timing is not None and callable(getattr(timing, "sample_retry_delay", None)):
+            base = min(14.0, 1.6 * (1.65 ** min(max(0, int(attempt)), 4)))
+            wait_s = float(timing.sample_retry_delay(base * 0.78, base * 1.32))
+            if retry_after is not None:
+                wait_s = max(wait_s, min(28.0, float(retry_after)))
+        else:
+            idx = max(0, int(attempt))
+            if kind == "cooltime":
+                wait_s = min(8.0, 1.15 * (1.55 ** min(idx, 4)))
+            elif kind in ("day_change", "session"):
+                wait_s = min(14.0, 2.4 * (1.6 ** min(idx, 3)))
+            elif kind in ("version", "ticket"):
+                wait_s = 1.1
+            else:
+                wait_s = min(16.0, 2.1 * (1.65 ** min(idx, 4)))
+            if retry_after is not None:
+                wait_s = max(wait_s, min(28.0, float(retry_after)))
+        if wait_s > 0.0:
+            time.sleep(wait_s)
+        return wait_s
+
+    @staticmethod
+    def _parse_retry_after(resp: Any) -> float | None:
+        hdrs = getattr(resp, "headers", None)
+        if not hdrs:
+            return None
+        raw = None
+        if isinstance(hdrs, Mapping):
+            for k, v in hdrs.items():
+                if str(k).lower() == "retry-after":
+                    raw = v
+                    break
+        elif callable(getattr(hdrs, "get", None)):
+            raw = hdrs.get("Retry-After") or hdrs.get("retry-after")
+        if raw is None:
+            return None
+        try:
+            val = float(str(raw).strip())
+            return val if val > 0.0 else None
+        except (TypeError, ValueError):
+            return None
+
     def call(
         self,
         ep: str,
@@ -1021,6 +1142,7 @@ class UmaClient:
         _payload_override: Mapping[str, Any] | None = None,
         _app_version_retry_budget: int = 1,
         _resource_version_retry_budget: int = 1,
+        _transient_rc_budget: int = 2,
         _version_probe: bool = False,
         _anonymous: bool = False,
         _auth_override: bytes | None = None,
@@ -1094,16 +1216,10 @@ class UmaClient:
                     allow_redirects=False,
                     max_redirects=0,
                 )
-                break
             except Exception as exc:
                 self._emit_log("ERR", ep, {"error": str(exc), "attempt": attempt + 1}, req_id)
                 if attempt < max_attempts - 1:
-                    base_w = min(1.0 + attempt * 2.0, 10.0)
-                    if self.timing is not None:
-                        wait_s = self.timing.sample_retry_delay(base_w * 0.78, base_w * 1.32)
-                    else:
-                        wait_s = base_w
-                    time.sleep(wait_s)
+                    self._sleep_error_retry("dialog", attempt)
                     continue
                 if state_changing:
                     raise StateRecoveryError(
@@ -1118,6 +1234,11 @@ class UmaClient:
                     ambiguous=False,
                     recovery="retry_read_only",
                 ) from exc
+            if resp.status_code in RETRYABLE_HTTP_STATUSES and attempt < max_attempts - 1:
+                self._emit_log("ERR", ep, {"http_status": resp.status_code, "attempt": attempt + 1}, req_id)
+                self._sleep_error_retry("dialog", attempt, retry_after=self._parse_retry_after(resp))
+                continue
+            break
 
         assert resp is not None
         if resp.status_code != 200:
@@ -1136,6 +1257,7 @@ class UmaClient:
                 if res_issue and not _version_probe and _resource_version_retry_budget > 0:
                     self._refresh_resource_version(payload)
                     next_res_budget -= 1
+                self._sleep_error_retry("version", 0)
                 return self.call(
                     ep,
                     args,
@@ -1146,6 +1268,7 @@ class UmaClient:
                     _payload_override=payload,
                     _app_version_retry_budget=next_app_budget,
                     _resource_version_retry_budget=next_res_budget,
+                    _transient_rc_budget=_transient_rc_budget,
                     _version_probe=_version_probe,
                     _anonymous=_anonymous,
                     _auth_override=_auth_override,
@@ -1157,7 +1280,7 @@ class UmaClient:
                 code=resp.status_code,
                 endpoint=ep,
                 ambiguous=state_changing,
-                recovery="reconcile" if state_changing else "raise",
+                recovery="reconcile" if (state_changing or resp.status_code in RETRYABLE_HTTP_STATUSES) else "raise",
             )
 
         res, proto_hdr = unpack(resp.text.strip(), self.udid_str, return_header=True)
@@ -1195,6 +1318,7 @@ class UmaClient:
         if rc == 204 and _app_version_retry_budget > 0:
             app_hint = _extract_app_version_hint(res)
             self._refresh_app_version(hint=app_hint)
+            self._sleep_error_retry("version", 0)
             return self.call(
                 ep,
                 args,
@@ -1205,6 +1329,7 @@ class UmaClient:
                 _payload_override=payload,
                 _app_version_retry_budget=_app_version_retry_budget - 1,
                 _resource_version_retry_budget=_resource_version_retry_budget,
+                _transient_rc_budget=_transient_rc_budget,
                 _version_probe=_version_probe,
                 _anonymous=_anonymous,
                 _auth_override=_auth_override,
@@ -1215,6 +1340,7 @@ class UmaClient:
         if rc == 214 and not _version_probe and _resource_version_retry_budget > 0:
             present_rv, raw_hint_rv = _extract_resource_version_field(res)
             self._refresh_resource_version(payload, hint=raw_hint_rv if present_rv else None)
+            self._sleep_error_retry("version", 0)
             return self.call(
                 ep,
                 args,
@@ -1225,6 +1351,7 @@ class UmaClient:
                 _payload_override=payload,
                 _app_version_retry_budget=_app_version_retry_budget,
                 _resource_version_retry_budget=_resource_version_retry_budget - 1,
+                _transient_rc_budget=_transient_rc_budget,
                 _version_probe=_version_probe,
                 _anonymous=_anonymous,
                 _auth_override=_auth_override,
@@ -1246,6 +1373,7 @@ class UmaClient:
             if res_issue and not _version_probe and _resource_version_retry_budget > 0:
                 self._refresh_resource_version(payload)
                 next_res_budget -= 1
+            self._sleep_error_retry("version", 0)
             return self.call(
                 ep,
                 args,
@@ -1256,6 +1384,7 @@ class UmaClient:
                 _payload_override=payload,
                 _app_version_retry_budget=next_app_budget,
                 _resource_version_retry_budget=next_res_budget,
+                _transient_rc_budget=_transient_rc_budget,
                 _version_probe=_version_probe,
                 _anonymous=_anonymous,
                 _auth_override=_auth_override,
@@ -1288,6 +1417,7 @@ class UmaClient:
                 retry_payload["steam_session_ticket"] = refreshed_ticket
             if "authentication_token" in retry_payload:
                 retry_payload["authentication_token"] = refreshed_ticket
+            self._sleep_error_retry("ticket", 0)
             return self.call(
                 ep,
                 args,
@@ -1298,6 +1428,7 @@ class UmaClient:
                 _payload_override=retry_payload,
                 _app_version_retry_budget=_app_version_retry_budget,
                 _resource_version_retry_budget=_resource_version_retry_budget,
+                _transient_rc_budget=_transient_rc_budget,
                 _version_probe=_version_probe,
                 _anonymous=_anonymous,
                 _auth_override=_auth_override,
@@ -1329,11 +1460,37 @@ class UmaClient:
             if rc == 205 and self._is_settle_probe(ep, payload):
                 return res
 
+            clean_ep = str(ep or "").rstrip("/")
+            if (
+                not state_changing
+                and max_attempts > 1
+                and _transient_rc_budget > 0
+                and (
+                    rc in TRANSIENT_SERVER_RESULT_CODES
+                    or (rc == 102 and clean_ep in SAFE_102_READ_ONLY_ENDPOINTS)
+                )
+            ):
+                self._sleep_error_retry("dialog", max(0, 2 - _transient_rc_budget))
+                return self.call(
+                    ep,
+                    args,
+                    retry_208=retry_208,
+                    retry_205=retry_205,
+                    transport_retries=transport_retries,
+                    _ticket_refresh_budget=_ticket_refresh_budget,
+                    _payload_override=payload,
+                    _app_version_retry_budget=_app_version_retry_budget,
+                    _resource_version_retry_budget=_resource_version_retry_budget,
+                    _transient_rc_budget=_transient_rc_budget - 1,
+                    _version_probe=_version_probe,
+                    _anonymous=_anonymous,
+                    _auth_override=_auth_override,
+                    _viewer_header_override=_viewer_header_override,
+                    _skip_common=_skip_common,
+                )
+
             if rc == 205 and retry_205 > 0 and not state_changing:
-                if self.timing is not None:
-                    self.timing.sleep_range(0.14, 0.19, 0.166, 0.0083)
-                else:
-                    time.sleep(0.16)
+                self._sleep_error_retry("cooltime", max(0, 3 - retry_205))
                 return self.call(
                     ep,
                     args,
@@ -1344,6 +1501,7 @@ class UmaClient:
                     _payload_override=payload,
                     _app_version_retry_budget=_app_version_retry_budget,
                     _resource_version_retry_budget=_resource_version_retry_budget,
+                    _transient_rc_budget=_transient_rc_budget,
                     _version_probe=_version_probe,
                     _anonymous=_anonymous,
                     _auth_override=_auth_override,
@@ -1352,11 +1510,7 @@ class UmaClient:
                 )
 
             if rc == 208 and retry_208 > 0 and (ep in GLOBAL_208_RETRY_ENDPOINTS or not state_changing):
-                if retry_208 < 6:
-                    if self.timing is not None:
-                        self.timing.sleep_range(0.6, 1.4, 1.0, 0.1)
-                    else:
-                        time.sleep(0.8)
+                self._sleep_error_retry("cooltime", max(0, 6 - retry_208))
                 return self.call(
                     ep,
                     args,
@@ -1367,6 +1521,7 @@ class UmaClient:
                     _payload_override=payload,
                     _app_version_retry_budget=_app_version_retry_budget,
                     _resource_version_retry_budget=_resource_version_retry_budget,
+                    _transient_rc_budget=_transient_rc_budget,
                     _version_probe=_version_probe,
                     _anonymous=_anonymous,
                     _auth_override=_auth_override,
@@ -1427,11 +1582,19 @@ class UmaClient:
                     self._safe_read_info_after_load()
                 return res
             except StateRecoveryError as exc:
-                if exc.code in (202, 709) and attempt < max_retries:
-                    if self.timing is not None:
-                        time.sleep(self.timing.sample_retry_delay(0.65, 1.35))
-                    else:
-                        time.sleep(0.85)
+                code = exc.code
+                if code in TERMINAL_RESULT_CODES or exc.recovery == "abort":
+                    raise
+                retryable = (
+                    code in (100, 102, 103, 105, 106, 200, 201, 202, 208, 217, 709, 1503)
+                    or code in RETRYABLE_HTTP_STATUSES
+                    or code is None
+                )
+                if retryable and attempt < max_retries:
+                    self._sleep_error_retry("day_change" if code == 1503 else "session", attempt)
+                    self.session.close()
+                    self.session = self._new_http_session()
+                    self._session_closed = False
                     continue
                 raise
         raise StateRecoveryError("Login retries exhausted", endpoint="load/index")

@@ -251,6 +251,12 @@ class BrainClient(
                 if (transientErrors >= 5) {
                     throw BrainApiException("job poll failed ($pollUrl): ${exc.message}", cause = exc)
                 }
+                var backMs = minOf(4000L, 800L * transientErrors)
+                while (backMs > 0L && !closed) {
+                    val step = minOf(50L, backMs)
+                    Thread.sleep(step)
+                    backMs -= step
+                }
                 continue
             }
             val (status, bytes) = pair
@@ -269,6 +275,18 @@ class BrainClient(
                 return parsed
             }
             val errCode = errorCodeFromBody(bytes)
+            if (status in setOf(502, 503, 504) && errCode !in setOf("gm_disabled", "scenario_unavailable")) {
+                transientErrors += 1
+                if (transientErrors < 5) {
+                    var backMs = minOf(4500L, 900L * transientErrors)
+                    while (backMs > 0L && !closed) {
+                        val step = minOf(50L, backMs)
+                        Thread.sleep(step)
+                        backMs -= step
+                    }
+                    continue
+                }
+            }
             val detail = errorDetailFromBody(bytes)
             throw BrainApiException(
                 detail.ifEmpty { "job poll: HTTP $status" },

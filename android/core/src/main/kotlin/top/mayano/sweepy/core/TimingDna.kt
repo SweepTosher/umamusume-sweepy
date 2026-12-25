@@ -8,6 +8,7 @@ import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.sqrt
 
 class TimingDna(
@@ -280,6 +281,60 @@ class TimingDna(
         val hi = max(baseMinMs, baseMaxMs).coerceAtLeast(lo + 10L)
         if (disabled) return (lo / 4L).coerceAtLeast(10L)
         return synchronized(lock) { randUniformLocked(lo.toDouble(), hi.toDouble()).toLong() }
+    }
+
+    fun sampleErrorRetryDelayMs(
+        kind: String = "dialog",
+        attempt: Int = 0,
+        retryAfterSec: Double? = null,
+        ignoreDisabled: Boolean = false,
+    ): Long {
+        val idx = max(0, attempt)
+        val mode = kind.trim().lowercase()
+        val ra = retryAfterSec?.takeIf { it.isFinite() }?.coerceIn(0.0, 28.0) ?: 0.0
+        if (disabled && !ignoreDisabled) {
+            val base = when (mode) {
+                "cooltime" -> min(1.8, 0.35 + 0.25 * min(idx, 5))
+                "day_change", "session" -> min(2.5, 0.55 * 1.5.pow(min(idx, 3)))
+                "version", "ticket" -> min(1.2, 0.25 + 0.15 * min(idx, 3))
+                else -> min(4.0, 0.45 * 1.6.pow(min(idx, 4)))
+            }
+            return (max(base, min(10.0, ra)) * 1000.0).toLong().coerceAtLeast(10L)
+        }
+        val sec = synchronized(lock) {
+            val (lo, hi, mean) = when (mode) {
+                "cooltime" -> {
+                    val m = min(8.5, 1.15 * 1.58.pow(min(idx, 5)))
+                    Triple(max(1.02, m * 0.78), min(12.0, m * 1.95), m)
+                }
+                "day_change", "session" -> {
+                    val m = min(14.0, 2.95 * 1.65.pow(min(idx, 3)))
+                    Triple(max(1.85, m * 0.68), min(22.0, m * 1.70), m)
+                }
+                "version", "ticket" -> {
+                    val m = min(5.5, 1.35 * 1.50.pow(min(idx, 2)))
+                    Triple(max(0.85, m * 0.68), min(7.5, m * 1.65), m)
+                }
+                else -> {
+                    val m = min(18.0, 2.55 * 1.72.pow(min(idx, 4)))
+                    Triple(max(1.55, m * 0.68), min(30.0, m * 1.75), m)
+                }
+            }
+            var dt = sampleExLognormalLocked(
+                lo,
+                hi,
+                mean,
+                epShift = 1.0,
+                contextScale = 1.0,
+                allowDistraction = false,
+            )
+            dt = max(lo, min(hi, dt))
+            if (ra > 0.0) {
+                dt = max(dt, min(30.0, ra + randUniformLocked(0.55, 1.85)))
+            }
+            dt
+        }
+        return (sec * 1000.0).toLong().coerceAtLeast(25L)
     }
 
     fun remainingWaitSeconds(targetSeconds: Double, lastCallMonoMs: Long, minMicroSeconds: Double = 0.0): Double {

@@ -391,6 +391,7 @@ class BrainClient:
                 transient_errors += 1
                 if transient_errors >= 5:
                     raise BrainAPIError(f"job poll failed ({poll_url}): {exc}") from exc
+                time.sleep(min(4.0, 0.8 * transient_errors))
                 continue
             if resp.status_code == 202:
                 info = _decode_response_bytes(resp.content)
@@ -405,6 +406,11 @@ class BrainClient:
                     raise BrainAPIError(f"bad decision: op={op!r}")
                 return parsed
             err_code = _error_code_from_body(resp.content)
+            if resp.status_code in (502, 503, 504) and err_code not in ("gm_disabled", "scenario_unavailable"):
+                transient_errors += 1
+                if transient_errors < 5:
+                    time.sleep(min(4.5, 0.9 * transient_errors))
+                    continue
             detail = _error_detail_from_body(resp.content)
             raise BrainAPIError(
                 detail or f"job poll: HTTP {resp.status_code}",

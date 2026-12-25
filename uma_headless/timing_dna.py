@@ -447,6 +447,62 @@ class TimingDNA:
         with self._lock:
             return self._rng.uniform(low, high)
 
+    def sample_error_retry_delay(
+        self,
+        kind: str = "dialog",
+        attempt: int = 0,
+        *,
+        retry_after: float | None = None,
+        ignore_disabled: bool = False,
+    ) -> float:
+        idx = max(0, int(attempt))
+        mode = str(kind or "dialog").strip().lower()
+        ra = 0.0
+        if retry_after is not None and not isinstance(retry_after, bool):
+            try:
+                ra = max(0.0, min(28.0, float(retry_after)))
+            except (TypeError, ValueError):
+                ra = 0.0
+        if self.disabled and not ignore_disabled:
+            if mode == "cooltime":
+                base = min(1.8, 0.35 + 0.25 * min(idx, 5))
+            elif mode in ("day_change", "session"):
+                base = min(2.5, 0.55 * (1.5 ** min(idx, 3)))
+            elif mode in ("version", "ticket"):
+                base = min(1.2, 0.25 + 0.15 * min(idx, 3))
+            else:
+                base = min(4.0, 0.45 * (1.6 ** min(idx, 4)))
+            return max(base, min(10.0, ra))
+        with self._lock:
+            if mode == "cooltime":
+                mean = min(8.5, 1.15 * (1.58 ** min(idx, 5)))
+                lo = max(1.02, mean * 0.78)
+                hi = min(12.0, mean * 1.95)
+            elif mode in ("day_change", "session"):
+                mean = min(14.0, 2.95 * (1.65 ** min(idx, 3)))
+                lo = max(1.85, mean * 0.68)
+                hi = min(22.0, mean * 1.70)
+            elif mode in ("version", "ticket"):
+                mean = min(5.5, 1.35 * (1.50 ** min(idx, 2)))
+                lo = max(0.85, mean * 0.68)
+                hi = min(7.5, mean * 1.65)
+            else:
+                mean = min(18.0, 2.55 * (1.72 ** min(idx, 4)))
+                lo = max(1.55, mean * 0.68)
+                hi = min(30.0, mean * 1.75)
+            dt = self._sample_ex_lognormal_locked(
+                lo,
+                hi,
+                mean,
+                ep_shift=1.0,
+                context_scale=1.0,
+                allow_distraction=False,
+            )
+            dt = max(lo, min(hi, dt))
+            if ra > 0.0:
+                dt = max(dt, min(30.0, ra + self._rng.uniform(0.55, 1.85)))
+            return dt
+
     def remaining_wait(self, target_seconds: float, last_call_ts: float | None, *, min_micro: float = 0.0) -> float:
         if self.disabled or target_seconds <= 0.0:
             return 0.0

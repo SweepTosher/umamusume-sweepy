@@ -33,6 +33,9 @@ SHOE_NAMES: dict[int, str] = {
     13: "Dirt",
 }
 
+_TERMINAL_DAILY_CODES = frozenset({101, 104, 203, 212, 215})
+_RELOGIN_DAILY_CODES = frozenset({201, 202, 217, 709, 1503})
+
 
 class _StopDailies(Exception):
     pass
@@ -254,6 +257,23 @@ class DailyChoreRunner:
             raise _StopDailies()
         return int(round(delay * 1000))
 
+    def _error_retry_pause(self, client: Any, humanize: bool, kind: str = "day_change", attempt: int = 0) -> int:
+        self._check_stop()
+        if self._fast_sleep:
+            return 0
+        timing = getattr(client, "timing", None)
+        if timing is not None and callable(getattr(timing, "sample_error_retry_delay", None)):
+            delay = float(timing.sample_error_retry_delay(kind, attempt, ignore_disabled=humanize))
+        else:
+            delay = random.uniform(1.8, 3.8) if humanize else 0.5
+        delay = max(0.25, min(22.0, delay))
+        with self._lock:
+            self._step_started = time.monotonic()
+            self._delay = delay
+        if self._stop_event.wait(delay):
+            raise _StopDailies()
+        return int(round(delay * 1000))
+
     def start(
         self,
         client: Any,
@@ -365,31 +385,54 @@ class DailyChoreRunner:
                     ms = self._browse_pause(client, humanize)
                     if ms > 0:
                         self._record(task, f"Switching to {TASK_LABELS.get(task, task)}", "", ms)
-                try:
-                    if task == "daily_races":
-                        res = self._run_daily_races(client, account_snapshot, cfg, humanize)
-                    elif task == "daily_legend_race":
-                        res = self._run_daily_legend_race(client, account_snapshot, cfg, humanize)
-                    elif task == "club":
-                        res = self._run_club(client, account_snapshot, cfg, humanize)
-                    elif task == "team_stadium":
-                        res = self._run_team_stadium(client, account_snapshot, cfg, humanize)
-                    else:
-                        res = {"ok": False, "summary": f"Unknown task: {task}"}
-                except _StopDailies:
-                    raise
-                except Exception as exc:
-                    message = str(exc)
-                    if getattr(exc, "code", None) == 102:
-                        message = {
-                            "daily_legend_race/index": "Legend list unavailable (102). No race entered.",
-                            "daily_legend_race/resume": "Could not resume the pending race (102).",
-                            "daily_legend_race/race_start": "Legend race start failed (102). Check the pending race.",
-                        }.get(getattr(exc, "endpoint", None), "Game server error (102).")
-                    res = {"ok": False, "summary": message}
-                    self._record(task, f"{TASK_LABELS.get(task, task)} failed", str(exc))
+                stop_queue = False
+                for _task_try in range(2):
+                    try:
+                        if task == "daily_races":
+                            res = self._run_daily_races(client, account_snapshot, cfg, humanize)
+                        elif task == "daily_legend_race":
+                            res = self._run_daily_legend_race(client, account_snapshot, cfg, humanize)
+                        elif task == "club":
+                            res = self._run_club(client, account_snapshot, cfg, humanize)
+                        elif task == "team_stadium":
+                            res = self._run_team_stadium(client, account_snapshot, cfg, humanize)
+                        else:
+                            res = {"ok": False, "summary": f"Unknown task: {task}"}
+                        break
+                    except _StopDailies:
+                        raise
+                    except Exception as exc:
+                        code = getattr(exc, "code", None)
+                        if (
+                            _task_try == 0
+                            and code in _RELOGIN_DAILY_CODES
+                            and callable(getattr(client, "login", None))
+                        ):
+                            kind = "day_change" if code == 1503 else "session"
+                            ms = self._error_retry_pause(client, humanize, kind=kind, attempt=0)
+                            loaded = client.login(read_info=False)
+                            if isinstance(loaded, dict):
+                                account_snapshot = loaded
+                                if on_account_refresh is not None:
+                                    on_account_refresh(loaded)
+                            self._record(task, f"Re-logged in after rc={code}; retrying", "", ms)
+                            continue
+                        if code in _TERMINAL_DAILY_CODES or getattr(exc, "recovery", None) == "abort":
+                            stop_queue = True
+                        message = str(exc)
+                        if code == 102:
+                            message = {
+                                "daily_legend_race/index": "Legend list unavailable (102). No race entered.",
+                                "daily_legend_race/resume": "Could not resume the pending race (102).",
+                                "daily_legend_race/race_start": "Legend race start failed (102). Check the pending race.",
+                            }.get(getattr(exc, "endpoint", None), "Game server error (102).")
+                        res = {"ok": False, "summary": message}
+                        self._record(task, f"{TASK_LABELS.get(task, task)} failed", str(exc))
+                        break
                 with self._lock:
                     self._results[task] = res
+                if stop_queue:
+                    break
 
             self._check_stop()
             with self._lock:

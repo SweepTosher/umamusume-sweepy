@@ -91,6 +91,12 @@ _COMMAND_LABELS: dict[int, str] = {
 }
 
 _TRAINING_COMMAND_IDS: frozenset[int] = frozenset({101, 102, 103, 105, 106, 601, 602, 603, 604, 605})
+_TERMINAL_RECOVERY_CODES: frozenset[int] = frozenset({101, 104, 203, 212, 215, 917, 2505, 2512})
+_RELOGIN_RECOVERY_CODES: frozenset[int] = frozenset({201, 202, 217, 709, 1503})
+_RACE_SIM_RETRY_CODES: frozenset[int] = frozenset({2000, 2001, 2002, 2003})
+_TRANSIENT_RECOVERY_CODES: frozenset[int] = frozenset(
+    {100, 102, 103, 105, 106, 200, 208, 429, 500, 502, 503, 504, 2000, 2001, 2002, 2003}
+)
 
 
 def _stat_sum_and_sp(chara: Any) -> tuple[int, int, int]:
@@ -899,6 +905,52 @@ class MacroCareerRunner:
         wait_s = float(retry_fn(base_min, base_max)) if callable(retry_fn) else ((base_min + base_max) * 0.5)
         self._sleep_fixed(wait_s)
 
+    def _sleep_error_retry(self, kind: str = "dialog", attempt: int = 0) -> None:
+        self._check_stop()
+        if self._fast_sleep:
+            return
+        timing = getattr(self.client, "timing", None)
+        err_fn = getattr(timing, "sample_error_retry_delay", None) if timing is not None else None
+        if callable(err_fn):
+            wait_s = float(err_fn(kind, attempt))
+        else:
+            idx = max(0, int(attempt))
+            if kind == "cooltime":
+                base = min(8.0, 1.15 * (1.55 ** min(idx, 4)))
+            elif kind in ("day_change", "session"):
+                base = min(14.0, 2.5 * (1.6 ** min(idx, 3)))
+            else:
+                base = min(16.0, 2.2 * (1.65 ** min(idx, 4)))
+            retry_fn = getattr(timing, "sample_retry_delay", None) if timing is not None else None
+            wait_s = float(retry_fn(base * 0.78, base * 1.32)) if callable(retry_fn) else base
+        self._sleep_fixed(wait_s)
+
+    def _relogin_and_reload(
+        self,
+        state: dict[str, Any],
+        *,
+        reason: str,
+        clear_reward: bool = False,
+        retry_kind: str = "day_change",
+        attempt: int = 0,
+    ) -> dict[str, Any]:
+        self._sleep_error_retry(retry_kind, attempt)
+        login_fn = getattr(self.client, "login", None)
+        if callable(login_fn):
+            with self._lock:
+                self._api_calls += 1
+            login_res = login_fn(read_info=False)
+            if isinstance(login_res, dict):
+                self._sync_alarm_clock_inventory(_unwrap_envelope(login_res))
+            raw_vid = str(getattr(self.client, "viewer_id", "") or "").strip()
+            if raw_vid and raw_vid != "0":
+                self._set_viewer_hash(self.client)
+        loaded = self._reload_career_state(state, clear_reward=clear_reward, update_telemetry=False)
+        self._update_telemetry(state)
+        turn = int((state.get("chara_info") or {}).get("turn") or self._telemetry_turn or 0)
+        self._record_history(turn, "Recovery", reason, "relogin")
+        return loaded
+
     def _rpc(self, endpoint: str, payload: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         self._check_stop()
         with self._lock:
@@ -1361,23 +1413,35 @@ class MacroCareerRunner:
         self._viewer_id_hash = hashlib.sha256(material.encode("utf-8")).hexdigest()
 
     def _sync_alarm_clock_inventory(self, data: dict[str, Any]) -> None:
-        ui = data.get("user_item")
-        if isinstance(ui, dict):
-            if int(ui.get("item_id") or 0) == 95 and ui.get("number") is not None:
-                self._alarm_clock_inventory = max(0, int(ui["number"]))
-                self._alarm_clock_inventory_known = True
-        elif isinstance(ui, list):
-            for entry in ui:
-                if (
-                    isinstance(entry, dict)
-                    and int(entry.get("item_id") or 0) == 95
-                    and entry.get("number") is not None
-                ):
-                    self._alarm_clock_inventory = max(0, int(entry["number"]))
-                    self._alarm_clock_inventory_known = True
-                    break
+        if isinstance(data, dict):
+            for key in ("user_item", "user_item_array", "item_list", "update_item_array"):
+                ui = data.get(key)
+                if isinstance(ui, dict):
+                    if int(ui.get("item_id") or 0) == 95 and ui.get("number") is not None:
+                        self._alarm_clock_inventory = max(0, int(ui["number"]))
+                        self._alarm_clock_inventory_known = True
+                        return
+                elif isinstance(ui, list):
+                    for entry in ui:
+                        if (
+                            isinstance(entry, dict)
+                            and int(entry.get("item_id") or 0) == 95
+                            and entry.get("number") is not None
+                        ):
+                            self._alarm_clock_inventory = max(0, int(entry["number"]))
+                            self._alarm_clock_inventory_known = True
+                            return
+        imap = getattr(self.client, "item_map", None)
+        if isinstance(imap, dict) and 95 in imap and imap[95] is not None:
+            self._alarm_clock_inventory = max(0, int(imap[95]))
+            self._alarm_clock_inventory_known = True
 
     def _clocks_budget(self, state: dict[str, Any]) -> tuple[int, int]:
+        if not self._alarm_clock_inventory_known:
+            imap = getattr(self.client, "item_map", None)
+            if isinstance(imap, dict) and 95 in imap and imap[95] is not None:
+                self._alarm_clock_inventory = max(0, int(imap[95]))
+                self._alarm_clock_inventory_known = True
         home = state.get("home_info") or {}
         free_clocks = max(0, int(home.get("available_free_continue_num") or 0))
         avail_cont = home.get("available_continue_num")
@@ -1393,10 +1457,9 @@ class MacroCareerRunner:
 
     def _refresh_home_info_for_clock(self, state: dict[str, Any]) -> None:
         home = state.get("home_info") or {}
-        has_avail = isinstance(home.get("available_continue_num"), int) and not isinstance(
-            home.get("available_continue_num"), bool
-        )
-        if not has_avail or self._clocks_budget(state)[0] > 0:
+        avail_raw = home.get("available_continue_num")
+        has_avail = isinstance(avail_raw, int) and not isinstance(avail_raw, bool)
+        if not has_avail or int(avail_raw) > 0:
             fresh = _normalize_career_state(_unwrap_envelope(self._load_career(self._scenario_id)))
             if isinstance(fresh.get("home_info"), dict):
                 state["home_info"] = fresh["home_info"]
@@ -1494,19 +1557,31 @@ class MacroCareerRunner:
                 entry_res = None
                 self._record_history(turn, "Race", f"Program {pid} already entered", "Starting")
             else:
-                self._sleep_endpoint_pacing(self._scenario_ep("race_entry"))
-                try:
-                    entry_res = self._rpc(
-                        self._scenario_ep("race_entry"),
-                        {"program_id": pid, "current_turn": turn},
-                    )
-                except rec_err_cls as exc:
-                    if getattr(exc, "code", None) not in (102, 205):
-                        raise
-                    entry_res = None
-                    self._record_history(
-                        turn, "Race", f"Program {pid} was already entered", "Starting directly"
-                    )
+                entry_res = None
+                for _entry_try in range(2):
+                    self._sleep_endpoint_pacing(self._scenario_ep("race_entry"))
+                    try:
+                        entry_res = self._rpc(
+                            self._scenario_ep("race_entry"),
+                            {"program_id": pid, "current_turn": turn},
+                        )
+                        break
+                    except rec_err_cls as exc:
+                        code = getattr(exc, "code", None)
+                        if code == 1503 and _entry_try == 0:
+                            self._relogin_and_reload(state, reason="Date changed (1503) during race entry")
+                            turn = int((state.get("chara_info") or {}).get("turn") or turn)
+                            cur_ps = int((state.get("chara_info") or {}).get("playing_state") or 0)
+                            if cur_ps in (2, 3, 4):
+                                break
+                            continue
+                        if code not in (102, 205):
+                            raise
+                        entry_res = None
+                        self._record_history(
+                            turn, "Race", f"Program {pid} was already entered", "Starting directly"
+                        )
+                        break
 
             if entry_res is not None:
                 _merge_career_state(state, _unwrap_envelope(entry_res))
@@ -1515,7 +1590,13 @@ class MacroCareerRunner:
                 if has_multi_choice:
                     self._record_history(turn, "Race", f"Entered race {pid} (awaiting pre-race choice)", "Multi-choice")
                     return
-            phase = "start"
+            cur_ps_after_entry = int((state.get("chara_info") or {}).get("playing_state") or 0)
+            if cur_ps_after_entry == 3:
+                phase = "end"
+            elif cur_ps_after_entry == 4:
+                phase = "out"
+            else:
+                phase = "start"
 
         if op == "race_resume_macro":
             has_multi_choice = self._drain_single_choice_events(state)
@@ -1541,105 +1622,221 @@ class MacroCareerRunner:
                     )
                     _merge_career_state(state, _unwrap_envelope(style_res))
                 except rec_err_cls as exc:
-                    if getattr(exc, "code", None) not in (102, 205):
+                    if getattr(exc, "code", None) not in (102, 205, 1503):
                         raise
 
         rank = 1
         sm_cid = int((state.get("chara_info") or {}).get("single_mode_chara_id") or 0)
 
         if phase == "start":
-            self._sleep_endpoint_pacing(self._scenario_ep("race_start"))
-            try:
-                start_res = self._rpc(
-                    self._scenario_ep("race_start"),
-                    {"is_short": 1, "current_turn": turn},
-                )
-            except rec_err_cls as exc:
-                code = getattr(exc, "code", None)
-                if code == 102:
-                    loaded = self._reload_career_state(state)
-                    start_res = {"data": loaded}
-                elif code != 205:
-                    raise
-                else:
-                    self._reload_career_state(state)
-                    cur_turn = int((state.get("chara_info") or {}).get("turn") or turn)
-                    self._record_rejected_program(cur_turn, pid)
-                    self._record_history(cur_turn, "Race", f"Program {pid} refused to start (205)", "Reloaded")
-                    return
-            start_data = _unwrap_envelope(start_res)
-            _merge_career_state(state, start_data)
-            rank, decoded_pid = self._decode_race_payload(start_data, state, sm_cid, rank)
-            if pid <= 0 and decoded_pid > 0:
-                pid = decoded_pid
-
-            if self._scenario_id == 4 and self.burn_clocks:
-                can_clock = True
-                clock_limit = 1
-            else:
-                can_clock = mandatory and target_rank < 18
-                clock_limit = target_rank
-
-            if can_clock and rank > clock_limit:
-                self._refresh_home_info_for_clock(state)
-            clocks_available, free_clocks = self._clocks_budget(state)
-            refused_once = False
-            while can_clock and rank > clock_limit and clocks_available > 0:
-                cont_type = 1 if free_clocks > 0 else 2
-                self._sleep_endpoint_pacing(self._scenario_ep("continue"))
+            start_res = None
+            for _start_try in range(3):
+                self._sleep_endpoint_pacing(self._scenario_ep("race_start"))
                 try:
-                    cont_res = self._rpc(
-                        self._scenario_ep("continue"),
-                        {"current_turn": turn, "continue_type": cont_type},
+                    start_res = self._rpc(
+                        self._scenario_ep("race_start"),
+                        {"is_short": 1, "current_turn": turn},
                     )
+                    break
                 except rec_err_cls as exc:
-                    if getattr(exc, "code", None) != 205:
+                    code = getattr(exc, "code", None)
+                    if code == 102:
+                        loaded = self._reload_career_state(state)
+                        start_res = {"data": loaded}
+                        break
+                    if code == 1503 and _start_try < 2:
+                        loaded = self._relogin_and_reload(
+                            state,
+                            reason="Date changed (1503) during race start",
+                            attempt=_start_try,
+                        )
+                        turn = int((state.get("chara_info") or {}).get("turn") or turn)
+                        cur_ps = int((state.get("chara_info") or {}).get("playing_state") or 0)
+                        if cur_ps == 4:
+                            phase = "out"
+                            break
+                        if cur_ps == 3:
+                            start_res = {"data": loaded}
+                            break
+                        if cur_ps != 2 and not state.get("race_start_info"):
+                            return
+                        continue
+                    if (code in _RACE_SIM_RETRY_CODES or code == 208) and _start_try < 2:
+                        self._sleep_error_retry("cooltime" if code == 208 else "dialog", _start_try)
+                        loaded = self._reload_career_state(state)
+                        turn = int((state.get("chara_info") or {}).get("turn") or turn)
+                        cur_ps = int((state.get("chara_info") or {}).get("playing_state") or 0)
+                        if cur_ps == 4:
+                            phase = "out"
+                            break
+                        if cur_ps == 3:
+                            start_res = {"data": loaded}
+                            break
+                        if cur_ps != 2 and not state.get("race_start_info"):
+                            return
+                        continue
+                    if code != 205:
                         raise
                     self._reload_career_state(state)
                     cur_turn = int((state.get("chara_info") or {}).get("turn") or turn)
-                    self._record_rejected_program(cur_turn, pid)
-                    turn = cur_turn
-                    if not state.get("race_start_info"):
-                        return
-                    clocks_available, free_clocks = self._clocks_budget(state)
-                    next_cont_type = 1 if free_clocks > 0 else 2
-                    if refused_once or clocks_available <= 0 or next_cont_type == cont_type:
+                    cur_ps = int((state.get("chara_info") or {}).get("playing_state") or 0)
+                    if cur_ps == 4:
+                        phase = "out"
                         break
-                    refused_once = True
-                    continue
-                with self._lock:
-                    self._clocks_used += 1
-                if cont_type == 1:
-                    free_clocks = max(0, free_clocks - 1)
-                else:
-                    self._alarm_clock_inventory = max(0, self._alarm_clock_inventory - 1)
-                clocks_available = max(0, clocks_available - 1)
-
-                cont_data = _unwrap_envelope(cont_res)
-                self._sync_alarm_clock_inventory(cont_data)
-                _merge_career_state(state, cont_data)
-                if isinstance(cont_data.get("home_info"), dict) or cont_data.get("user_item") is not None:
-                    clocks_available, free_clocks = self._clocks_budget(state)
-
-                if self._drain_single_choice_events(state):
+                    if cur_ps == 3 and state.get("race_start_info"):
+                        start_res = {"data": dict(state)}
+                        break
+                    self._record_rejected_program(cur_turn, pid)
+                    self._record_history(cur_turn, "Race", f"Program {pid} refused to start (205)", "Reloaded")
                     return
 
-                self._sleep_endpoint_pacing(self._scenario_ep("race_start"), scale=0.82)
-                retry_res = self._rpc(
-                    self._scenario_ep("race_start"),
-                    {"is_short": 1, "current_turn": turn},
-                )
-                retry_data = _unwrap_envelope(retry_res)
-                _merge_career_state(state, retry_data)
-                rank, _ = self._decode_race_payload(retry_data, state, sm_cid, rank)
-                self._record_history(
-                    turn,
-                    "Race",
-                    f"Clock used · retry {self._clocks_used}",
-                    f"Program {pid} · rank {rank}",
-                )
+            if phase == "start" and start_res is not None:
+                start_data = _unwrap_envelope(start_res)
+                _merge_career_state(state, start_data)
+                rank, decoded_pid = self._decode_race_payload(start_data, state, sm_cid, rank)
+                if pid <= 0 and decoded_pid > 0:
+                    pid = decoded_pid
 
-            phase = "end"
+                if self._scenario_id == 4 and self.burn_clocks:
+                    can_clock = True
+                    clock_limit = 1
+                else:
+                    can_clock = mandatory and target_rank < 18
+                    clock_limit = target_rank
+
+                if can_clock and rank > clock_limit:
+                    self._refresh_home_info_for_clock(state)
+                clocks_available, free_clocks = self._clocks_budget(state)
+                refused_once = False
+                skip_to_out = False
+                while can_clock and rank > clock_limit and clocks_available > 0:
+                    cont_type = 1 if free_clocks > 0 else 2
+                    self._sleep_endpoint_pacing(self._scenario_ep("continue"))
+                    need_race_restart = False
+                    try:
+                        cont_res = self._rpc(
+                            self._scenario_ep("continue"),
+                            {"current_turn": turn, "continue_type": cont_type},
+                        )
+                    except rec_err_cls as exc:
+                        code = getattr(exc, "code", None)
+                        if code == 1503:
+                            self._relogin_and_reload(state, reason="Date changed (1503) during clock retry")
+                            cur_chara = state.get("chara_info") or {}
+                            turn = int(cur_chara.get("turn") or turn)
+                            cur_ps = int(cur_chara.get("playing_state") or 0)
+                            if cur_ps == 4:
+                                skip_to_out = True
+                                break
+                            if cur_ps == 2:
+                                need_race_restart = True
+                            elif not state.get("race_start_info") and cur_ps not in (2, 3, 4):
+                                return
+                            else:
+                                clocks_available, free_clocks = self._clocks_budget(state)
+                                if refused_once or clocks_available <= 0:
+                                    break
+                                refused_once = True
+                                continue
+                        elif code in (102, 208):
+                            self._sleep_error_retry("cooltime" if code == 208 else "dialog", 0)
+                            self._reload_career_state(state)
+                            cur_chara = state.get("chara_info") or {}
+                            turn = int(cur_chara.get("turn") or turn)
+                            cur_ps = int(cur_chara.get("playing_state") or 0)
+                            if cur_ps == 4:
+                                skip_to_out = True
+                                break
+                            if cur_ps == 2:
+                                need_race_restart = True
+                            elif not state.get("race_start_info") and cur_ps not in (2, 3, 4):
+                                return
+                            else:
+                                break
+                        elif code != 205:
+                            raise
+                        else:
+                            self._reload_career_state(state)
+                            cur_chara = state.get("chara_info") or {}
+                            cur_turn = int(cur_chara.get("turn") or turn)
+                            cur_ps = int(cur_chara.get("playing_state") or 0)
+                            self._record_rejected_program(cur_turn, pid)
+                            turn = cur_turn
+                            if cur_ps == 4:
+                                skip_to_out = True
+                                break
+                            if cur_ps == 2:
+                                need_race_restart = True
+                            elif not state.get("race_start_info"):
+                                return
+                            else:
+                                clocks_available, free_clocks = self._clocks_budget(state)
+                                next_cont_type = 1 if free_clocks > 0 else 2
+                                if refused_once or clocks_available <= 0 or next_cont_type == cont_type:
+                                    break
+                                refused_once = True
+                                self._sleep_retry_pacing(0.65, 1.45)
+                                continue
+
+                    if not need_race_restart:
+                        with self._lock:
+                            self._clocks_used += 1
+                        if cont_type == 1:
+                            free_clocks = max(0, free_clocks - 1)
+                        else:
+                            self._alarm_clock_inventory = max(0, self._alarm_clock_inventory - 1)
+                        clocks_available = max(0, clocks_available - 1)
+
+                        cont_data = _unwrap_envelope(cont_res)
+                        self._sync_alarm_clock_inventory(cont_data)
+                        _merge_career_state(state, cont_data)
+                        if isinstance(cont_data.get("home_info"), dict) or cont_data.get("user_item") is not None:
+                            clocks_available, free_clocks = self._clocks_budget(state)
+
+                        if self._drain_single_choice_events(state):
+                            return
+
+                    self._sleep_endpoint_pacing(self._scenario_ep("race_start"), scale=0.82)
+                    try:
+                        retry_res = self._rpc(
+                            self._scenario_ep("race_start"),
+                            {"is_short": 1, "current_turn": turn},
+                        )
+                    except rec_err_cls as exc:
+                        rc_retry = getattr(exc, "code", None)
+                        if rc_retry == 102:
+                            retry_res = {"data": self._reload_career_state(state)}
+                        elif rc_retry == 1503:
+                            retry_res = {"data": self._relogin_and_reload(state, reason="Date changed (1503) during clock race restart")}
+                        elif rc_retry in _RACE_SIM_RETRY_CODES or rc_retry == 208:
+                            self._sleep_error_retry("cooltime" if rc_retry == 208 else "dialog", 0)
+                            retry_res = {"data": self._reload_career_state(state)}
+                            if int((state.get("chara_info") or {}).get("playing_state") or 0) == 2:
+                                retry_res = self._rpc(
+                                    self._scenario_ep("race_start"),
+                                    {"is_short": 1, "current_turn": turn},
+                                )
+                        elif rc_retry == 205:
+                            retry_res = {"data": self._reload_career_state(state)}
+                            cur_ps = int((state.get("chara_info") or {}).get("playing_state") or 0)
+                            if cur_ps == 4:
+                                skip_to_out = True
+                                break
+                            if not state.get("race_start_info") and cur_ps not in (2, 3, 4):
+                                return
+                        else:
+                            raise
+                    retry_data = _unwrap_envelope(retry_res)
+                    _merge_career_state(state, retry_data)
+                    rank, _ = self._decode_race_payload(retry_data, state, sm_cid, rank)
+                    self._record_history(
+                        turn,
+                        "Race",
+                        f"Clock used · retry {self._clocks_used}",
+                        f"Program {pid} · rank {rank}",
+                    )
+
+                phase = "out" if skip_to_out else "end"
 
         result_rank = rank
         if phase == "end":
@@ -1653,53 +1850,75 @@ class MacroCareerRunner:
                 except rec_err_cls as exc:
                     end_code = getattr(exc, "code", None)
                     if end_code == 1503:
-                        fresh = _normalize_career_state(_unwrap_envelope(self._load_career(self._scenario_id)))
-                        if isinstance(fresh.get("home_info"), dict):
-                            state["home_info"] = fresh["home_info"]
-                        clocks_available, free_clocks = self._clocks_budget(state)
-                        if clocks_available <= 0:
-                            raise
-                        cont_type = 1 if free_clocks > 0 else 2
-                        self._sleep_endpoint_pacing(self._scenario_ep("continue"))
-                        cont_res = self._rpc(
-                            self._scenario_ep("continue"),
-                            {"current_turn": turn, "continue_type": cont_type},
+                        loaded = self._relogin_and_reload(
+                            state,
+                            reason="Date changed (1503) during race finish",
+                            attempt=_end_try,
                         )
-                        with self._lock:
-                            self._clocks_used += 1
-                        if cont_type == 1:
-                            free_clocks = max(0, free_clocks - 1)
-                        else:
-                            self._alarm_clock_inventory = max(0, self._alarm_clock_inventory - 1)
-                        cont_data = _unwrap_envelope(cont_res)
-                        self._sync_alarm_clock_inventory(cont_data)
-                        _merge_career_state(state, cont_data)
-                        if self._drain_single_choice_events(state):
+                        cur_chara = state.get("chara_info") or {}
+                        turn = int(cur_chara.get("turn") or turn)
+                        cur_ps = int(cur_chara.get("playing_state") or 0)
+                        if cur_ps == 4 or isinstance(state.get("race_reward_info"), dict):
+                            end_res = {"data": loaded}
+                        elif cur_ps == 2:
+                            self._sleep_endpoint_pacing(self._scenario_ep("race_start"), scale=0.82)
+                            rs_res = self._rpc(
+                                self._scenario_ep("race_start"),
+                                {"is_short": 1, "current_turn": turn},
+                            )
+                            rs_data = _unwrap_envelope(rs_res)
+                            _merge_career_state(state, rs_data)
+                            result_rank, _ = self._decode_race_payload(rs_data, state, sm_cid, result_rank)
+                            continue
+                        elif not state.get("race_start_info") and not state.get("race_reward_info") and cur_ps not in (2, 3, 4):
+                            self._record_rejected_program(turn, pid)
                             return
-                        self._sleep_endpoint_pacing(self._scenario_ep("race_start"), scale=0.82)
-                        retry_res = self._rpc(
-                            self._scenario_ep("race_start"),
-                            {"is_short": 1, "current_turn": turn},
-                        )
-                        retry_data = _unwrap_envelope(retry_res)
-                        _merge_career_state(state, retry_data)
-                        result_rank, _ = self._decode_race_payload(retry_data, state, sm_cid, result_rank)
-                        self._record_history(
-                            turn,
-                            "Race",
-                            f"Clock used · retry {self._clocks_used}",
-                            f"Program {pid} · rank {result_rank}",
-                        )
-                        continue
-                    if end_code != 102:
+                        else:
+                            continue
+                    elif end_code == 208 and _end_try < 3:
+                        self._sleep_error_retry("cooltime", _end_try)
+                        loaded = self._reload_career_state(state)
+                        cur_chara = state.get("chara_info") or {}
+                        turn = int(cur_chara.get("turn") or turn)
+                        cur_ps = int(cur_chara.get("playing_state") or 0)
+                        if cur_ps == 4 or isinstance(state.get("race_reward_info"), dict):
+                            end_res = {"data": loaded}
+                        elif not state.get("race_start_info") and not state.get("race_reward_info") and cur_ps not in (2, 3, 4):
+                            self._record_rejected_program(turn, pid)
+                            return
+                        else:
+                            continue
+                    elif end_code == 205:
+                        loaded = self._reload_career_state(state)
+                        cur_chara = state.get("chara_info") or {}
+                        turn = int(cur_chara.get("turn") or turn)
+                        cur_ps = int(cur_chara.get("playing_state") or 0)
+                        if cur_ps == 4 or isinstance(state.get("race_reward_info"), dict):
+                            end_res = {"data": loaded}
+                        elif cur_ps == 2 and _end_try < 2:
+                            self._sleep_endpoint_pacing(self._scenario_ep("race_start"), scale=0.82)
+                            rs_res = self._rpc(
+                                self._scenario_ep("race_start"),
+                                {"is_short": 1, "current_turn": turn},
+                            )
+                            rs_data = _unwrap_envelope(rs_res)
+                            _merge_career_state(state, rs_data)
+                            result_rank, _ = self._decode_race_payload(rs_data, state, sm_cid, result_rank)
+                            continue
+                        else:
+                            self._record_rejected_program(turn, pid)
+                            self._record_history(turn, "Race", f"Program {pid} already settled (205)", "Reloaded")
+                            return
+                    elif end_code != 102:
                         raise
-                    loaded = self._reload_career_state(state)
-                    if not state.get("race_start_info") and not state.get("race_reward_info"):
-                        cur_turn = int((state.get("chara_info") or {}).get("turn") or turn)
-                        self._record_rejected_program(cur_turn, pid)
-                        self._record_history(cur_turn, "Race", f"Program {pid} already settled (102)", "Skipped")
-                        return
-                    end_res = {"data": loaded}
+                    else:
+                        loaded = self._reload_career_state(state)
+                        if not state.get("race_start_info") and not state.get("race_reward_info"):
+                            cur_turn = int((state.get("chara_info") or {}).get("turn") or turn)
+                            self._record_rejected_program(cur_turn, pid)
+                            self._record_history(cur_turn, "Race", f"Program {pid} already settled (102)", "Skipped")
+                            return
+                        end_res = {"data": loaded}
                 end_data = _unwrap_envelope(end_res)
                 _merge_career_state(state, end_data)
                 reward_info = end_data.get("race_reward_info") or {}
@@ -1709,19 +1928,34 @@ class MacroCareerRunner:
                 break
 
         if phase == "out":
-            self._sleep_endpoint_pacing(self._scenario_ep("race_out"))
-            try:
-                out_res = self._rpc(
-                    self._scenario_ep("race_out"),
-                    {"current_turn": turn},
-                )
-            except rec_err_cls as exc:
-                if getattr(exc, "code", None) not in (102, 205):
-                    raise
-                self._reload_career_state(state, clear_reward=True)
-                cur_turn = int((state.get("chara_info") or {}).get("turn") or turn)
-                self._record_rejected_program(cur_turn, pid)
-                self._record_history(cur_turn, "Race", f"Program {pid} already out", "Reloaded")
+            out_res = None
+            for _out_try in range(2):
+                self._sleep_endpoint_pacing(self._scenario_ep("race_out"))
+                try:
+                    out_res = self._rpc(
+                        self._scenario_ep("race_out"),
+                        {"current_turn": turn},
+                    )
+                    break
+                except rec_err_cls as exc:
+                    out_code = getattr(exc, "code", None)
+                    if out_code == 1503 and _out_try == 0:
+                        self._relogin_and_reload(state, reason="Date changed (1503) during race exit")
+                        cur_chara = state.get("chara_info") or {}
+                        turn = int(cur_chara.get("turn") or turn)
+                        cur_ps = int(cur_chara.get("playing_state") or 0)
+                        if cur_ps == 4 or isinstance(state.get("race_reward_info"), dict):
+                            continue
+                        self._record_rejected_program(turn, pid)
+                        return
+                    if out_code not in (102, 205):
+                        raise
+                    self._reload_career_state(state, clear_reward=True)
+                    cur_turn = int((state.get("chara_info") or {}).get("turn") or turn)
+                    self._record_rejected_program(cur_turn, pid)
+                    self._record_history(cur_turn, "Race", f"Program {pid} already out", "Reloaded")
+                    return
+            if out_res is None:
                 return
             _merge_career_state(state, _unwrap_envelope(out_res), clear_race=True)
             reward_info = state.get("race_reward_info")
@@ -1760,40 +1994,95 @@ class MacroCareerRunner:
         sm_cid = int(chara.get("single_mode_chara_id") or 0)
 
         if phase == "entry":
-            self._sleep_endpoint_pacing("single_mode_venus/venus_race_entry")
-            try:
-                entry_res = self._rpc(
-                    "single_mode_venus/venus_race_entry",
-                    {"current_turn": turn},
-                )
-                _merge_career_state(state, _unwrap_envelope(entry_res))
-                self._update_telemetry(state)
-                if self._drain_single_choice_events(state):
-                    return
-            except rec_err_cls as exc:
-                if getattr(exc, "code", None) not in (102, 205):
-                    raise
-            phase = "start"
+            for _ve_try in range(2):
+                self._sleep_endpoint_pacing("single_mode_venus/venus_race_entry")
+                try:
+                    entry_res = self._rpc(
+                        "single_mode_venus/venus_race_entry",
+                        {"current_turn": turn},
+                    )
+                    _merge_career_state(state, _unwrap_envelope(entry_res))
+                    self._update_telemetry(state)
+                    if self._drain_single_choice_events(state):
+                        return
+                    break
+                except rec_err_cls as exc:
+                    ve_code = getattr(exc, "code", None)
+                    if ve_code == 1503 and _ve_try == 0:
+                        self._relogin_and_reload(state, reason="Date changed (1503) during GM race entry")
+                        turn = int((state.get("chara_info") or {}).get("turn") or turn)
+                        cur_ps = int((state.get("chara_info") or {}).get("playing_state") or 0)
+                        if cur_ps in (13, 14, 15):
+                            break
+                        continue
+                    if ve_code not in (102, 205):
+                        raise
+                    break
+            cur_ps_ve = int((state.get("chara_info") or {}).get("playing_state") or 0)
+            phase = "out" if cur_ps_ve == 15 else ("end" if cur_ps_ve == 14 else "start")
 
         if phase == "start":
-            self._sleep_endpoint_pacing("single_mode_venus/venus_race_start")
-            try:
-                start_res = self._rpc(
-                    "single_mode_venus/venus_race_start",
-                    {"is_short": 1, "current_turn": turn},
-                )
-            except rec_err_cls as exc:
-                if getattr(exc, "code", None) == 102:
-                    start_res = {"data": self._reload_career_state(state)}
-                elif getattr(exc, "code", None) == 205:
-                    self._reload_career_state(state)
-                    return
-                else:
+            start_res = None
+            for _vs_try in range(3):
+                self._sleep_endpoint_pacing("single_mode_venus/venus_race_start")
+                try:
+                    start_res = self._rpc(
+                        "single_mode_venus/venus_race_start",
+                        {"is_short": 1, "current_turn": turn},
+                    )
+                    break
+                except rec_err_cls as exc:
+                    vs_code = getattr(exc, "code", None)
+                    if vs_code == 102:
+                        start_res = {"data": self._reload_career_state(state)}
+                        break
+                    if vs_code == 1503 and _vs_try < 2:
+                        loaded = self._relogin_and_reload(
+                            state,
+                            reason="Date changed (1503) during GM race start",
+                            attempt=_vs_try,
+                        )
+                        turn = int((state.get("chara_info") or {}).get("turn") or turn)
+                        cur_ps = int((state.get("chara_info") or {}).get("playing_state") or 0)
+                        if cur_ps == 15:
+                            phase = "out"
+                            break
+                        if cur_ps == 14:
+                            start_res = {"data": loaded}
+                            break
+                        if cur_ps != 13:
+                            return
+                        continue
+                    if (vs_code in _RACE_SIM_RETRY_CODES or vs_code == 208) and _vs_try < 2:
+                        self._sleep_error_retry("cooltime" if vs_code == 208 else "dialog", _vs_try)
+                        loaded = self._reload_career_state(state)
+                        turn = int((state.get("chara_info") or {}).get("turn") or turn)
+                        cur_ps = int((state.get("chara_info") or {}).get("playing_state") or 0)
+                        if cur_ps == 15:
+                            phase = "out"
+                            break
+                        if cur_ps == 14:
+                            start_res = {"data": loaded}
+                            break
+                        if cur_ps != 13:
+                            return
+                        continue
+                    if vs_code == 205:
+                        self._reload_career_state(state)
+                        cur_ps = int((state.get("chara_info") or {}).get("playing_state") or 0)
+                        if cur_ps == 15:
+                            phase = "out"
+                            break
+                        if cur_ps == 14:
+                            start_res = {"data": dict(state)}
+                            break
+                        return
                     raise
-            start_data = _unwrap_envelope(start_res)
-            _merge_career_state(state, start_data)
-            rank, _ = self._decode_race_payload(start_data, state, sm_cid, rank)
-            phase = "end"
+            if phase == "start" and start_res is not None:
+                start_data = _unwrap_envelope(start_res)
+                _merge_career_state(state, start_data)
+                rank, _ = self._decode_race_payload(start_data, state, sm_cid, rank)
+                phase = "end"
         elif phase == "end":
             rank, _ = self._decode_race_payload(state, state, sm_cid, rank, allow_state_scenario=True)
 
@@ -1810,12 +2099,22 @@ class MacroCareerRunner:
                         {"current_turn": turn, "continue_type": cont_type},
                     )
                 except rec_err_cls as exc:
-                    if getattr(exc, "code", None) != 205:
+                    vc_code = getattr(exc, "code", None)
+                    if vc_code == 1503:
+                        self._relogin_and_reload(state, reason="Date changed (1503) during GM clock retry")
+                    elif vc_code in (102, 208):
+                        self._sleep_error_retry("cooltime" if vc_code == 208 else "dialog", 0)
+                        self._reload_career_state(state)
+                    elif vc_code != 205:
                         raise
-                    self._reload_career_state(state)
+                    else:
+                        self._reload_career_state(state)
                     cur_chara = state.get("chara_info") or {}
                     turn = int(cur_chara.get("turn") or turn)
                     cur_ps = int(cur_chara.get("playing_state") or 0)
+                    if cur_ps == 15:
+                        phase = "out"
+                        break
                     if cur_ps not in (13, 14):
                         return
                     if cur_ps == 13:
@@ -1831,9 +2130,10 @@ class MacroCareerRunner:
                         continue
                     clocks_available, free_clocks = self._clocks_budget(state)
                     next_cont_type = 1 if free_clocks > 0 else 2
-                    if refused_once or clocks_available <= 0 or next_cont_type == cont_type:
+                    if vc_code in (102, 208) or refused_once or clocks_available <= 0 or (vc_code == 205 and next_cont_type == cont_type):
                         break
                     refused_once = True
+                    self._sleep_retry_pacing(0.65, 1.45)
                     continue
 
                 with self._lock:
@@ -1860,8 +2160,27 @@ class MacroCareerRunner:
                         {"is_short": 1, "current_turn": turn},
                     )
                 except rec_err_cls as exc:
-                    if getattr(exc, "code", None) == 102:
+                    rs_code = getattr(exc, "code", None)
+                    if rs_code == 102:
                         retry_res = {"data": self._reload_career_state(state)}
+                    elif rs_code == 1503:
+                        retry_res = {"data": self._relogin_and_reload(state, reason="Date changed (1503) during GM clock restart")}
+                    elif rs_code in _RACE_SIM_RETRY_CODES or rs_code == 208:
+                        self._sleep_error_retry("cooltime" if rs_code == 208 else "dialog", 0)
+                        retry_res = {"data": self._reload_career_state(state)}
+                        if int((state.get("chara_info") or {}).get("playing_state") or 0) == 13:
+                            retry_res = self._rpc(
+                                "single_mode_venus/venus_race_start",
+                                {"is_short": 1, "current_turn": turn},
+                            )
+                    elif rs_code == 205:
+                        retry_res = {"data": self._reload_career_state(state)}
+                        cur_ps = int((state.get("chara_info") or {}).get("playing_state") or 0)
+                        if cur_ps == 15:
+                            phase = "out"
+                            break
+                        if cur_ps not in (13, 14):
+                            return
                     else:
                         raise
                 retry_data = _unwrap_envelope(retry_res)
@@ -1876,35 +2195,84 @@ class MacroCareerRunner:
 
         result_rank = rank
         if phase == "end":
-            self._sleep_endpoint_pacing("single_mode_venus/venus_race_end", fallback_floor=0.16)
-            try:
-                end_res = self._rpc(
-                    "single_mode_venus/venus_race_end",
-                    {"current_turn": turn},
-                )
-            except rec_err_cls as exc:
-                if getattr(exc, "code", None) != 102:
-                    raise
-                end_res = {"data": self._reload_career_state(state)}
-            end_data = _unwrap_envelope(end_res)
-            _merge_career_state(state, end_data)
-            end_vds = end_data.get("venus_data_set") if isinstance(end_data.get("venus_data_set"), dict) else {}
-            reward_info = end_data.get("race_reward_info") or end_vds.get("race_reward_info") or {}
-            if isinstance(reward_info, dict) and reward_info.get("result_rank") is not None:
-                result_rank = int(reward_info["result_rank"])
-            phase = "out"
+            for _vend_try in range(3):
+                self._sleep_endpoint_pacing("single_mode_venus/venus_race_end", fallback_floor=0.16)
+                try:
+                    end_res = self._rpc(
+                        "single_mode_venus/venus_race_end",
+                        {"current_turn": turn},
+                    )
+                except rec_err_cls as exc:
+                    vend_code = getattr(exc, "code", None)
+                    if vend_code == 1503 and _vend_try < 2:
+                        loaded = self._relogin_and_reload(
+                            state,
+                            reason="Date changed (1503) during GM race finish",
+                            attempt=_vend_try,
+                        )
+                        cur_chara = state.get("chara_info") or {}
+                        turn = int(cur_chara.get("turn") or turn)
+                        cur_ps = int(cur_chara.get("playing_state") or 0)
+                        if cur_ps == 15:
+                            end_res = {"data": loaded}
+                        elif cur_ps == 14:
+                            continue
+                        else:
+                            return
+                    elif vend_code == 208 and _vend_try < 2:
+                        self._sleep_error_retry("cooltime", _vend_try)
+                        loaded = self._reload_career_state(state)
+                        cur_ps = int((state.get("chara_info") or {}).get("playing_state") or 0)
+                        if cur_ps == 15:
+                            end_res = {"data": loaded}
+                        elif cur_ps == 14:
+                            continue
+                        else:
+                            return
+                    elif vend_code == 205:
+                        loaded = self._reload_career_state(state)
+                        cur_ps = int((state.get("chara_info") or {}).get("playing_state") or 0)
+                        if cur_ps == 15:
+                            end_res = {"data": loaded}
+                        else:
+                            return
+                    elif vend_code != 102:
+                        raise
+                    else:
+                        end_res = {"data": self._reload_career_state(state)}
+                end_data = _unwrap_envelope(end_res)
+                _merge_career_state(state, end_data)
+                end_vds = end_data.get("venus_data_set") if isinstance(end_data.get("venus_data_set"), dict) else {}
+                reward_info = end_data.get("race_reward_info") or end_vds.get("race_reward_info") or {}
+                if isinstance(reward_info, dict) and reward_info.get("result_rank") is not None:
+                    result_rank = int(reward_info["result_rank"])
+                phase = "out"
+                break
 
         if phase == "out":
-            self._sleep_endpoint_pacing("single_mode_venus/venus_race_out")
-            try:
-                out_res = self._rpc(
-                    "single_mode_venus/venus_race_out",
-                    {"current_turn": turn},
-                )
-            except rec_err_cls as exc:
-                if getattr(exc, "code", None) not in (102, 205):
-                    raise
-                self._reload_career_state(state, clear_reward=True)
+            out_res = None
+            for _vout_try in range(2):
+                self._sleep_endpoint_pacing("single_mode_venus/venus_race_out")
+                try:
+                    out_res = self._rpc(
+                        "single_mode_venus/venus_race_out",
+                        {"current_turn": turn},
+                    )
+                    break
+                except rec_err_cls as exc:
+                    vout_code = getattr(exc, "code", None)
+                    if vout_code == 1503 and _vout_try == 0:
+                        self._relogin_and_reload(state, reason="Date changed (1503) during GM race exit")
+                        cur_chara = state.get("chara_info") or {}
+                        turn = int(cur_chara.get("turn") or turn)
+                        if int(cur_chara.get("playing_state") or 0) == 15:
+                            continue
+                        return
+                    if vout_code not in (102, 205):
+                        raise
+                    self._reload_career_state(state, clear_reward=True)
+                    return
+            if out_res is None:
                 return
             _merge_career_state(state, _unwrap_envelope(out_res), clear_race=True)
             state.pop("race_reward_info", None)
@@ -2268,6 +2636,28 @@ class MacroCareerRunner:
             )
             return
 
+        if endpoint.endswith(("/continue", "/venus_race_continue")):
+            rec_err_cls = _state_recovery_error_cls()
+            self._sleep_endpoint_pacing(endpoint)
+            try:
+                res = self._rpc(endpoint, payload)
+            except rec_err_cls as exc:
+                if getattr(exc, "code", None) != 205:
+                    raise
+                self._reload_career_state(state)
+                cur_turn = int((state.get("chara_info") or {}).get("turn") or turn)
+                cur_pid = int((state.get("race_start_info") or {}).get("program_id") or 0)
+                if cur_pid > 0:
+                    self._record_rejected_program(cur_turn, cur_pid)
+                self._record_history(cur_turn, "Recovery", f"{endpoint} refused (205)", "Reloaded")
+                return
+            cont_data = _unwrap_envelope(res)
+            self._sync_alarm_clock_inventory(cont_data)
+            _merge_career_state(state, cont_data)
+            self._update_telemetry(state)
+            self._record_history(turn, "RPC", endpoint, f"Turn {turn}")
+            return
+
         self._sleep_endpoint_pacing(endpoint)
         res = self._rpc(endpoint, payload)
         _merge_career_state(state, _unwrap_envelope(res))
@@ -2346,10 +2736,21 @@ class MacroCareerRunner:
             except BrainAPIError as exc:
                 status = getattr(exc, "status_code", None)
                 code = getattr(exc, "code", None)
-                if status in (502, 504) and transient_retries < 2:
+                msg = str(exc)
+                is_transient_status = (
+                    status in (502, 503, 504)
+                    and code not in ("scenario_unavailable", "gm_disabled")
+                )
+                is_transient_transport = (
+                    status is None
+                    and code != "cancelled"
+                    and (msg.startswith("decide request failed (") or msg.startswith("job poll failed ("))
+                )
+                if (is_transient_status or is_transient_transport) and transient_retries < 3:
                     transient_retries += 1
-                    self._record_history(turn, "Recovery", f"Brain gateway timeout ({status}); retry {transient_retries}/2", "retry")
-                    self._sleep_retry_pacing(1.15, 2.25)
+                    label = f"HTTP {status}" if status is not None else "network error"
+                    self._record_history(turn, "Recovery", f"Brain transient failure ({label}); retry {transient_retries}/3", "retry")
+                    self._sleep_error_retry("dialog", transient_retries - 1)
                     continue
                 if status == 422 and code == "stat_regression" and stat_resets < 2:
                     stat_resets += 1
@@ -2408,6 +2809,8 @@ class MacroCareerRunner:
             )
             self._resume_pending = True
             consecutive_recoveries = 0
+            repeated_reject_key: tuple[str, int | None] | None = None
+            repeated_reject_count = 0
 
             for _step in range(max_steps):
                 self._check_stop()
@@ -2467,6 +2870,8 @@ class MacroCareerRunner:
                         raise BrainAPIError(f"Unsupported brain opcode: {op!r}")
 
                     consecutive_recoveries = 0
+                    repeated_reject_key = None
+                    repeated_reject_count = 0
                 except _StopCareerLoop:
                     raise
                 except BrainAPIError as exc:
@@ -2491,21 +2896,76 @@ class MacroCareerRunner:
                             break
                     raise
                 except rec_err_cls as exc:
-                    consecutive_recoveries += 1
-                    if consecutive_recoveries > 4:
-                        raise RuntimeError(f"4 consecutive recovery failures: {exc}") from exc
                     mode = str(getattr(exc, "recovery", "reconcile") or "reconcile")
                     code = getattr(exc, "code", None)
-                    if mode in ("rebootstrap_and_reconcile", "replace_identity_and_rebootstrap") or code in (201, 217, 709):
-                        with self._lock:
-                            self._api_calls += 1
-                        self.client.login(read_info=False)
-                        self._set_viewer_hash(self.client)
-                    self._reload_career_state(state, update_telemetry=False)
-                    self._reconcile_rejected_square(exc, state)
-                    self._update_telemetry(state)
+                    ep = str(getattr(exc, "endpoint", "") or "")
+                    ambiguous = bool(getattr(exc, "ambiguous", False))
+                    if mode == "abort" or code in _TERMINAL_RECOVERY_CODES:
+                        raise RuntimeError(f"Unrecoverable game error: {exc}") from exc
+                    consecutive_recoveries += 1
+                    is_transient = (
+                        ambiguous
+                        or code is None
+                        or code in _TRANSIENT_RECOVERY_CODES
+                        or code in _RELOGIN_RECOVERY_CODES
+                    )
+                    if not is_transient:
+                        rkey = (ep, code)
+                        if rkey == repeated_reject_key:
+                            repeated_reject_count += 1
+                        else:
+                            repeated_reject_key = rkey
+                            repeated_reject_count = 1
+                        if repeated_reject_count > 3:
+                            raise RuntimeError(f"Repeated rejection ({repeated_reject_count - 1}x): {exc}") from exc
+                    else:
+                        repeated_reject_key = None
+                        repeated_reject_count = 0
+                    if consecutive_recoveries > 6:
+                        raise RuntimeError(f"6 consecutive recovery failures: {exc}") from exc
+
+                    if code == 1503:
+                        retry_kind = "day_change"
+                    elif code in _RELOGIN_RECOVERY_CODES or mode in ("rebootstrap_and_reconcile", "replace_identity_and_rebootstrap"):
+                        retry_kind = "session"
+                    elif code in (205, 208, 2501, 2502):
+                        retry_kind = "cooltime"
+                    else:
+                        retry_kind = "dialog"
+
+                    self._sleep_error_retry(retry_kind, consecutive_recoveries - 1)
+                    need_relogin = (
+                        mode in ("rebootstrap_and_reconcile", "replace_identity_and_rebootstrap")
+                        or code in _RELOGIN_RECOVERY_CODES
+                        or consecutive_recoveries >= 2
+                    )
+                    try:
+                        if need_relogin and callable(getattr(self.client, "login", None)):
+                            with self._lock:
+                                self._api_calls += 1
+                            login_res = self.client.login(read_info=False)
+                            if isinstance(login_res, dict):
+                                self._sync_alarm_clock_inventory(_unwrap_envelope(login_res))
+                            self._set_viewer_hash(self.client)
+                        self._reload_career_state(state, update_telemetry=False)
+                        self._reconcile_rejected_square(exc, state)
+                        self._update_telemetry(state)
+                    except rec_err_cls as rec_exc:
+                        rec_mode = str(getattr(rec_exc, "recovery", "reconcile") or "reconcile")
+                        rec_code = getattr(rec_exc, "code", None)
+                        if rec_mode == "abort" or rec_code in _TERMINAL_RECOVERY_CODES:
+                            raise RuntimeError(f"Unrecoverable game error during recovery: {rec_exc}") from rec_exc
+                        if consecutive_recoveries >= 6:
+                            raise RuntimeError(f"6 consecutive recovery failures: {rec_exc}") from rec_exc
+                        self._record_history(
+                            self._telemetry_turn,
+                            "Recovery",
+                            f"Recovery retry ({consecutive_recoveries}/6): {rec_exc}",
+                            "retry",
+                        )
+                        continue
                     turn = int((state.get("chara_info") or {}).get("turn") or 0)
-                    self._record_history(turn, "Recovery", f"State reconciled ({consecutive_recoveries}/4)", mode)
+                    self._record_history(turn, "Recovery", f"State reconciled ({consecutive_recoveries}/6)", mode)
             else:
                 if not self._finished:
                     raise RuntimeError(f"Run hit max_steps={max_steps}")

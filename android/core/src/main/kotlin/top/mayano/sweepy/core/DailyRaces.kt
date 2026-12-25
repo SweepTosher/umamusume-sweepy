@@ -57,7 +57,7 @@ internal class DailyRaces(assets: AssetSource) {
             humanize = humanize,
         ) ?: tasks.filter { requested == "all" || it in asList(requested).orEmpty() }
         require(selected.isNotEmpty()) { "Select a task" }
-        val session = DailySession(client, cfg, StateStripper.unwrapData(account))
+        val session = DailySession(client, cfg, LinkedHashMap(StateStripper.unwrapData(account)))
         results.clear()
         started = System.nanoTime()
         stepStarted = started
@@ -83,12 +83,26 @@ internal class DailyRaces(assets: AssetSource) {
                             else -> "Legend race"
                         }
                     }
-                    val result = runCatching {
-                        when (task) {
-                            "club" -> session.club()
-                            "team_stadium" -> session.trials()
-                            else -> session.runRace(task == "daily_legend_race")
+                    var result: Result<String> = Result.failure(IllegalStateException("Unstarted"))
+                    for (taskTry in 0 until 2) {
+                        result = runCatching {
+                            when (task) {
+                                "club" -> session.club()
+                                "team_stadium" -> session.trials()
+                                else -> session.runRace(task == "daily_legend_race")
+                            }
                         }
+                        val err = result.exceptionOrNull() as? StateRecoveryException
+                        if (taskTry == 0 && err != null && err.code in setOf(201, 202, 217, 709, 1503)) {
+                            session.errorRetryPause(if (err.code == 1503) "day_change" else "session", 0)
+                            if (stopped) break
+                            val fresh = StateStripper.unwrapData(client.login(readInfo = false))
+                            if (fresh.isNotEmpty()) {
+                                session.account.putAll(fresh)
+                            }
+                            continue
+                        }
+                        break
                     }
                     synchronized(this) {
                         val summary = result.getOrElse {
@@ -101,7 +115,8 @@ internal class DailyRaces(assets: AssetSource) {
                         }
                         results[task] = mapOf("ok" to (result.isSuccess && !(task == "club" && session.donationRejected)), "summary" to summary)
                     }
-                    if (result.isFailure && (result.exceptionOrNull() as? StateRecoveryException)?.code !in listOf(102, 208)) break
+                    val failEx = result.exceptionOrNull() as? StateRecoveryException
+                    if (result.isFailure && (failEx?.recovery == "abort" || failEx?.code in UmaClient.TERMINAL_RESULT_CODES)) break
                 }
             } finally {
                 synchronized(this) {
@@ -117,7 +132,7 @@ internal class DailyRaces(assets: AssetSource) {
     private inner class DailySession(
         val client: UmaClient,
         val cfg: Map<String, Any?>,
-        val account: Map<String, Any?>,
+        val account: LinkedHashMap<String, Any?>,
     ) {
         private fun sleepInterruptible(waitMs: Long) {
             if (waitMs <= 0L) return
@@ -127,6 +142,18 @@ internal class DailyRaces(assets: AssetSource) {
                 if (rem <= 0L) break
                 Thread.sleep(minOf(50L, rem))
             }
+        }
+
+        fun errorRetryPause(kind: String = "day_change", attempt: Int = 0) {
+            val humanize = cfg["humanize_timings"] != false
+            val waitMs = client.timing?.sampleErrorRetryDelayMs(kind, attempt, ignoreDisabled = humanize)
+                ?: if (humanize) 2500L else 500L
+            val clamped = waitMs.coerceIn(250L, 22_000L)
+            synchronized(this@DailyRaces) {
+                stepStarted = System.nanoTime()
+                delay = clamped
+            }
+            sleepInterruptible(clamped)
         }
 
         fun browsePause(lo: Double = 1.35, hi: Double = 4.2) {

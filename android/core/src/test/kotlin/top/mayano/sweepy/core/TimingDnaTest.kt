@@ -116,4 +116,62 @@ class TimingDnaTest {
             dir.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun errorRetryEscalationAndPolicyParity() {
+        val dir = Files.createTempDirectory("sweepy-timing-retry")
+        try {
+            val f = dir.resolve(".timing_dna")
+            Files.writeString(f, "5544332\n")
+            val dna = TimingDna(f, disabled = false)
+
+            val cool0 = List(150) { dna.sampleErrorRetryDelayMs("cooltime", 0) }
+            val cool2 = List(150) { dna.sampleErrorRetryDelayMs("cooltime", 2) }
+            assertTrue(cool0.min() >= 1000L, "Expected cooltime >= 1000ms, got ${cool0.min()}")
+            assertTrue(cool2.average() > cool0.average() * 1.5)
+
+            val dlg0 = List(150) { dna.sampleErrorRetryDelayMs("dialog", 0) }
+            val dlg1 = List(150) { dna.sampleErrorRetryDelayMs("dialog", 1) }
+            val dlg2 = List(150) { dna.sampleErrorRetryDelayMs("dialog", 2) }
+            assertTrue(dlg0.min() >= 1500L)
+            assertTrue(dlg0.average() < dlg1.average())
+            assertTrue(dlg1.average() < dlg2.average())
+
+            val dc0 = List(100) { dna.sampleErrorRetryDelayMs("day_change", 0) }
+            assertTrue(dc0.min() >= 1800L)
+
+            val ra = dna.sampleErrorRetryDelayMs("dialog", 0, retryAfterSec = 5.0)
+            assertTrue(ra >= 5500L)
+
+            assertEquals("rebootstrap_and_reconcile", UmaClient.RECOVERY_POLICIES[1503]?.recovery)
+            assertEquals("abort", UmaClient.RECOVERY_POLICIES[101]?.recovery)
+            assertEquals("abort", UmaClient.RECOVERY_POLICIES[203]?.recovery)
+            assertEquals("abort", UmaClient.RECOVERY_POLICIES[212]?.recovery)
+            assertEquals("abort", UmaClient.RECOVERY_POLICIES[2512]?.recovery)
+            assertTrue("daily_race/index" in UmaClient.READ_ONLY_RETRY_ENDPOINTS)
+            assertTrue("trained_chara/load" in UmaClient.READ_ONLY_RETRY_ENDPOINTS)
+
+            val client = UmaClient(
+                http = okhttp3.OkHttpClient(),
+                udidStr = "11223344-5566-7788-99aa-bbccddeeff00",
+                deviceId = "22".repeat(16),
+                deviceName = "TestPC",
+                graphicsDevice = "TestGPU",
+                ipAddress = "192.0.2.5",
+                platformOs = "Windows 11",
+                viewerId = 123456789L,
+                authKeyHex = "11".repeat(48),
+                steamId = "76561198000000001",
+                steamTicket = "AA".repeat(64),
+                appVer = "1.36.0",
+                resVer = "10008200",
+                provider = null,
+                timing = dna,
+            )
+            client.refreshCachedAccountState(mapOf("user_item" to mapOf("item_id" to 95, "number" to 0)))
+            assertEquals(0, client.itemMap[95])
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
 }

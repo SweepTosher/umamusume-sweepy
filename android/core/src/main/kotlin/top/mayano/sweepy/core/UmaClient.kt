@@ -146,6 +146,13 @@ class UmaClient(
             coinInfo.putAll(coin)
         }
         for (key in listOf("user_item", "user_item_array", "item_list", "item_info_array", "update_item_array", "current_item_data_array")) {
+            val single = JsonCodec.asMap(data[key])
+            if (single != null) {
+                val iid = JsonCodec.asLongOrNull(single["item_id"])?.toInt()
+                val num = JsonCodec.asLongOrNull(single["number"])?.toInt()
+                if (iid != null && num != null) itemMap[iid] = num
+                continue
+            }
             val items = JsonCodec.asList(data[key]) ?: continue
             for (item in items) {
                 val entry = JsonCodec.asMap(item) ?: continue
@@ -260,6 +267,22 @@ class UmaClient(
         }
     }
 
+    private fun sleepErrorRetry(kind: String = "dialog", attempt: Int = 0, retryAfterSec: Double? = null) {
+        val waitMs = timing?.sampleErrorRetryDelayMs(kind, attempt, retryAfterSec)
+            ?: run {
+                val idx = maxOf(0, attempt)
+                val baseSec = when (kind) {
+                    "cooltime" -> minOf(8.0, 1.15 * Math.pow(1.55, minOf(idx, 4).toDouble()))
+                    "day_change", "session" -> minOf(14.0, 2.4 * Math.pow(1.6, minOf(idx, 3).toDouble()))
+                    "version", "ticket" -> 1.1
+                    else -> minOf(16.0, 2.1 * Math.pow(1.65, minOf(idx, 4).toDouble()))
+                }
+                val withRa = if (retryAfterSec != null && retryAfterSec > 0.0) maxOf(baseSec, minOf(28.0, retryAfterSec)) else baseSec
+                (withRa * 1000.0).toLong()
+            }
+        if (waitMs > 0L) Thread.sleep(waitMs)
+    }
+
     fun call(
         ep: String,
         args: Map<String, Any?> = emptyMap(),
@@ -275,6 +298,7 @@ class UmaClient(
         authOverride: ByteArray? = null,
         viewerHeaderOverride: String? = null,
         skipCommon: Boolean = false,
+        transientRcBudget: Int = 2,
     ): LinkedHashMap<String, Any?> = callLock.withLock {
         val cleanEp = ep.trim()
         if (!API_ENDPOINT_RE.matches(cleanEp)) {
@@ -340,17 +364,16 @@ class UmaClient(
                 reqBuilder.header("ViewerID", viewerId.toString())
             }
 
+            var retryAfterSec: Double? = null
             try {
                 rpcHttp.newCall(reqBuilder.build()).execute().use { r ->
                     httpStatus = r.code
                     respBytes = r.body.bytes()
+                    retryAfterSec = r.header("Retry-After")?.trim()?.toDoubleOrNull()?.takeIf { it > 0.0 }
                 }
-                break
             } catch (exc: Exception) {
                 if (attempt < maxAttempts - 1) {
-                    val baseMs = minOf(10_000L, (1000L + attempt * 2000L))
-                    val waitMs = timing?.sampleRetryDelayMs((baseMs * 0.78).toLong(), (baseMs * 1.32).toLong()) ?: baseMs
-                    Thread.sleep(waitMs)
+                    sleepErrorRetry("dialog", attempt)
                     continue
                 }
                 throw StateRecoveryException(
@@ -361,6 +384,11 @@ class UmaClient(
                     cause = exc,
                 )
             }
+            if (httpStatus in RETRYABLE_HTTP_STATUSES && attempt < maxAttempts - 1) {
+                sleepErrorRetry("dialog", attempt, retryAfterSec)
+                continue
+            }
+            break
         }
 
         if (httpStatus != 200) {
@@ -379,9 +407,10 @@ class UmaClient(
                     refreshResourceVersion(payload)
                     nextRes--
                 }
+                sleepErrorRetry("version", 0)
                 return call(
                     cleanEp, args, retry208, retry205, transportRetries, ticketRefreshBudget, payload,
-                    nextApp, nextRes, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon
+                    nextApp, nextRes, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon, transientRcBudget
                 )
             }
             throw StateRecoveryException(
@@ -389,7 +418,7 @@ class UmaClient(
                 code = httpStatus,
                 endpoint = cleanEp,
                 ambiguous = stateChanging,
-                recovery = if (stateChanging) "reconcile" else "raise",
+                recovery = if (stateChanging || httpStatus in RETRYABLE_HTTP_STATUSES) "reconcile" else "raise",
             )
         }
 
@@ -424,16 +453,18 @@ class UmaClient(
 
         if (rc == 204 && appVersionRetryBudget > 0) {
             refreshAppVersion(hint = extractAppVersionHint(res))
+            sleepErrorRetry("version", 0)
             return call(
                 cleanEp, args, retry208, retry205, transportRetries, ticketRefreshBudget, payload,
-                appVersionRetryBudget - 1, resourceVersionRetryBudget, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon
+                appVersionRetryBudget - 1, resourceVersionRetryBudget, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon, transientRcBudget
             )
         }
         if (rc == 214 && !versionProbe && resourceVersionRetryBudget > 0) {
             refreshResourceVersion(payload, hint = extractResourceVersion(res))
+            sleepErrorRetry("version", 0)
             return call(
                 cleanEp, args, retry208, retry205, transportRetries, ticketRefreshBudget, payload,
-                appVersionRetryBudget, resourceVersionRetryBudget - 1, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon
+                appVersionRetryBudget, resourceVersionRetryBudget - 1, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon, transientRcBudget
             )
         }
 
@@ -451,9 +482,10 @@ class UmaClient(
                 refreshResourceVersion(payload)
                 nextRes--
             }
+            sleepErrorRetry("version", 0)
             return call(
                 cleanEp, args, retry208, retry205, transportRetries, ticketRefreshBudget, payload,
-                nextApp, nextRes, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon
+                nextApp, nextRes, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon, transientRcBudget
             )
         }
 
@@ -473,9 +505,10 @@ class UmaClient(
             if (retryPayload.containsKey("authentication_token")) {
                 retryPayload["authentication_token"] = refreshed
             }
+            sleepErrorRetry("ticket", 0)
             return call(
                 cleanEp, args, retry208, retry205, transportRetries, ticketRefreshBudget - 1, retryPayload,
-                appVersionRetryBudget, resourceVersionRetryBudget, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon
+                appVersionRetryBudget, resourceVersionRetryBudget, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon, transientRcBudget
             )
         }
 
@@ -494,17 +527,23 @@ class UmaClient(
         if (rc != 1) {
             val eid = JsonCodec.asLongOrNull(payload["event_id"]) ?: 0L
             if (rc == 205 && cleanEp.endsWith("/check_event") && eid == 0L) return res
+            val normalizedEp = cleanEp.trimEnd('/')
+            if (
+                !stateChanging &&
+                maxAttempts > 1 &&
+                transientRcBudget > 0 &&
+                (rc in TRANSIENT_SERVER_RESULT_CODES || (rc == 102 && normalizedEp in SAFE_102_READ_ONLY_ENDPOINTS))
+            ) {
+                sleepErrorRetry("dialog", maxOf(0, 2 - transientRcBudget))
+                return call(cleanEp, args, retry208, retry205, transportRetries, ticketRefreshBudget, payload, appVersionRetryBudget, resourceVersionRetryBudget, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon, transientRcBudget - 1)
+            }
             if (rc == 205 && retry205 > 0 && !stateChanging) {
-                val waitMs = timing?.sampleRetryDelayMs(140L, 210L) ?: 166L
-                Thread.sleep(waitMs)
-                return call(cleanEp, args, retry208, retry205 - 1, transportRetries, ticketRefreshBudget, payload, appVersionRetryBudget, resourceVersionRetryBudget, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon)
+                sleepErrorRetry("cooltime", maxOf(0, 3 - retry205))
+                return call(cleanEp, args, retry208, retry205 - 1, transportRetries, ticketRefreshBudget, payload, appVersionRetryBudget, resourceVersionRetryBudget, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon, transientRcBudget)
             }
             if (rc == 208 && retry208 > 0 && (cleanEp in GLOBAL_208_RETRY_ENDPOINTS || !stateChanging)) {
-                if (retry208 < 6) {
-                    val waitMs = timing?.sampleRetryDelayMs(620L, 1380L) ?: 800L
-                    Thread.sleep(waitMs)
-                }
-                return call(cleanEp, args, retry208 - 1, retry205, transportRetries, ticketRefreshBudget, payload, appVersionRetryBudget, resourceVersionRetryBudget, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon)
+                sleepErrorRetry("cooltime", maxOf(0, 6 - retry208))
+                return call(cleanEp, args, retry208 - 1, retry205, transportRetries, ticketRefreshBudget, payload, appVersionRetryBudget, resourceVersionRetryBudget, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon, transientRcBudget)
             }
             val errMsg = (dh["error_message"] ?: data["error_message"] ?: "").toString()
             val policy = RECOVERY_POLICIES[rc]
@@ -550,9 +589,13 @@ class UmaClient(
                 }
                 return res
             } catch (exc: StateRecoveryException) {
-                if (exc.code in setOf(202, 709) && attempt < maxRetries) {
-                    val waitMs = timing?.sampleRetryDelayMs(650L, 1350L) ?: 850L
-                    Thread.sleep(waitMs)
+                val code = exc.code
+                if (code in TERMINAL_RESULT_CODES || exc.recovery == "abort") throw exc
+                val retryable = code in setOf(100, 102, 103, 105, 106, 200, 201, 202, 208, 217, 709, 1503) ||
+                    code in RETRYABLE_HTTP_STATUSES ||
+                    code == null
+                if (retryable && attempt < maxRetries) {
+                    sleepErrorRetry(if (code == 1503) "day_change" else "session", attempt)
                     continue
                 }
                 throw exc
@@ -671,16 +714,56 @@ class UmaClient(
             "single_mode_live/get_choice_reward", "single_mode/get_choice_reward",
             "single_mode_venus/get_choice_reward", "single_mode_venus/spirit_history",
             "pre_single_mode/index", "account/get_by_social_account", "tool/pre_signup",
+            "trained_chara/load", "present/index", "mission/index",
+            "daily_race/index", "daily_legend_race/index", "team_stadium/index",
+            "circle_item_request/get_request_data",
             PRE_DOWNLOAD_RESOURCE_VERSION_ENDPOINT,
         )
         val GLOBAL_208_RETRY_ENDPOINTS = setOf("single_mode_live/master_square", "single_mode_free/master_square")
+        val TERMINAL_RESULT_CODES = setOf(101, 104, 203, 212, 215, 917, 2505, 2512)
+        val TRANSIENT_SERVER_RESULT_CODES = setOf(100, 103, 105, 106)
+        val RACE_SIMULATOR_RETRY_CODES = setOf(2000, 2001, 2002, 2003)
+        val RETRYABLE_HTTP_STATUSES = setOf(429, 500, 502, 503, 504)
+        val SAFE_102_READ_ONLY_ENDPOINTS = setOf(
+            "load/index",
+            "single_mode/load", "single_mode_team/load", "single_mode_live/load", "single_mode_free/load",
+            "single_mode_venus/load",
+            "single_mode_live/get_choice_reward", "single_mode/get_choice_reward",
+            "single_mode_venus/get_choice_reward", "single_mode_venus/spirit_history",
+            "pre_single_mode/index",
+            "trained_chara/load", "present/index", "mission/index",
+            "daily_race/index", "team_stadium/index", "circle_item_request/get_request_data",
+        )
         val RECOVERY_POLICIES = mapOf(
+            100 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 2),
+            101 to RecoveryPolicy(recovery = "abort"),
+            102 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 2),
+            103 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 2),
+            104 to RecoveryPolicy(recovery = "abort"),
+            105 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 2),
+            106 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 2),
+            200 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 2),
+            201 to RecoveryPolicy(recovery = "rebootstrap_and_reconcile"),
+            202 to RecoveryPolicy(recovery = "rebootstrap_and_reconcile"),
+            203 to RecoveryPolicy(recovery = "abort"),
             205 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 3),
             208 to RecoveryPolicy(retryReadOnly = true, retryEndpoints = GLOBAL_208_RETRY_ENDPOINTS, recovery = "reconcile", maxRetries = 6),
+            212 to RecoveryPolicy(recovery = "abort"),
+            215 to RecoveryPolicy(recovery = "abort"),
             217 to RecoveryPolicy(recovery = "rebootstrap_and_reconcile"),
             394 to RecoveryPolicy(retryReadOnly = true, ticketRefresh = true, recovery = "refresh_ticket_and_reconcile", maxRetries = 1),
             501 to RecoveryPolicy(retryReadOnly = true, ticketRefresh = true, recovery = "refresh_ticket_and_reconcile", maxRetries = 1),
             709 to RecoveryPolicy(recovery = "replace_identity_and_rebootstrap"),
+            917 to RecoveryPolicy(recovery = "abort"),
+            1503 to RecoveryPolicy(recovery = "rebootstrap_and_reconcile"),
+            2000 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 2),
+            2001 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 2),
+            2002 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 2),
+            2003 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 2),
+            2501 to RecoveryPolicy(recovery = "reconcile"),
+            2502 to RecoveryPolicy(recovery = "reconcile"),
+            2505 to RecoveryPolicy(recovery = "abort"),
+            2512 to RecoveryPolicy(recovery = "abort"),
         )
 
         @Volatile private var cachedAppVer: String? = null

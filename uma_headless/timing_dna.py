@@ -460,9 +460,7 @@ class TimingDNA:
         ra = 0.0
         if retry_after is not None and not isinstance(retry_after, bool):
             try:
-                seconds = float(retry_after)
-                if math.isfinite(seconds):
-                    ra = max(0.0, seconds)
+                ra = max(0.0, min(28.0, float(retry_after)))
             except (TypeError, ValueError):
                 ra = 0.0
         if self.disabled and not ignore_disabled:
@@ -474,7 +472,7 @@ class TimingDNA:
                 base = min(1.2, 0.25 + 0.15 * min(idx, 3))
             else:
                 base = min(4.0, 0.45 * (1.6 ** min(idx, 4)))
-            return max(base, ra)
+            return max(base, min(10.0, ra))
         with self._lock:
             if mode == "cooltime":
                 mean = min(8.5, 1.15 * (1.58 ** min(idx, 5)))
@@ -502,7 +500,7 @@ class TimingDNA:
             )
             dt = max(lo, min(hi, dt))
             if ra > 0.0:
-                dt = max(dt, ra + self._rng.uniform(0.55, 1.85))
+                dt = max(dt, min(30.0, ra + self._rng.uniform(0.55, 1.85)))
             return dt
 
     def remaining_wait(self, target_seconds: float, last_call_ts: float | None, *, min_micro: float = 0.0) -> float:

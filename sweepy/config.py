@@ -27,10 +27,21 @@ MODEL_METADATA: dict[str, dict[str, str]] = {
 }
 
 SCENARIO_REGISTRY: dict[int, dict[str, Any]] = {
+    3: {
+        "id": 3,
+        "slug": "grand_live",
+        "roman": "I",
+        "label": "Grand Live",
+        "models": {
+            "scoremaxxer": True,
+            "parent_farmer": False,
+            "ace_factory": False,
+        },
+    },
     5: {
         "id": 5,
         "slug": "grand_masters",
-        "roman": "I",
+        "roman": "II",
         "label": "Grand Masters",
         "models": {
             "scoremaxxer": True,
@@ -41,6 +52,11 @@ SCENARIO_REGISTRY: dict[int, dict[str, Any]] = {
 }
 
 _SCENARIO_ALIASES: dict[str, int] = {
+    "3": 3,
+    "gl": 3,
+    "grand_live": 3,
+    "grand-live": 3,
+    "grandlive": 3,
     "5": 5,
     "gm": 5,
     "venus": 5,

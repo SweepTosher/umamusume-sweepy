@@ -5,13 +5,10 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.Closeable
-import java.time.ZonedDateTime
-import java.time.format.DateTimeFormatter
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
-import kotlin.math.ceil
 
 class StateRecoveryException(
     message: String,
@@ -48,7 +45,6 @@ class UmaClient(
     val timing: TimingDna?,
 ) : Closeable {
     private val callLock = ReentrantLock()
-    private var retryNotBeforeSec = Double.NEGATIVE_INFINITY
     private val rpcHttp: OkHttpClient = http.newBuilder()
         .callTimeout(30, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
@@ -77,13 +73,13 @@ class UmaClient(
     }
 
     fun setScenario(scenarioId: Int) {
-        val prefix = SCENARIO_API_PREFIXES[scenarioId] ?: "single_mode_venus"
+        val prefix = SCENARIO_API_PREFIXES[scenarioId] ?: "single_mode_live"
         currentScenarioId = scenarioId
         apiPrefix = prefix
     }
 
     fun scenarioEndpoint(op: String): String {
-        val prefix = apiPrefix ?: SCENARIO_API_PREFIXES[currentScenarioId ?: 5] ?: "single_mode_venus"
+        val prefix = apiPrefix ?: SCENARIO_API_PREFIXES[currentScenarioId ?: 3] ?: "single_mode_live"
         return "$prefix/${op.trimStart('/')}"
     }
 
@@ -271,23 +267,6 @@ class UmaClient(
         }
     }
 
-    private fun parseRetryAfter(header: String?): Double? {
-        val text = header?.trim() ?: return null
-        val value = text.toDoubleOrNull() ?: runCatching {
-            ZonedDateTime.parse(text, DateTimeFormatter.RFC_1123_DATE_TIME).toEpochSecond() -
-                System.currentTimeMillis() / 1000.0
-        }.getOrNull()
-        return value?.takeIf { it.isFinite() && it > 0.0 }
-    }
-
-    private fun checkCooldown(endpoint: String) {
-        val remaining = retryNotBeforeSec - System.nanoTime() / 1e9
-        if (remaining > 0) throw StateRecoveryException(
-            "Game server busy. Try again in ${ceil(remaining).toLong()}s.",
-            code = 429, endpoint = endpoint, recovery = "abort",
-        )
-    }
-
     private fun sleepErrorRetry(kind: String = "dialog", attempt: Int = 0, retryAfterSec: Double? = null) {
         val waitMs = timing?.sampleErrorRetryDelayMs(kind, attempt, retryAfterSec)
             ?: run {
@@ -298,7 +277,8 @@ class UmaClient(
                     "version", "ticket" -> 1.1
                     else -> minOf(16.0, 2.1 * Math.pow(1.65, minOf(idx, 4).toDouble()))
                 }
-                ceil(maxOf(baseSec, retryAfterSec ?: 0.0) * 1000.0).toLong()
+                val withRa = if (retryAfterSec != null && retryAfterSec > 0.0) maxOf(baseSec, minOf(28.0, retryAfterSec)) else baseSec
+                (withRa * 1000.0).toLong()
             }
         if (waitMs > 0L) Thread.sleep(waitMs)
     }
@@ -325,7 +305,6 @@ class UmaClient(
             throw StateRecoveryException("Invalid API endpoint: $cleanEp")
         }
         val apiUrl = BASE_URL + cleanEp
-        checkCooldown(cleanEp)
         enforceCallFloor()
 
         val payload = if (payloadOverride != null) {
@@ -389,10 +368,8 @@ class UmaClient(
             try {
                 rpcHttp.newCall(reqBuilder.build()).execute().use { r ->
                     httpStatus = r.code
-                    retryAfterSec = parseRetryAfter(r.header("Retry-After"))
-                    if (httpStatus == 200 || (httpStatus != 429 && retryAfterSec == null)) {
-                        respBytes = r.body.bytes()
-                    }
+                    respBytes = r.body.bytes()
+                    retryAfterSec = r.header("Retry-After")?.trim()?.toDoubleOrNull()?.takeIf { it > 0.0 }
                 }
             } catch (exc: Exception) {
                 if (attempt < maxAttempts - 1) {
@@ -407,17 +384,7 @@ class UmaClient(
                     cause = exc,
                 )
             }
-            val canRetry = httpStatus in RETRYABLE_HTTP_STATUSES && attempt < maxAttempts - 1
-            val hold = retryAfterSec
-            if (httpStatus == 429 || (httpStatus != 200 && hold != null && (!canRetry || hold > 28.0))) {
-                val wait = hold ?: 30.0
-                retryNotBeforeSec = System.nanoTime() / 1e9 + wait
-                throw StateRecoveryException(
-                    "Game server busy. Try again in ${ceil(wait).toLong()}s.",
-                    code = httpStatus, endpoint = cleanEp, ambiguous = stateChanging, recovery = "abort",
-                )
-            }
-            if (canRetry) {
+            if (httpStatus in RETRYABLE_HTTP_STATUSES && attempt < maxAttempts - 1) {
                 sleepErrorRetry("dialog", attempt, retryAfterSec)
                 continue
             }
@@ -575,10 +542,8 @@ class UmaClient(
                 return call(cleanEp, args, retry208, retry205 - 1, transportRetries, ticketRefreshBudget, payload, appVersionRetryBudget, resourceVersionRetryBudget, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon, transientRcBudget)
             }
             if (rc == 208 && retry208 > 0 && (cleanEp in GLOBAL_208_RETRY_ENDPOINTS || !stateChanging)) {
-                val limit = if (normalizedEp == "load/index" || normalizedEp == "read_info/index") 2 else 6
-                val remaining = minOf(retry208, limit)
-                sleepErrorRetry("cooltime", limit - remaining)
-                return call(cleanEp, args, remaining - 1, retry205, transportRetries, ticketRefreshBudget, payload, appVersionRetryBudget, resourceVersionRetryBudget, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon, transientRcBudget)
+                sleepErrorRetry("cooltime", maxOf(0, 6 - retry208))
+                return call(cleanEp, args, retry208 - 1, retry205, transportRetries, ticketRefreshBudget, payload, appVersionRetryBudget, resourceVersionRetryBudget, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon, transientRcBudget)
             }
             val errMsg = (dh["error_message"] ?: data["error_message"] ?: "").toString()
             val policy = RECOVERY_POLICIES[rc]
@@ -600,24 +565,12 @@ class UmaClient(
             "add_home_poster_data_array" to emptyList<Any?>(),
             "add_tutorial_guide_data_array" to emptyList<Any?>(),
             "add_released_episode_data_array" to emptyList<Any?>(),
+            "add_talk_gallery_data_array" to emptyList<Any?>(),
             "add_home_banner_data_array" to emptyList<Any?>(),
-            "add_campaign_walking_data" to null,
-            "add_viewed_story_array" to emptyList<Any?>(),
         ),
     )
 
-    fun refreshAccount(): LinkedHashMap<String, Any?> = callLock.withLock {
-        try {
-            call("load/index", mapOf("adid" to ""))
-        } catch (exc: StateRecoveryException) {
-            if (exc.recovery == "abort" || exc.code !in setOf(201, 202, 217, 709, 1503)) throw exc
-            sleepErrorRetry(if (exc.code == 1503) "day_change" else "session")
-            login(maxRetries = 0, readInfo = false)
-        }
-    }
-
-    fun login(maxRetries: Int = 3, readInfo: Boolean = true): LinkedHashMap<String, Any?> = callLock.withLock {
-        checkCooldown("tool/start_session")
+    fun login(maxRetries: Int = 3, readInfo: Boolean = true): LinkedHashMap<String, Any?> {
         if (viewerId <= 0L || authKeyHex.isEmpty()) {
             throw HeadlessAuthException("Login needs viewer_id and auth_key")
         }
@@ -638,7 +591,9 @@ class UmaClient(
             } catch (exc: StateRecoveryException) {
                 val code = exc.code
                 if (code in TERMINAL_RESULT_CODES || exc.recovery == "abort") throw exc
-                val retryable = code in setOf(200, 201, 202, 217, 709, 1503)
+                val retryable = code in setOf(100, 102, 103, 105, 106, 200, 201, 202, 208, 217, 709, 1503) ||
+                    code in RETRYABLE_HTTP_STATUSES ||
+                    code == null
                 if (retryable && attempt < maxRetries) {
                     sleepErrorRetry(if (code == 1503) "day_change" else "session", attempt)
                     continue

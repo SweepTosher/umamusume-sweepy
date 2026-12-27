@@ -41,7 +41,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-url", type=str, default=None)
     parser.add_argument("--headless-once", action="store_true")
     parser.add_argument("--runtime-dir", type=str, default=None)
-    parser.add_argument("--scenario", type=str, default=None, help="Target scenario (5/gm)")
+    parser.add_argument("--scenario", type=str, default=None, help="Target scenario (3/gl or 5/gm)")
     parser.add_argument("--mode", type=str, default=DEFAULT_MODEL_MODE, help="Model mode (scoremaxxer, parent_farmer, ace_factory)")
     parser.add_argument("--cm", type=str, default=None, help="Target CM preset/course for headless CM career")
     parser.add_argument("--cm-role", type=str, default=None, help="CM role (solo, ace, support, ace1_raw, ace2, debuffer, blocker)")
@@ -142,9 +142,9 @@ def _run_headless_once_cli(config: RuntimeConfig, args: argparse.Namespace | Non
         raise RuntimeError("no bearer key (settings.json or SWEEPY_API_KEY)")
 
     brain = BrainClient(settings["api_url"], settings["api_key"])
-    req_scen_verify = 5
+    req_scen_verify = 3
     if args is not None and getattr(args, "scenario", None):
-        req_scen_verify = normalize_scenario_id(args.scenario, 5)
+        req_scen_verify = normalize_scenario_id(args.scenario, 3)
     try:
         for warning in verify_contract(brain.meta(), scenario_id=req_scen_verify):
             print(f"contract: {warning}", file=sys.stderr, flush=True)

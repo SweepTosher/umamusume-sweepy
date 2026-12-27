@@ -68,17 +68,14 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (::webView.isInitialized) webView.onResume()
-        if (runtime.engine.automationRunning) {
+        if (runtime.engine.runner.running) {
             SweepyForegroundService.syncState(this, active = true)
         }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        if (::webView.isInitialized) {
-            outState.putString("sweepyServerUrl", runtime.server.url)
-            webView.saveState(outState)
-        }
+        if (::webView.isInitialized) webView.saveState(outState)
     }
 
     private fun configureEdgeToEdgeChrome() {
@@ -123,7 +120,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun restoreOrLoadWebView(savedInstanceState: Bundle?) {
-        if (savedInstanceState?.getString("sweepyServerUrl") == runtime.server.url) {
+        if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
         }
         if (webView.url.isNullOrBlank()) {
@@ -138,7 +135,7 @@ class MainActivity : ComponentActivity() {
                 override fun handleOnBackPressed() {
                     when {
                         webView.canGoBack() -> webView.goBack()
-                        runtime.engine.automationRunning -> moveTaskToBack(true)
+                        runtime.engine.runner.running -> moveTaskToBack(true)
                         else -> {
                             isEnabled = false
                             onBackPressedDispatcher.onBackPressed()

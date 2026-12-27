@@ -1,50 +1,13 @@
 package top.mayano.sweepy.core
 
 import java.nio.file.Files
-import java.time.ZonedDateTime
-import java.time.format.DateTimeFormatter
-import okhttp3.ResponseBody.Companion.toResponseBody
 import kotlin.math.ln
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class TimingDnaTest {
-    @Test fun rateLimitStopsRefreshAndSubsequentLogin() {
-        for (truncated in listOf(false, true)) {
-            var sends = 0
-            val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
-                sends++
-                check(sends == 1)
-                val date = ZonedDateTime.now(java.time.ZoneOffset.UTC).plusSeconds(120)
-                val header = if (truncated) date.format(DateTimeFormatter.RFC_1123_DATE_TIME) else "120"
-                val body = if (truncated) object : okhttp3.ResponseBody() {
-                    private val bytes = okio.Buffer().writeUtf8("busy")
-                    override fun contentLength() = 100L
-                    override fun contentType() = null
-                    override fun source() = bytes
-                } else "busy".toResponseBody()
-                okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
-                    .code(429).message("Too many requests").header("Retry-After", header)
-                    .body(body).build()
-            }.build()
-            UmaClient(
-                http, "11223344-5566-7788-99aa-bbccddeeff00", "device", "test", "gpu",
-                "192.0.2.5", "test", 1L, "11".repeat(48), "1", "", "1.36.0", "1", null, null,
-            ).use { client ->
-                val failure = assertFailsWith<StateRecoveryException> { client.refreshAccount() }
-                assertEquals(429, failure.code)
-                assertEquals("abort", failure.recovery)
-                assertTrue(failure.message.orEmpty().contains("120s") || failure.message.orEmpty().contains("119s"))
-                assertFailsWith<StateRecoveryException> { client.login() }
-                assertFailsWith<StateRecoveryException> { client.call("team_stadium/index") }
-                assertEquals(1, sends)
-            }
-        }
-    }
-
     private fun lag1Autocorr(xs: List<Double>): Double {
         if (xs.size < 3) return 0.0
         val mean = xs.average()
@@ -179,10 +142,6 @@ class TimingDnaTest {
 
             val ra = dna.sampleErrorRetryDelayMs("dialog", 0, retryAfterSec = 5.0)
             assertTrue(ra >= 5500L)
-            for (disabled in listOf(true, false)) {
-                dna.disabled = disabled
-                assertTrue(dna.sampleErrorRetryDelayMs("dialog", 0, retryAfterSec = 120.0) >= 120_000L)
-            }
 
             assertEquals("rebootstrap_and_reconcile", UmaClient.RECOVERY_POLICIES[1503]?.recovery)
             assertEquals("abort", UmaClient.RECOVERY_POLICIES[101]?.recovery)

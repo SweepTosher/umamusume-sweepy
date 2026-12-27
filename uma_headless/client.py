@@ -4,18 +4,15 @@ import base64
 import functools
 import hashlib
 import json
-import math
 import os
 import random
 import re
 import struct
-import threading
 import time
 import urllib.request
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
@@ -664,14 +661,6 @@ def _build_proxies(proxy: str | None = None, proxies: Mapping[str, str] | None =
     return {}
 
 
-def _serialized(method):
-    @functools.wraps(method)
-    def run(self, *args, **kwargs):
-        with self._call_lock:
-            return method(self, *args, **kwargs)
-    return run
-
-
 class UmaClient:
     def __init__(
         self,
@@ -762,8 +751,6 @@ class UmaClient:
         self.current_scenario_id: int | None = None
         self.api_prefix: str | None = None
         self._last_raw_call_ts: float = 0.0
-        self._call_lock = threading.RLock()
-        self._retry_not_before = 0.0
         self.on_api_log = None
 
         self.session = self._new_http_session()
@@ -992,7 +979,6 @@ class UmaClient:
 
         raise StateRecoveryError("App-version heal lookup failed")
 
-    @_serialized
     def probe_resource_version(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         saved_sid = self.sid
         saved_viewer = self.viewer_id
@@ -1106,7 +1092,7 @@ class UmaClient:
             base = min(14.0, 1.6 * (1.65 ** min(max(0, int(attempt)), 4)))
             wait_s = float(timing.sample_retry_delay(base * 0.78, base * 1.32))
             if retry_after is not None:
-                wait_s = max(wait_s, retry_after)
+                wait_s = max(wait_s, min(28.0, float(retry_after)))
         else:
             idx = max(0, int(attempt))
             if kind == "cooltime":
@@ -1118,7 +1104,7 @@ class UmaClient:
             else:
                 wait_s = min(16.0, 2.1 * (1.65 ** min(idx, 4)))
             if retry_after is not None:
-                wait_s = max(wait_s, retry_after)
+                wait_s = max(wait_s, min(28.0, float(retry_after)))
         if wait_s > 0.0:
             time.sleep(wait_s)
         return wait_s
@@ -1140,22 +1126,10 @@ class UmaClient:
             return None
         try:
             val = float(str(raw).strip())
-        except ValueError:
-            try:
-                val = parsedate_to_datetime(str(raw)).timestamp() - time.time()
-            except (TypeError, ValueError, OverflowError, OSError):
-                return None
-        return val if math.isfinite(val) and val > 0 else None
+            return val if val > 0.0 else None
+        except (TypeError, ValueError):
+            return None
 
-    def _check_cooldown(self, ep: str) -> None:
-        remaining = self._retry_not_before - time.monotonic()
-        if remaining > 0:
-            raise StateRecoveryError(
-                f"Game server busy. Try again in {math.ceil(remaining)}s.",
-                code=429, endpoint=ep, recovery="abort",
-            )
-
-    @_serialized
     def call(
         self,
         ep: str,
@@ -1180,7 +1154,6 @@ class UmaClient:
                 raise ValueError("bad transport_retries")
 
         api_url = _validated_api_url(ep)
-        self._check_cooldown(ep)
         self._enforce_call_floor()
 
         req_id = uuid.uuid4().hex[:8]
@@ -1245,37 +1218,25 @@ class UmaClient:
                 )
             except Exception as exc:
                 self._emit_log("ERR", ep, {"error": str(exc), "attempt": attempt + 1}, req_id)
-                resp = getattr(exc, "response", None)
-                status = getattr(resp, "status_code", None)
-                if status != 429 and (not status or status == 200 or self._parse_retry_after(resp) is None):
-                    if attempt < max_attempts - 1:
-                        self._sleep_error_retry("dialog", attempt)
-                        continue
-                    if state_changing:
-                        raise StateRecoveryError(
-                            f"transport failed on state-changing call {ep}: {exc}",
-                            endpoint=ep,
-                            ambiguous=True,
-                            recovery="reconcile",
-                        ) from exc
+                if attempt < max_attempts - 1:
+                    self._sleep_error_retry("dialog", attempt)
+                    continue
+                if state_changing:
                     raise StateRecoveryError(
-                        f"Transport error on read-only endpoint {ep}: {exc}",
+                        f"transport failed on state-changing call {ep}: {exc}",
                         endpoint=ep,
-                        ambiguous=False,
-                        recovery="retry_read_only",
+                        ambiguous=True,
+                        recovery="reconcile",
                     ) from exc
-            retry_after = self._parse_retry_after(resp) if resp.status_code != 200 else None
-            can_retry = resp.status_code in RETRYABLE_HTTP_STATUSES and attempt < max_attempts - 1
-            if resp.status_code == 429 or (retry_after and (not can_retry or retry_after > 28)):
-                wait = retry_after or 30.0
-                self._retry_not_before = time.monotonic() + wait
                 raise StateRecoveryError(
-                    f"Game server busy. Try again in {math.ceil(wait)}s.",
-                    code=resp.status_code, endpoint=ep, ambiguous=state_changing, recovery="abort",
-                )
-            if can_retry:
+                    f"Transport error on read-only endpoint {ep}: {exc}",
+                    endpoint=ep,
+                    ambiguous=False,
+                    recovery="retry_read_only",
+                ) from exc
+            if resp.status_code in RETRYABLE_HTTP_STATUSES and attempt < max_attempts - 1:
                 self._emit_log("ERR", ep, {"http_status": resp.status_code, "attempt": attempt + 1}, req_id)
-                self._sleep_error_retry("dialog", attempt, retry_after=retry_after)
+                self._sleep_error_retry("dialog", attempt, retry_after=self._parse_retry_after(resp))
                 continue
             break
 
@@ -1549,13 +1510,11 @@ class UmaClient:
                 )
 
             if rc == 208 and retry_208 > 0 and (ep in GLOBAL_208_RETRY_ENDPOINTS or not state_changing):
-                limit = 2 if clean_ep in ("load/index", "read_info/index") else 6
-                remaining = min(retry_208, limit)
-                self._sleep_error_retry("cooltime", limit - remaining)
+                self._sleep_error_retry("cooltime", max(0, 6 - retry_208))
                 return self.call(
                     ep,
                     args,
-                    retry_208=remaining - 1,
+                    retry_208=retry_208 - 1,
                     retry_205=retry_205,
                     transport_retries=transport_retries,
                     _ticket_refresh_budget=_ticket_refresh_budget,
@@ -1590,9 +1549,8 @@ class UmaClient:
                 "add_home_poster_data_array": [],
                 "add_tutorial_guide_data_array": [],
                 "add_released_episode_data_array": [],
+                "add_talk_gallery_data_array": [],
                 "add_home_banner_data_array": [],
-                "add_campaign_walking_data": None,
-                "add_viewed_story_array": [],
             },
         )
 
@@ -1604,24 +1562,12 @@ class UmaClient:
                 return None
             raise
 
-    @_serialized
-    def refresh_account(self) -> dict[str, Any]:
-        try:
-            return self.call("load/index", {"adid": ""})
-        except StateRecoveryError as exc:
-            if exc.recovery == "abort" or exc.code not in (201, 202, 217, 709, 1503):
-                raise
-            self._sleep_error_retry("day_change" if exc.code == 1503 else "session")
-            return self.login(max_retries=0, read_info=False)
-
-    @_serialized
     def login(self, max_retries: int = 3, *, read_info: bool = True) -> dict[str, Any]:
         if not isinstance(read_info, bool):
             raise TypeError("read_info must be a bool")
         if self.viewer_id <= 0 or not self.auth_key_hex:
             raise HeadlessAuthError("Login needs viewer_id and auth_key")
 
-        self._check_cooldown("tool/start_session")
         self.session.close()
         self.session = self._new_http_session()
         self._session_closed = False
@@ -1639,7 +1585,11 @@ class UmaClient:
                 code = exc.code
                 if code in TERMINAL_RESULT_CODES or exc.recovery == "abort":
                     raise
-                retryable = code in (200, 201, 202, 217, 709, 1503)
+                retryable = (
+                    code in (100, 102, 103, 105, 106, 200, 201, 202, 208, 217, 709, 1503)
+                    or code in RETRYABLE_HTTP_STATUSES
+                    or code is None
+                )
                 if retryable and attempt < max_retries:
                     self._sleep_error_retry("day_change" if code == 1503 else "session", attempt)
                     self.session.close()
@@ -2107,7 +2057,7 @@ class UmaClient:
     ) -> dict[str, Any]:
         return self.call(
             "team_stadium/decide_frame_order",
-            {"opponent_info": dict(opponent_info)},
+            {"opponent_info": dict(opponent_info), "opponent_strength": int(opponent_strength)},
         )
 
     def team_stadium_start(self, item_id_array: list[int] | None = None) -> dict[str, Any]:

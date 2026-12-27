@@ -75,7 +75,6 @@
 
                         <div class="login-col">
                             <div class="login-sheet">
-                                <span class="login-kicker">Steam sign-in</span>
                                 <h1 class="login-wordmark">SWEEPY<em>改三</em></h1>
 
                                 <div id="auth-mode-tabs" class="line-tabs login-tabs" hidden>
@@ -130,6 +129,7 @@
                     <div id="dashboard-book" class="career-proscenium" data-pane="overview" data-art-mode="hero" data-standby="0" data-has-trainee="0">
                         <div class="stage-art-layer" aria-hidden="true">
                             <img class="stage-art-img art-gm" src="/assets/sweepy_art/cinema_gl.webp" alt="">
+                            <img class="stage-art-img art-gl" src="/assets/sweepy_art/cinema_gm.webp" alt="">
                             <div class="stage-art-vignette"></div>
                         </div>
 
@@ -187,7 +187,6 @@
                                     <div id="hud-result-banner" class="banner result" role="status" style="display:none"></div>
                                     <div id="hud-error-banner" class="banner error" role="alert" style="display:none"></div>
                                     <div class="stage-cmd-row">
-                                        <button id="refresh-career-btn" class="btn-ghost" type="button">Refresh</button>
                                         <button id="run-career-btn" class="btn-crimson" type="button" disabled>Resume</button>
                                         <button id="stop-career-btn" class="btn-ghost" type="button" disabled>Stop</button>
                                     </div>
@@ -231,6 +230,15 @@
                                         <h2 id="gl-title" class="sec-title">Grand Masters</h2>
                                     </div>
 
+                                    <div id="gl-overview-body" class="points" hidden>
+                                        <div class="point"><span class="point-code">DA</span><div class="bar"><div id="tok-fill-da" class="bar-fill tok-da" style="width: 0%"></div></div><strong id="tok-val-da">~</strong></div>
+                                        <div class="point"><span class="point-code">PA</span><div class="bar"><div id="tok-fill-pa" class="bar-fill tok-pa" style="width: 0%"></div></div><strong id="tok-val-pa">~</strong></div>
+                                        <div class="point"><span class="point-code">VO</span><div class="bar"><div id="tok-fill-vo" class="bar-fill tok-vo" style="width: 0%"></div></div><strong id="tok-val-vo">~</strong></div>
+                                        <div class="point"><span class="point-code">VI</span><div class="bar"><div id="tok-fill-vi" class="bar-fill tok-vi" style="width: 0%"></div></div><strong id="tok-val-vi">~</strong></div>
+                                        <div class="point"><span class="point-code">ME</span><div class="bar"><div id="tok-fill-me" class="bar-fill tok-me" style="width: 0%"></div></div><strong id="tok-val-me">~</strong></div>
+                                    </div>
+
+                                    <span id="song-count" class="sec-meta" hidden></span>
                                     <div id="gm-overview-body" class="gm-overview">
                                         <div class="gm-goddesses">
                                             <div class="point gm-point">
@@ -525,85 +533,13 @@
                                 <div id="util-account-feedback" class="banner" role="status" style="display:none"></div>
                                 <div id="util-account-hero" class="util-hero-strip" aria-label="Account balances"></div>
 
-                                <section id="veterans" hidden aria-label="Veteran roster">
-                                    <div class="vet-views">
-                                        <button id="vet-roster" class="sub-tab" aria-pressed="true">Roster</button>
-                                        <button id="vet-find" class="sub-tab" aria-pressed="false">Pairs</button>
-                                        <button id="vet-clean" class="sub-tab" aria-pressed="false">Cleanup</button>
-                                        <button class="text-btn" id="vet-reset" hidden>Reset</button>
-                                        <span id="vet-capacity" class="sec-meta"></span>
-                                    </div>
-                                    <div class="vet-plan">
-                                        <label for="vet-target" class="field-lbl">Trainee</label>
-                                        <select id="vet-target" aria-label="Trainee"><option value="">Choose trainee</option></select>
-                                    </div>
-                                    <div class="vet-tools">
-                                        <button id="vet-uql" class="text-btn" aria-pressed="false">UQL</button>
-                                        <input type="search" id="vet-query" placeholder="Name, spark or G1 win" aria-label="Search veterans by name, spark or G1 race" autocomplete="off">
-                                        <select id="vet-clean-filter" aria-label="Cleanup filter">
-                                            <option value="spares">Weaker copies</option>
-                                            <option value="">All eligible</option>
-                                            <option value="weak">1★ stat</option>
-                                            <option value="copies">Same outfit</option>
-                                            <option value="review">Marked review</option>
-                                            <option value="risk">Worth checking</option>
-                                        </select>
-                                        <button id="vet-filter" class="text-btn" aria-expanded="false" aria-controls="vet-filters">Filters</button>
-                                        <select id="vet-sort" class="line-select" aria-label="Sort veterans">
-                                            <option value="rating">Rating</option>
-                                            <option value="new">Newest</option>
-                                            <option value="stars">Spark stars</option>
-                                            <option value="white">White sparks</option>
-                                            <option value="g1">G1 wins</option>
-                                            <option value="name">Name</option>
-                                        </select>
-                                    </div>
-                                    <div id="vet-editor" hidden>
-                                        <textarea id="vet-code" rows="1" aria-label="UQL query" aria-controls="vet-hints" aria-autocomplete="list" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Main Speed = 3 and Mile >= 4"></textarea>
-                                        <button id="vet-erase" class="text-btn" aria-label="Clear UQL query" hidden>Clear</button>
-                                        <div id="vet-hints" role="listbox" aria-label="UQL suggestions" hidden></div>
-                                        <div id="vet-error" role="status" hidden></div>
-                                    </div>
-                                    <div id="vet-filters" hidden>
-                                        <label>Count<select id="vet-scope" class="line-select"><option value="line">Whole line</option><option value="own">Veteran only</option></select></label>
-                                        <label><span id="vet-minimum-label">Minimum</span><select id="vet-min" class="line-select"><option value="1">Any stars</option></select></label>
-                                        <label>Collection<select id="vet-status" class="line-select"><option value="">All veterans</option><option value="locked">Locked</option><option value="keep">Keep</option><option value="review">Review</option><option value="copies">Same outfit</option></select></label>
-                                        <label>Spark<select id="vet-spark"><option value="">Any spark</option></select></label>
-                                    </div>
-                                    <section id="vet-cleanup" hidden>
-                                        <div class="vet-clean-bar">
-                                            <span id="vet-eligible" class="field-lbl"></span>
-                                            <button id="vet-batch" class="text-btn">Select 5</button>
-                                            <button id="vet-cancel" class="text-btn">Clear</button>
-                                            <button id="vet-review" class="text-btn">Review</button>
-                                        </div>
-                                        <div id="vet-space" aria-live="polite"></div>
-                                        <div id="vet-confirm" hidden>
-                                            <strong id="vet-warning"></strong>
-                                        </div>
-                                        <div id="vet-removals"></div>
-                                        <div id="vet-final" hidden>
-                                            <button id="vet-transfer" class="btn-crimson"></button>
-                                        </div>
-                                    </section>
-                                    <div class="vet-desk">
-                                        <section class="vet-roster">
-                                            <div class="sec-head"><h2 id="vet-count" class="sec-title">Veterans</h2><span id="vet-context" class="sec-meta"></span></div>
-                                            <div id="vet-list"></div>
-                                        </section>
-                                        <section id="vet-sheet" aria-label="Lineage"></section>
-                                    </div>
-                                    <div id="vet-notice" role="status"></div>
-                                </section>
                                 <div id="utilities-left-ledger" class="util-view-ledger">
                                     <div class="util-split">
                                         <section class="util-pane util-pane-stock">
                                             <div class="sec-head">
-                                                <h2 class="sec-title">Stock</h2>
+                                                <h2 class="sec-title">Items &amp; stock</h2>
                                             </div>
                                             <dl id="util-ledger-left" class="util-dl"></dl>
-                                            <div class="sec-head"><h2 class="sec-title">Races &amp; tickets</h2></div>
-                                            <dl id="util-race-stock" class="util-dl"></dl>
                                             <div class="util-shoes-band">
                                                 <span class="field-lbl">Racing shoes</span>
                                                 <div id="util-shoes-grid" class="util-shoes-row" aria-label="Racing shoes stock"></div>
@@ -715,8 +651,6 @@
     </dialog>
 
     <script src="grimoire-shader.js"></script>
-    <script src="uql.js"></script>
-    <script src="veterans.js"></script>
     <script src="app.js"></script>
 </body>
 </html>

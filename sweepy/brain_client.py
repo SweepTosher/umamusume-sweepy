@@ -31,7 +31,11 @@ TERMINAL_OPS = frozenset({"terminal_skills", "terminal_finish"})
 
 
 def _scenario_api_segment(scenario_id: int) -> str:
-    return "gm" if int(scenario_id) == 5 else "gl"
+    if int(scenario_id) != 5:
+        raise ContractMismatch(
+            f"scenario {scenario_id} is not supported (Grand Live has been retired; only Grand Masters is supported)"
+        )
+    return "gm"
 
 
 class BrainAPIError(RuntimeError):
@@ -45,7 +49,7 @@ class ContractMismatch(BrainAPIError):
     pass
 
 
-def verify_contract(meta: dict[str, Any], *, scenario_id: int = 3) -> list[str]:
+def verify_contract(meta: dict[str, Any], *, scenario_id: int = 5) -> list[str]:
     if not isinstance(meta, dict):
         raise ContractMismatch("meta is not an object")
     version = str(meta.get("contract_version") or "")
@@ -268,7 +272,7 @@ class BrainClient:
         delta: dict[str, Any],
         options: dict[str, Any],
         *,
-        scenario_id: int = 3,
+        scenario_id: int = 5,
         on_wait: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         if not self.api_key:
@@ -418,7 +422,7 @@ class BrainClient:
                 code=err_code,
             )
 
-    def close_career(self, viewer_id_hash: str, *, scenario_id: int = 3) -> dict[str, Any]:
+    def close_career(self, viewer_id_hash: str, *, scenario_id: int = 5) -> dict[str, Any]:
         if not self.api_key:
             raise BrainAPIError("no api key")
         if not isinstance(viewer_id_hash, str) or not viewer_id_hash.strip():

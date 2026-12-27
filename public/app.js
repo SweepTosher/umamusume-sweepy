@@ -16,11 +16,14 @@ const state = {
     credInterval: 3,
     runnerTimer: null,
     runnerPollInFlight: false,
-    delayTimer: null,
+    careerRefreshing: false,
+    careerStarting: false,
+    careerStopping: false,
+    settingWrites: new Map(),
     disconnected: false,
     keyMask: "",
     keyEditorOpen: false,
-    historySig: "",
+    historySig: null,
     pendingTempt: null,
     pendingBurn: null,
     pendingCmMode: null,
@@ -62,8 +65,10 @@ const state = {
     utilitiesFolio: "ledger",
     dailies: null,
     dailiesConfig: null,
+    dailiesSave: null,
     dailiesTimer: null,
     dailiesPollInFlight: false,
+    dailiesPending: false,
     userPickedScenario: false,
     modeSeq: 0,
     portraitManifest: null,
@@ -82,22 +87,12 @@ const CONNECTION_LOST = "Connection lost. Reconnecting...";
 const STATUS_NO_CAREER = "Start a career in-game to begin.";
 const STATUS_FINISHED = "Start a new career in-game to run again.";
 const STATUS_FINISHED_ACTIVE = "Career complete. Buy skills and finish in-game.";
-const CAREER_STATUS_MESSAGES = [STATUS_NO_CAREER, STATUS_FINISHED, STATUS_FINISHED_ACTIVE];
+const STATUS_REFRESH_FAILED = "Couldn’t refresh the career. Try again.";
+const CAREER_STATUS_MESSAGES = [STATUS_NO_CAREER, STATUS_FINISHED, STATUS_FINISHED_ACTIVE, STATUS_REFRESH_FAILED];
 const DEFAULT_SCENARIOS = [
     {
-        scenario_id: 3,
-        roman: "I",
-        label: "Grand Live",
-        short_label: "GL",
-        models: [
-            { id: "scoremaxxer", index: "01", label: "Scoremaxxer", description: "Highest final rank score", unlocked: true },
-            { id: "parent_farmer", index: "02", label: "Parent Farmer", description: "Sparks, affinity & white factors", unlocked: false },
-            { id: "ace_factory", index: "03", label: "Ace Factory", description: "Champions Meeting specialist", unlocked: false },
-        ],
-    },
-    {
         scenario_id: 5,
-        roman: "II",
+        roman: "I",
         label: "Grand Masters",
         short_label: "GM",
         models: [
@@ -452,7 +447,7 @@ function getCmConfig(session) {
 
 function isCmSupportBlocked(session) {
     const activeSession = session || state.session;
-    if (!activeSession || !activeSession.cm_enabled) {
+    if (!activeSession || !activeSession.cm_enabled || state.selectedMode !== "ace_factory") {
         return false;
     }
     const cfg = getCmConfig(activeSession);
@@ -532,6 +527,18 @@ function formatVeteranSummary(v) {
     return `Rank ${v.rank_score} · ${st} · Spd ${s[0]} Sta ${s[1]} Pow ${s[2]} Gut ${s[3]} Wit ${s[4]} · ${gTxt} · ${dTxt} · ${v.skill_count} skills`;
 }
 
+function saveSetting(path, value) {
+    const post = () => api(path, "POST", value);
+    const previous = state.settingWrites.get(path);
+    const request = previous ? previous.then(post, post) : post();
+    state.settingWrites.set(path, request);
+    const complete = () => {
+        if (state.settingWrites.get(path) === request) state.settingWrites.delete(path);
+    };
+    request.then(complete, complete);
+    return request;
+}
+
 async function saveCmConfig(patch) {
     const prev = getCmConfig(state.session);
     const next = { ...prev, ...patch };
@@ -558,7 +565,7 @@ async function saveCmConfig(patch) {
     renderRunner((state.session || {}).runner);
     const seq = ++state.cmSeq;
     try {
-        const res = await api("/api/settings/cm", "POST", next);
+        const res = await saveSetting("/api/settings/cm", next);
         if (seq !== state.cmSeq) {
             return;
         }
@@ -713,7 +720,7 @@ function getLiveWireAptitudes(session) {
             source: "wire",
         };
     }
-    const rApts = session && session.runner && session.runner.aptitudes;
+    const rApts = career?.active && session.runner?.aptitudes;
     if (rApts && Array.isArray(rApts.ground) && Array.isArray(rApts.distance)) {
         return {
             ground: rApts.ground.slice(0, 2).map((x) => Number(x || 1)),
@@ -786,9 +793,10 @@ function parentRaceMatchesQuery(race, q) {
 function getParentRaceHistoryByProgram(session) {
     const out = new Map();
     const career = session && session.account && session.account.career;
-    const rh = (career && Array.isArray(career.race_history) && career.race_history.length)
-        ? career.race_history
-        : ((session && session.runner && Array.isArray(session.runner.race_history)) ? session.runner.race_history : []);
+    const runner = session?.runner;
+    const live = runner?.running && runner.turn > 0 && Array.isArray(runner.race_history);
+    const rh = live ? runner.race_history : Array.isArray(career?.race_history)
+        ? career.race_history : (runner?.race_history || []);
     for (const row of rh) {
         if (row && Number(row.turn) > 0 && Number(row.program_id) > 0) {
             out.set(`${Number(row.turn)}:${Number(row.program_id)}`, row);
@@ -833,6 +841,10 @@ function autoSelectParentRaces(maxGrade) {
     const apts = getEffectiveParentAptitudes(session);
     const minApt = Number(state.parentMinApt || 7);
     const mandatoryTurns = getParentMandatoryTurns(session, catalog);
+    const career = activeCareerInfo(session);
+    const firstTurn = Math.max(14, Number(career?.turn || 0));
+    if (session?.runner?.running || firstTurn > 72) return;
+    const raced = new Set(career ? [...getParentRaceHistoryByProgram(session).values()].map(row => Number(row.turn)) : []);
 
     const bestForTurn = (t) => {
         const tRow = byTurn.get(t);
@@ -877,12 +889,14 @@ function autoSelectParentRaces(maxGrade) {
     };
 
     const NEG = -1e12;
-    let dp = [0, NEG, NEG];
+    const streak = raced.has(firstTurn - 1) ? (raced.has(firstTurn - 2) ? 2 : 1) : 0;
+    let dp = [NEG, NEG, NEG];
+    dp[streak] = 0;
     const trace = new Map();
     const cands = new Map();
 
-    for (let t = 14; t <= 72; t += 1) {
-        const isMand = Boolean(mandatoryTurns[String(t)]);
+    for (let t = firstTurn; t <= 72; t += 1) {
+        const isMand = Boolean(mandatoryTurns[String(t)]) || raced.has(t);
         const cand = isMand ? null : bestForTurn(t);
         cands.set(t, cand);
         const ndp = [NEG, NEG, NEG];
@@ -936,7 +950,7 @@ function autoSelectParentRaces(maxGrade) {
     }
     const nextSched = {};
     let curS = bestEnd;
-    for (let t = 72; t >= 14; t -= 1) {
+    for (let t = 72; t >= firstTurn; t -= 1) {
         const info = trace.get(t)[curS];
         if (!info) {
             break;
@@ -988,7 +1002,7 @@ async function saveParentConfig(patch) {
     const seq = ++state.parentSeq;
     state.parentPendingSaves += 1;
     try {
-        const res = await api("/api/settings/parent", "POST", next);
+        const res = await saveSetting("/api/settings/parent", next);
         if (seq !== state.parentSeq) {
             return;
         }
@@ -1242,11 +1256,10 @@ function renderParentPanel(session) {
     const apts = getEffectiveParentAptitudes(session);
     const minApt = Number(state.parentMinApt || 7);
     const mandatoryTurns = getParentMandatoryTurns(session, catalog);
-    const raceHistory = getParentRaceHistoryByProgram(session);
-    const career = session && session.account && session.account.career;
+    const career = activeCareerInfo(session);
+    const raceHistory = career ? getParentRaceHistoryByProgram(session) : new Map();
     const careerActive = Boolean(career && career.active === true);
-    const runnerFinished = Boolean(session && session.runner && session.runner.finished === true);
-    const curTurn = careerActive && !runnerFinished ? Number(career.turn || 0) : 0;
+    const curTurn = careerActive ? Number(career.turn || 0) : 0;
 
     const summaryPill = $("parent-summary-pill");
     if (summaryPill) {
@@ -1280,10 +1293,10 @@ function renderParentPanel(session) {
     let nG2 = 0;
     let nG3 = 0;
     let nOP = 0;
-    const raceTurnsSet = new Set();
+    const raceTurnsSet = new Set(careerActive ? [...raceHistory.values()].map(row => Number(row.turn)) : []);
     for (const tk of schedKeys) {
         const tNum = Number(tk);
-        raceTurnsSet.add(tNum);
+        if (tNum >= curTurn) raceTurnsSet.add(tNum);
         const info = lookup.get(`${tk}:${Number(sched[tk])}`);
         const g = info ? Number(info.grade) : 400;
         if (g === 100) nG1 += 1;
@@ -1292,7 +1305,7 @@ function renderParentPanel(session) {
         else nOP += 1;
     }
     for (const mtk of Object.keys(mandatoryTurns)) {
-        raceTurnsSet.add(Number(mtk));
+        if (Number(mtk) >= curTurn) raceTurnsSet.add(Number(mtk));
     }
     const streakTurns = new Set();
     for (let t = 14; t <= 72; t += 1) {
@@ -1395,7 +1408,7 @@ function renderParentPanel(session) {
     for (const id of ["parent-auto-g1-btn", "parent-auto-g2-btn", "parent-auto-g3-btn"]) {
         const b = $(id);
         if (b) {
-            b.disabled = running;
+            b.disabled = running || curTurn > 72;
         }
     }
     const clearBtn = $("parent-sched-clear-btn");
@@ -1573,7 +1586,7 @@ function renderParentPanel(session) {
                 const activeRace = goalInfo || schedInfo;
                 const isGoal = Boolean(goalInfo);
                 const histRow = raceHistory.get(`${t}:${activeRace ? activeRace.program_id : 0}`) || null;
-                const isPast = curTurn > 1 && curTurn <= 72 && t < curTurn;
+                const isPast = t < curTurn;
                 const isCur = curTurn > 0 && curTurn <= 72 && t === curTurn;
                 if (!hasVolRaces && !goalInfo && !schedInfo) {
                     continue;
@@ -1654,7 +1667,14 @@ function renderParentPanel(session) {
                         }
                         btn.append(hitWrap);
                     } else {
-                        btn.append(make("span", `parent-turn-plus${bestCompat ? " has-avail" : ""}`, "+"));
+                        if (bestCompat) {
+                            const track = Number(bestCompat.ground) === 2 ? "Dirt" : "Turf";
+                            const more = compatRaces.length > 1 ? ` · +${compatRaces.length - 1} more` : "";
+                            btn.append(make("span", "parent-available-name", bestCompat.name),
+                                make("span", "parent-available-info", `${track} ${bestCompat.distance}m${more}`));
+                        } else {
+                            btn.append(make("span", "parent-turn-plus", "+"));
+                        }
                     }
                     btn.addEventListener("click", () => openParentTurnModal(t));
                     if (isCur) {
@@ -1976,7 +1996,7 @@ function resolveParentEventLockClient(evCatalog, ev, evKey, targetSkills, eventL
 
 function getActiveDeckInfo(session) {
     const career = session && session.account && session.account.career;
-    const runner = session && session.runner;
+    const runner = career?.active && session.runner;
     const cardId = String((career && career.card_id) || (runner && runner.card_id) || "");
     const rawSups = (career && Array.isArray(career.support_card_ids) && career.support_card_ids.length)
         ? career.support_card_ids
@@ -2826,7 +2846,8 @@ function activeCareerMatchesSelection(session) {
     if (!career) {
         return false;
     }
-    return Number(career.scenario_id) === Number(state.selectedScenario) && isSelectionUnlocked(session);
+    return Number(career.scenario_id) === Number(state.selectedScenario) && isSelectionUnlocked(session) &&
+        !isRunnerFinishedInView(session, state.selectedScenario);
 }
 
 function slugifyPortraitName(rawName) {
@@ -3155,6 +3176,8 @@ function isRunnerFinishedInView(session, viewScen) {
     }
     const career = activeCareerInfo(session);
     if (career && Number(career.scenario_id || 0) === scen) {
+        if (career.single_mode_chara_id && runner.single_mode_chara_id &&
+            String(career.single_mode_chara_id) !== String(runner.single_mode_chara_id)) return false;
         const cCid = String(career.card_id || "");
         const rCid = String(runner.card_id || "");
         if (cCid && rCid && cCid !== rCid) {
@@ -3211,7 +3234,7 @@ function syncScenarioArt(scenarioId) {
     const career = activeCareerInfo(session);
     const scenMeta = getScenarioMeta(viewScen, session);
     const modMeta = getModelMeta(viewScen, state.selectedMode, session);
-    const scenLabel = scenMeta ? scenMeta.label : (viewScen === 3 ? "Grand Live" : "Grand Masters");
+    const scenLabel = scenMeta ? scenMeta.label : "Grand Masters";
 
     const careerInView = Boolean(
         career &&
@@ -3223,9 +3246,9 @@ function syncScenarioArt(scenarioId) {
     const races = careerInView ? [...getParentRaceHistoryByProgram(session).values()] : [];
     const wins = races.filter(race => Number(race.result_rank) === 1).length;
     const scheduled = careerInView && runner.parent_active ? Number(runner.parent_scheduled_count || 0) : 0;
-    summary.hidden = !races.length && !scheduled;
+    summary.hidden = !careerInView;
     summary.textContent = [
-        races.length ? `Races ${wins}W / ${races.length}` : "",
+        careerInView ? `Races ${wins}W / ${races.length}` : "",
         scheduled ? `${scheduled} scheduled` : "",
     ].filter(Boolean).join(" · ");
 
@@ -3253,16 +3276,25 @@ function syncScenarioArt(scenarioId) {
     setFolioText("folio-kicker", careerInView ? "ACTIVE TRAINEE" : (finishedInView ? formatFinishedMeta(runner) : "STANDBY"));
     setFolioText("folio-chara-name", displayName);
     setFolioText("stage-echo-name", careerInView ? String(displayName || "SWEEPY").toUpperCase() : String(scenLabel || "SWEEPY").toUpperCase());
-    setFolioText("stage-vert-jp", viewScen === 3 ? "グランドライブ" : "グランドマスターズ");
+    setFolioText("stage-vert-jp", "グランドマスターズ");
     if (careerInView) {
         const prefix = variant ? `${variant} · ` : "";
         const dateTag = turn > 72 ? "Finals" : (turn > 0 ? parentFullTurnLabel(turn) : "");
-        const datePrefix = dateTag ? `${dateTag} · ` : "";
+        setFolioText("folio-kicker", dateTag || scenLabel);
         const apt = career.aptitudes || runner.aptitudes;
         const grades = apt ? [...(apt.ground || [0, 0]), ...(apt.distance || [0, 0, 0, 0]), ...(apt.style || [])]
             .map((grade, i) => grade >= 7 ? `${["Turf", "Dirt", "Sprint", "Mile", "Med", "Long", "Front", "Pace", "Late", "End"][i]} ${APT_GRADES[grade]}` : "")
             .filter(Boolean) : [];
-        setFolioText("folio-chara-sub", `${prefix}${datePrefix}${grades.join(" · ") || scenLabel}`);
+        const sub = $("folio-chara-sub");
+        sub.replaceChildren();
+        if (prefix) sub.append(make("span", "career-variant", variant));
+        for (const grade of grades) {
+            const [label, rank] = grade.split(" ");
+            const item = make("span", "career-grade", label + " ");
+            item.append(make("b", rank === "S" ? "is-s" : "", rank));
+            sub.append(item);
+        }
+        if (!sub.childNodes.length) sub.textContent = scenLabel;
     } else {
         setFolioText("folio-chara-sub", career ? "" : scenLabel);
     }
@@ -3351,7 +3383,7 @@ function renderGrimoireNav(session) {
             btn.dataset.scenarioId = String(sid);
             btn.disabled = activeScenario !== null && sid !== activeScenario;
             const fullLabel = scen.label || `Scenario ${sid}`;
-            const shortLabel = sid === 5 ? "Masters" : (sid === 3 ? "Live" : fullLabel);
+            const shortLabel = sid === 5 ? "Masters" : fullLabel;
             btn.append(make("span", "chapter-title chapter-title-full", fullLabel));
             const shortSpan = make("span", "chapter-title chapter-title-short", shortLabel);
             shortSpan.setAttribute("aria-hidden", "true");
@@ -3418,7 +3450,7 @@ function renderGrimoireNav(session) {
 async function persistModeSelection(scenarioId, modeId) {
     const seq = ++state.modeSeq;
     try {
-        const res = await api("/api/settings/mode", "POST", {
+        const res = await saveSetting("/api/settings/mode", {
             scenario_id: Number(scenarioId),
             mode: String(modeId),
         });
@@ -3455,7 +3487,7 @@ function applyTopViewVisibility(session) {
         } else if (isUtil) {
             document.body.dataset.view = "utilities";
         } else {
-            document.body.dataset.view = Number(state.selectedScenario) === 3 ? "gl" : "gm";
+            document.body.dataset.view = "gm";
         }
         document.body.dataset.mode = String(state.selectedMode || "scoremaxxer");
     }
@@ -3515,13 +3547,14 @@ function selectScenario(scenarioId) {
 }
 
 function selectModel(modeId) {
-    if (state.session && state.session.runner && state.session.runner.running === true) {
+    if (state.careerStarting || state.session?.runner?.running) {
         return;
     }
     const mod = getModelMeta(state.selectedScenario, modeId, state.session);
     if (!mod || mod.unlocked !== true) {
         return;
     }
+    state.userPickedScenario = true;
     state.selectedMode = mod.id;
     if (document.body) {
         document.body.dataset.mode = String(state.selectedMode || "scoremaxxer");
@@ -3542,7 +3575,7 @@ function syncStandbySwitchButton(session) {
         btn.dataset.bound = "1";
         btn.addEventListener("click", () => {
             const target = Number(btn.dataset.targetScenario || 0);
-            if (target === 5 || target === 3) {
+            if (target === 5) {
                 selectScenario(target);
             }
         });
@@ -3561,12 +3594,12 @@ function syncStandbySwitchButton(session) {
         logged &&
         !careerInView &&
         career &&
-        (activeScen === 5 || activeScen === 3) &&
+        activeScen === 5 &&
         activeScen !== viewScen &&
         isSupportedScenario(activeScen, session)
     );
     if (canSwitch) {
-        btn.textContent = activeScen === 5 ? "Switch to Grand Masters" : "Switch to Grand Live";
+        btn.textContent = "Switch to Grand Masters";
         btn.dataset.targetScenario = String(activeScen);
         btn.disabled = activeScen !== activeScenarioId(session);
         btn.hidden = false;
@@ -3612,6 +3645,8 @@ function updateCareerStatusLine(session) {
     const statusText = statusNode ? statusNode.textContent || "" : "";
     if (
         CAREER_STATUS_MESSAGES.includes(statusText) ||
+        statusText.startsWith("Run failed:") ||
+        statusText.startsWith("Stop failed:") ||
         statusText.startsWith("Career complete") ||
         statusText.startsWith("Career scenario ") ||
         statusText.startsWith("Active career is in ")
@@ -3691,10 +3726,10 @@ function renderCareer(session) {
         const matchesView = career.active === true && Number(career.scenario_id || 0) === viewScen;
         const finishedStandby = !matchesView && career.active !== true && isRunnerFinishedInView(session, viewScen);
         const scenMeta = getScenarioMeta(viewScen, session);
-        const scenName = (scenMeta && scenMeta.label) || (viewScen === 3 ? "Grand Live" : "Grand Masters");
+        const scenName = (scenMeta && scenMeta.label) || "Grand Masters";
         const fallbackName = career.scenario_label ? `${career.scenario_label} CAREER` : "ACTIVE CAREER";
         const label = matchesView
-            ? String(career.name || fallbackName).toUpperCase()
+            ? String(career.name || fallbackName).replace(/^\[[^\]]+\]\s*/, "")
             : (career.active === true ? scenName.toUpperCase() : (finishedStandby ? "Career Complete" : "No Active Career"));
         nameNode.textContent = label;
         nameNode.classList.toggle("is-placeholder", !matchesView && !finishedStandby);
@@ -3761,23 +3796,25 @@ function renderRunner(runner) {
         const maxSpan = make("span", "turn-max", String(TOTAL_TURNS));
         turn.append(curSpan, sepSpan, maxSpan);
     }
-    const stats = runner.stats || {};
+    const currentStats = !runner.running && careerMatchesView && Number(career.turn) >= runnerTurn
+        ? career.stats : null;
+    const stats = { ...(hasData ? runner.stats : null), ...currentStats };
     const hpText = $("hud-hp-text");
     if (hpText) {
-        hpText.textContent = hasData ? `${pick(stats.hp, 0)} / ${pick(stats.max_hp, 100)}` : "- / -";
+        hpText.textContent = stats.hp != null ? `${pick(stats.hp, 0)} / ${pick(stats.max_hp, 100)}` : "- / -";
     }
     const hpFill = $("hud-hp-fill");
     if (hpFill) {
         const max = Number(pick(stats.max_hp, 100)) || 100;
         const pct = Math.max(0, Math.min(100, (Number(pick(stats.hp, 0)) / max) * 100));
-        hpFill.style.width = hasData ? `${pct}%` : "0%";
+        hpFill.style.width = stats.hp != null ? `${pct}%` : "0%";
     }
     const moodBadge = $("hud-mood-badge");
     if (moodBadge) {
         for (const cls of MOOD_CLASSES) {
             moodBadge.classList.remove(cls);
         }
-        if (hasData) {
+        if (stats.mood != null) {
             const mood = Math.max(1, Math.min(5, Number(pick(stats.mood, 3))));
             moodBadge.textContent = MOOD_LABELS[mood - 1];
             moodBadge.classList.add(MOOD_CLASSES[mood - 1]);
@@ -3797,8 +3834,8 @@ function renderRunner(runner) {
     for (const [key, field] of Object.entries(mapping)) {
         const node = $(`stat-val-${key}`);
         if (node) {
-            const rawVal = pick(stats[field], 0);
-            if (!hasData) {
+            const rawVal = stats[field];
+            if (rawVal == null) {
                 node.textContent = "-";
             } else if (key === "fans" || key === "sp") {
                 const num = Number(rawVal);
@@ -3809,7 +3846,7 @@ function renderRunner(runner) {
         }
         const barNode = $(`stat-bar-${key}`);
         if (barNode) {
-            const num = hasData ? Math.max(0, Number(pick(stats[field], 0)) || 0) : 0;
+            const num = Math.max(0, Number(stats[field]) || 0);
             const pct = Math.min(100, (num / 1200) * 100);
             barNode.style.setProperty("--stat-pct", `${pct.toFixed(1)}%`);
             barNode.classList.toggle("is-tier1", num >= 600 && num < 1100);
@@ -3829,18 +3866,29 @@ function renderRunner(runner) {
     renderHistory(runnerMatchesView ? (runner.history || []) : []);
     renderResult(runnerMatchesView && !finishedInView ? runner.result : null);
     renderError(runnerMatchesView || careerMatchesView ? runner.error : null);
+    updateCareerControls();
+}
+
+function updateCareerControls() {
+    const running = Boolean(state.session?.runner?.running);
+    const busy = state.careerRefreshing || state.careerStarting || state.careerStopping || state.dailiesPending || state.dailies?.running;
+    const dailyRun = $("util-dailies-run-selected-btn");
+    if (dailyRun) dailyRun.disabled = Boolean(busy || running || !state.session?.logged_in);
+    const refreshBtn = $("refresh-career-btn");
+    refreshBtn.disabled = Boolean(busy || running || !state.session?.logged_in);
+    refreshBtn.textContent = state.careerRefreshing ? "Syncing…" : "Refresh";
     const runBtn = $("run-career-btn");
     const stopBtn = $("stop-career-btn");
     if (runBtn) {
         runBtn.disabled =
-            runner.running === true ||
+            running || busy ||
             !state.session ||
             !state.session.logged_in ||
             !activeCareerMatchesSelection(state.session) ||
             isCmSupportBlocked(state.session);
     }
     if (stopBtn) {
-        stopBtn.disabled = runner.running !== true;
+        stopBtn.disabled = !running || state.careerStopping;
     }
 }
 
@@ -3935,20 +3983,14 @@ function renderGrandMastersOverview(gmData) {
 }
 
 function renderOverview(runner, session) {
-    const viewScen = runner && runner.running === true
-        ? Number(runner.scenario_id || state.selectedScenario)
-        : Number(state.selectedScenario);
-    const glBody = $("gl-overview-body");
+    const viewScen = 5;
     const gmBody = $("gm-overview-body");
     const titleNode = $("gl-title");
-    if (glBody) {
-        glBody.hidden = viewScen !== 3;
-    }
     if (gmBody) {
-        gmBody.hidden = viewScen !== 5;
+        gmBody.hidden = false;
     }
     if (titleNode) {
-        titleNode.textContent = viewScen === 5 ? "Grand Masters" : "Grand Live";
+        titleNode.textContent = "Grand Masters";
     }
 
     const career = activeCareerInfo(session);
@@ -3958,31 +4000,14 @@ function renderOverview(runner, session) {
     const fallbackTurn = career && Number(career.scenario_id) === viewScen ? Number(career.turn || 0) : 0;
     const turn = Math.max(0, Math.min(TOTAL_TURNS, runnerTurn > 0 ? runnerTurn : fallbackTurn));
 
-    if (viewScen === 3) {
-        const tokens = runnerScen === 3 ? runner.tokens || {} : {};
-        const keys = ["da", "pa", "vo", "vi", "me"];
-        const values = keys.map((key) => Number(pick(tokens[key], 0)));
-        const scale = Math.max(1, ...values);
-        for (const [i, key] of keys.entries()) {
-            const fill = $(`tok-fill-${key}`);
-            if (!fill) {
-                continue;
-            }
-            fill.style.width = `${Math.min(100, (values[i] / scale) * 100)}%`;
-        }
-    } else {
-        const useRunnerGm = runner && Number(runner.scenario_id) === 5 && runnerTurn > 0 && runner.gm;
-        const gmData = useRunnerGm
-            ? runner.gm
-            : (career && Number(career.scenario_id) === 5 && career.gm)
-                ? career.gm
-                : null;
-        renderGrandMastersOverview(gmData);
-    }
+    const useRunnerGm = runner && Number(runner.scenario_id) === 5 && runnerTurn > 0 && runner.gm && (runner.running || !career?.gm);
+    const gmData = useRunnerGm
+        ? runner.gm
+        : (career && Number(career.scenario_id) === 5 && career.gm)
+            ? career.gm
+            : null;
+    renderGrandMastersOverview(gmData);
 
-    const songs = runnerScen === 3 && viewScen === 3 && runnerTurn ? runner.songs : null;
-    $("song-count").hidden = !songs;
-    $("song-count").textContent = songs ? `${songs.mastered} learned · ${songs.staged} staged · ${songs.concerts_done} concerts` : "";
     const turnText = $("gl-turn");
     if (turnText) {
         turnText.textContent = `${turn} / ${TOTAL_TURNS}`;
@@ -4129,6 +4154,7 @@ async function startQr() {
         state.qrActive = false;
         state.qrRetries += 1;
         setQrHint(QR_HINT_IDLE);
+        if (box) box.replaceChildren();
         showAuthError(error.message);
         if (state.qrRetries <= 3) {
             clearTimeout(state.qrTimer);
@@ -4549,13 +4575,14 @@ async function logout() {
         passInput.value = "";
     }
     resetCredentialsUi();
-    saveSteamToken("");
-    saveBrainKey("");
-    saveDeviceState(null);
-    state.userPickedScenario = false;
     try {
-        state.authTab = "";
         await api("/api/logout", "POST", {});
+        saveSteamToken("");
+        saveBrainKey("");
+        saveDeviceState(null);
+        state.userPickedScenario = false;
+        state.authTab = "";
+        applySession({ logged_in: false, password_auth: state.session?.password_auth });
         const session = await refreshSession();
         if (!session.logged_in) {
             const nextTab = defaultAuthTab(session);
@@ -4585,17 +4612,38 @@ async function saveKey() {
     }
 }
 
+async function refreshCareer() {
+    if (!state.session?.logged_in || state.careerRefreshing || state.careerStarting || state.careerStopping || state.dailiesPending) return;
+    state.careerRefreshing = true;
+    updateCareerControls();
+    try {
+        const session = await refreshSession(true);
+        if (!session?.logged_in || session.runner?.running || session.dailies?.running) return false;
+        if (session.account_refreshed === false) setStatus(STATUS_REFRESH_FAILED, "error");
+        return session.account_refreshed !== false;
+    } catch (error) {
+        setStatus(STATUS_REFRESH_FAILED, "error");
+        return false;
+    } finally {
+        state.careerRefreshing = false;
+        updateCareerControls();
+    }
+}
+
 async function startCareer() {
-    if (!state.session) {
+    if (state.careerStarting || state.careerStopping || state.careerRefreshing || state.dailiesPending || state.dailies?.running ||
+        state.session?.runner?.running || !activeCareerMatchesSelection(state.session)) {
         return;
     }
-    if (!activeCareerMatchesSelection(state.session)) {
-        return;
-    }
+    state.careerStarting = true;
+    updateCareerControls();
     if (window.SweepyArt && typeof window.SweepyArt.triggerFlare === "function") {
         window.SweepyArt.triggerFlare(0.24, 0.34);
     }
     try {
+        if (state.settingWrites.size) await Promise.all(state.settingWrites.values());
+        if (!state.session?.logged_in || state.session.runner?.running || state.dailies?.running ||
+            !activeCareerMatchesSelection(state.session) || isCmSupportBlocked(state.session)) return;
         const payload = {
             scenario_id: Number(state.selectedScenario),
             mode: String(state.selectedMode),
@@ -4608,24 +4656,40 @@ async function startCareer() {
             payload.parent_config = getParentConfig(state.session);
         }
         const response = await api("/api/career/run", "POST", payload);
-        if (state.session) {
-            applySession({ ...state.session, runner: response.runner });
+        if (!state.session?.logged_in) return;
+        applySession({ ...state.session, account: response.account || state.session.account, runner: response.runner });
+        if (response.runner.running) {
+            startRunnerPolling();
+        } else {
+            state.careerStarting = false;
+            await refreshCareer();
         }
-        startRunnerPolling();
     } catch (error) {
+        await refreshSession(true).catch(() => markDisconnected());
         setStatus(`Run failed: ${error.message}`, "error");
-        refreshSession().catch(() => markDisconnected());
+    } finally {
+        state.careerStarting = false;
+        updateCareerControls();
     }
 }
 
 async function stopCareer() {
+    if (!state.session?.runner?.running || state.careerStopping) return;
+    state.careerStopping = true;
+    updateCareerControls();
     try {
         const response = await api("/api/career/runner/stop", "POST", {});
-        if (state.session) {
-            applySession({ ...state.session, runner: response.runner });
+        if (!state.session?.logged_in) return;
+        applySession({ ...state.session, account: response.account || state.session.account, runner: response.runner });
+        if (!response.runner.running) {
+            state.careerStopping = false;
+            await refreshCareer();
         }
     } catch (error) {
         setStatus(`Stop failed: ${error.message}`, "error");
+    } finally {
+        state.careerStopping = false;
+        updateCareerControls();
     }
 }
 
@@ -4642,22 +4706,16 @@ function paintDelay(delay) {
     max.disabled = Boolean(config.disabled);
 }
 
-async function setTurnDelay() {
-    const current = (state.session && state.session.turn_delay) || {};
-    if (current.disabled) {
+function setTurnDelay() {
+    const delay = state.session?.turn_delay || {};
+    if (delay.disabled) return;
+    const min = $("turn-delay-min").valueAsNumber;
+    const max = $("turn-delay-max").valueAsNumber;
+    if (![min, max].every(value => Number.isFinite(value) && value >= 0 && value <= 60)) {
+        paintDelay(delay);
         return;
     }
-    const min = Number($("turn-delay-min").value);
-    const max = Number($("turn-delay-max").value);
-    try {
-        const saved = await api("/api/settings/turn-delay", "POST", { min, max, disabled: false });
-        if (state.session) {
-            state.session.turn_delay = saved.turn_delay || saved;
-        }
-        paintDelay(state.session && state.session.turn_delay);
-    } catch (error) {
-        setStatus(`Delay update failed: ${error.message}`, "error");
-    }
+    return saveTurnDelay({ min, max: Math.max(min, max), disabled: false });
 }
 
 function paintTemptFate(on) {
@@ -4675,36 +4733,29 @@ async function toggleTemptFate(event) {
     if (event && event.detail > 0 && typeof button.blur === "function") {
         button.blur();
     }
-    const next = button.dataset.enabled !== "true";
-    const delay = (state.session && state.session.turn_delay) || {};
-    const body = next
-        ? { min: 0, max: 0, disabled: true }
-        : {
-            min: Number(pick(delay.restore_min, 1.6)),
-            max: Number(pick(delay.restore_max, 3.7)),
-            disabled: false,
-        };
+    return saveTurnDelay({ disabled: button.dataset.enabled !== "true" });
+}
+
+async function saveTurnDelay(body) {
     const seq = ++state.temptSeq;
-    state.pendingTempt = next;
-    paintTemptFate(next);
+    state.pendingTempt = body.disabled;
+    paintTemptFate(body.disabled);
     try {
-        const saved = await api("/api/settings/turn-delay", "POST", body);
-        if (seq !== state.temptSeq) {
-            return;
-        }
-        state.pendingTempt = null;
-        const delayCfg = saved.turn_delay || saved;
-        if (state.session) {
-            state.session.turn_delay = delayCfg;
-        }
-        paintTemptFate(Boolean(delayCfg.disabled));
-        paintDelay(delayCfg);
+        const saved = await saveSetting("/api/settings/turn-delay", body);
+        if (seq !== state.temptSeq) return;
+        const delay = saved.turn_delay || saved;
+        if (state.session) state.session.turn_delay = delay;
+        paintTemptFate(Boolean(delay.disabled));
+        paintDelay(delay);
     } catch (error) {
         if (seq === state.temptSeq) {
-            state.pendingTempt = null;
-            paintTemptFate(!next);
-            setStatus(`Tempt fate: ${error.message}`, "error");
+            const delay = state.session?.turn_delay || {};
+            paintTemptFate(Boolean(delay.disabled));
+            paintDelay(delay);
+            setStatus(`Delay update failed: ${error.message}`, "error");
         }
+    } finally {
+        if (seq === state.temptSeq) state.pendingTempt = null;
     }
 }
 
@@ -4722,7 +4773,7 @@ async function toggleBurnClocks(event) {
     state.pendingBurn = next;
     paintBurnClocks(next);
     try {
-        const response = await api("/api/career/runner/burn_clocks", "POST", { burn_clocks: next });
+        const response = await saveSetting("/api/career/runner/burn_clocks", { burn_clocks: next });
         if (seq === state.burnSeq) {
             state.pendingBurn = null;
             state.session.burn_clocks = Boolean(response.burn_clocks);
@@ -4740,6 +4791,15 @@ async function toggleBurnClocks(event) {
 
 
 function applySession(session) {
+    const oldCareer = activeCareerInfo(state.session);
+    const newCareer = activeCareerInfo(session);
+    if (!session.logged_in || oldCareer?.single_mode_chara_id !== newCareer?.single_mode_chara_id) {
+        state.parentAptOverride = null;
+        state.parentAptOverrideCard = "";
+        state.parentAutoNote = "";
+        state.parentEvRenderSig = "";
+        closeParentTurnModal();
+    }
     state.session = session;
     state.cmCatalog = session.cm_catalog || state.cmCatalog;
     state.parentCatalog = session.parent_catalog || state.parentCatalog;
@@ -4756,12 +4816,11 @@ function applySession(session) {
     if (state.pendingBurn !== null) {
         session.burn_clocks = state.pendingBurn;
     }
-    if (session.dailies_config) {
+    if (session.dailies_config && !state.dailiesSave) {
         state.dailiesConfig = session.dailies_config;
     }
-    if (session.dailies) {
-        state.dailies = session.dailies;
-    }
+    state.dailies = session.dailies || null;
+    if (!state.dailies?.running) stopDailiesPolling();
     const keySeed = (session.brain || {}).api_key_seed || "";
     const keyRotated = Boolean((session.brain || {}).api_key_rotated);
     if (keySeed && (!readBrainKey() || keyRotated)) {
@@ -4771,11 +4830,12 @@ function applySession(session) {
     const logged = Boolean(session.logged_in);
     document.body.classList.toggle("pre-login", !logged);
     if (!logged) {
+        veteranDesk.clear();
         document.body.dataset.view = "login";
     } else if (state.selectedTab === "utilities") {
         document.body.dataset.view = "utilities";
     } else {
-        document.body.dataset.view = Number(state.selectedScenario) === 3 ? "gl" : "gm";
+        document.body.dataset.view = "gm";
     }
     const loginView = $("login-view");
     const dashView = $("dashboard-view");
@@ -4822,6 +4882,7 @@ function applySession(session) {
         }
     } else {
         document.body.dataset.running = "0";
+        syncElapsedClock(null);
         stopDailiesPolling();
         state.selectedTab = "scenario";
         syncStandbySwitchButton(session);
@@ -4833,6 +4894,8 @@ function applySession(session) {
 }
 
 async function refreshSession(fresh) {
+    const previous = state.session;
+    const dailiesRunning = Boolean(previous?.dailies?.running);
     let session;
     try {
         session = await api(fresh ? "/api/session?fresh=1" : "/api/session");
@@ -4840,6 +4903,7 @@ async function refreshSession(fresh) {
         markDisconnected();
         throw error;
     }
+    if (previous !== state.session || dailiesRunning !== Boolean(state.dailies?.running)) return state.session;
     applySession(session);
     markConnected();
     return session;
@@ -4850,7 +4914,7 @@ function startRunnerPolling() {
         return;
     }
     state.runnerTimer = setInterval(async () => {
-        if (state.runnerPollInFlight) {
+        if (state.runnerPollInFlight || state.careerStopping) {
             return;
         }
         const runner = state.session && state.session.runner;
@@ -4861,13 +4925,13 @@ function startRunnerPolling() {
         try {
             const response = await api("/api/career/runner");
             markConnected();
-            if (!state.session?.logged_in || state.session.runner !== runner || !response.runner) return;
+            if (state.careerStopping || !state.session?.logged_in || state.session.runner !== runner || !response.runner) return;
             state.session.runner = response.runner;
             state.session.account = response.account || state.session.account;
             const activeScenario = activeScenarioId(state.session);
             if (!response.runner.running || (activeScenario !== null && activeScenario !== state.selectedScenario)) {
                 applySession(state.session);
-                if (!response.runner.running) await refreshSession(true);
+                if (!response.runner.running) await refreshCareer();
                 return;
             }
             renderRunner(response.runner);
@@ -4914,16 +4978,11 @@ function bindStatic() {
             saveKey();
         }
     });
+    $("refresh-career-btn").addEventListener("click", refreshCareer);
     $("run-career-btn").addEventListener("click", startCareer);
     $("stop-career-btn").addEventListener("click", stopCareer);
-    $("turn-delay-min").addEventListener("change", () => {
-        clearTimeout(state.delayTimer);
-        state.delayTimer = setTimeout(setTurnDelay, 400);
-    });
-    $("turn-delay-max").addEventListener("change", () => {
-        clearTimeout(state.delayTimer);
-        state.delayTimer = setTimeout(setTurnDelay, 400);
-    });
+    $("turn-delay-min").addEventListener("change", setTurnDelay);
+    $("turn-delay-max").addEventListener("change", setTurnDelay);
     const suppressPointerFocus = (event) => {
         if (!event || event.button === 0) {
             const active = document.activeElement;
@@ -5295,13 +5354,13 @@ async function init() {
         }
         startRunnerPolling();
         if (alreadySignedIn && !session.runner?.running && !session.dailies?.running) {
-            refreshSession(true).catch(() => markDisconnected());
+            refreshCareer();
         }
     } catch (error) {
         markDisconnected();
         showAuthError(`Session load failed: ${error.message}`);
     } finally {
-        const remaining = 350 - (Date.now() - startedAt);
+        const remaining = 2000 - (Date.now() - startedAt);
         if (remaining > 0) {
             await new Promise((resolve) => setTimeout(resolve, remaining));
         }
@@ -5326,12 +5385,13 @@ document.addEventListener("visibilitychange", () => {
         return;
     }
     if (state.session && state.session.logged_in) {
-        refreshSession().catch(() => markDisconnected());
+        refreshCareer();
     }
 });
 
 const UTILITIES_FOLIOS = [
     { id: "ledger", label: "Ledger" },
+    { id: "veterans", label: "Veterans" },
     { id: "dailies", label: "Auto-Dailies" },
 ];
 
@@ -5371,17 +5431,18 @@ function renderUtilitiesPanel(session) {
         return;
     }
     const running = session?.runner?.running === true;
-    if (running) state.utilitiesFolio = "ledger";
+    if (running && state.utilitiesFolio === "dailies") state.utilitiesFolio = "ledger";
+    const isVeterans = state.utilitiesFolio === "veterans";
     const isDailies = state.utilitiesFolio === "dailies";
     const utilBook = $("utilities-book");
     if (utilBook) {
-        utilBook.dataset.utilFolio = isDailies ? "dailies" : "ledger";
+        utilBook.dataset.utilFolio = state.utilitiesFolio;
     }
     const tabsHost = $("utilities-folio-tabs");
     if (tabsHost) {
         tabsHost.innerHTML = "";
         for (const f of UTILITIES_FOLIOS) {
-            const active = (isDailies ? "dailies" : "ledger") === f.id;
+            const active = state.utilitiesFolio === f.id;
             const btn = make("button", `sub-tab${active ? " is-active" : ""}`);
             btn.type = "button";
             btn.setAttribute("role", "tab");
@@ -5404,7 +5465,10 @@ function renderUtilitiesPanel(session) {
     const ledgerView = $("utilities-left-ledger");
     const dailiesView = $("utilities-left-dailies");
     if (ledgerView) {
-        ledgerView.hidden = isDailies;
+        ledgerView.hidden = isDailies || isVeterans;
+        $("veterans").hidden = !isVeterans;
+        $("util-account-hero").hidden = isVeterans;
+        if (isVeterans && state.selectedTab === "utilities") veteranDesk.load();
     }
     if (dailiesView) {
         dailiesView.hidden = !isDailies;
@@ -5444,6 +5508,8 @@ function addUtilLedgerRow(dl, label, value, dtNote, isGold) {
 
 function renderUtilitiesAccount(session) {
     const heroHost = $("util-account-hero");
+    const raceDl = $("util-race-stock");
+    raceDl.replaceChildren();
     const leftDl = $("util-ledger-left");
     const shoesHost = $("util-shoes-grid");
     if (!heroHost || !leftDl || !shoesHost) {
@@ -5469,23 +5535,23 @@ function renderUtilitiesAccount(session) {
     addUtilHeroCell(heroHost, "SUPPORT PTS", fmtNum(s.support_points), "", false);
     addUtilHeroCell(heroHost, "VETERANS", vetStr, `${fmtNum(counts.trainees)} trainees · ${fmtNum(counts.supports)} cards`, false);
 
-    addUtilLedgerRow(leftDl, "Friend Pts", fmtNum(s.friend_points), "", false);
-    addUtilLedgerRow(leftDl, "Club Pts", fmtNum(s.club_points), counts.club_name ? String(counts.club_name) : (counts.club_id > 0 ? `Club ${counts.club_id}` : "No club"), false);
+    addUtilLedgerRow(leftDl, "Friend points", fmtNum(s.friend_points), "", false);
+    addUtilLedgerRow(leftDl, "Club points", fmtNum(s.club_points), counts.club_name ? String(counts.club_name) : (counts.club_id > 0 ? `Club ${counts.club_id}` : "No club"), false);
     addUtilLedgerRow(leftDl, "Goddess Statues", fmtNum(s.goddess_statues), "", false);
     addUtilLedgerRow(leftDl, "Alarm Clocks", fmtNum(s.clocks), "", false);
     addUtilLedgerRow(leftDl, "Toughness 30", fmtNum(s.toughness_30), "", false);
     addUtilLedgerRow(leftDl, "Carrot Jelly", fmtNum(s.carrot_jelly), `Mini ${fmtNum(s.carrot_jelly_mini)}`, false);
     addUtilLedgerRow(leftDl, "Parfaits", fmtNum(s.parfaits), "", false);
-    addUtilLedgerRow(leftDl, "TP", `${fmtNum(tp.current)} / ${fmtNum(tp.max)}`, "", Number(tp.current || 0) >= Number(tp.max || 100));
-    addUtilLedgerRow(leftDl, "RP", `${fmtNum(rp.current)} / ${fmtNum(rp.max)}`, "", false);
-    addUtilLedgerRow(leftDl, "Daily Race Tix", fmtNum(s.daily_race_tickets), "", false);
-    addUtilLedgerRow(leftDl, "Daily Legend Tix", fmtNum(s.daily_legend_tickets), Number(s.legend_race_tickets || 0) > 0 ? `Event ${fmtNum(s.legend_race_tickets)}` : "", false);
-    addUtilLedgerRow(leftDl, "Scout Tix", `${fmtNum(s.trainee_tickets)} / ${fmtNum(s.support_tickets)}`, "Trainee / Support", false);
+    addUtilLedgerRow(raceDl, "TP", `${fmtNum(tp.current)} / ${fmtNum(tp.max)}`, "", Number(tp.current || 0) >= Number(tp.max || 100));
+    addUtilLedgerRow(raceDl, "RP", `${fmtNum(rp.current)} / ${fmtNum(rp.max)}`, "", false);
+    addUtilLedgerRow(raceDl, "Daily Races", fmtNum(s.daily_race_tickets), "", false);
+    addUtilLedgerRow(raceDl, "Legend Race", fmtNum(s.daily_legend_tickets), Number(s.legend_race_tickets || 0) > 0 ? `Event ${fmtNum(s.legend_race_tickets)}` : "", false);
+    addUtilLedgerRow(raceDl, "Scout tickets", `${fmtNum(s.trainee_tickets)} / ${fmtNum(s.support_tickets)}`, "Trainee / Support", false);
     if (counts.team_class > 0) {
-        addUtilLedgerRow(leftDl, "Team Trials", `Class ${counts.team_class}`, `Best ${fmtNum(counts.team_best_point)}`, true);
+        addUtilLedgerRow(raceDl, "Team Trials", `Class ${counts.team_class}`, `Best ${fmtNum(counts.team_best_point)}`, true);
     }
     if (s.unread_presents !== null && s.unread_presents !== undefined) {
-        addUtilLedgerRow(leftDl, "Presents", fmtNum(s.unread_presents), Number(s.unread_presents) > 0 ? "Unclaimed" : "", Number(s.unread_presents) > 0);
+        addUtilLedgerRow(raceDl, "Presents", fmtNum(s.unread_presents), Number(s.unread_presents) > 0 ? "Unclaimed" : "", Number(s.unread_presents) > 0);
     }
 
     const shoes = s.shoes || {};
@@ -5586,6 +5652,7 @@ function renderDailyProgress(d) {
 }
 
 function renderUtilitiesDailies(session) {
+    updateCareerControls();
     const d = state.dailies || (session && session.dailies) || {};
     const cfg = state.dailiesConfig || d.config || (session && session.dailies_config) || {};
     const dailiesRunning = Boolean(d.running);
@@ -5601,6 +5668,7 @@ function renderUtilitiesDailies(session) {
     }
 
     paintDailiesHumanize(cfg.humanize_timings !== false);
+    $("util-dailies-humanize-btn").disabled = dailiesRunning || careerRunning || state.dailiesPending;
     const ridSel = $("util-daily-race-select");
     if (ridSel && document.activeElement !== ridSel) {
         ridSel.value = String(cfg.daily_race_id || 4);
@@ -5616,8 +5684,9 @@ function renderUtilitiesDailies(session) {
     const legend = $("util-legend-select");
     const tasks = session?.daily_tasks;
     for (const input of document.querySelectorAll("[data-daily-task]")) {
-        input.disabled = Boolean(tasks && !tasks.includes(input.dataset.dailyTask));
-        input.closest(".daily-task").hidden = input.disabled;
+        const unavailable = Boolean(tasks && !tasks.includes(input.dataset.dailyTask));
+        input.disabled = unavailable || dailiesRunning || careerRunning || state.dailiesPending;
+        input.closest(".daily-task").hidden = unavailable;
     }
     const races = session?.daily_legends || [];
     if (legend.options.length !== races.length) {
@@ -5638,17 +5707,29 @@ function renderUtilitiesDailies(session) {
         }
         trigger.title = value;
         trigger.setAttribute("aria-label", select.getAttribute("aria-label") + ", " + value);
-        trigger.disabled = !select.options.length || dailiesRunning || careerRunning;
+        trigger.disabled = !select.options.length || dailiesRunning || careerRunning || state.dailiesPending;
     }
-    if (careerRunning || dailiesRunning) $("daily-picker").close();
+    if ((careerRunning || dailiesRunning) && state.utilitiesFolio === "dailies") $("daily-picker").close();
 
-    const runSelBtn = $("util-dailies-run-selected-btn");
-    const stopBtn = $("util-dailies-stop-btn");
-    if (runSelBtn) {
-        runSelBtn.disabled = dailiesRunning || careerRunning;
+    const balances = session?.account_summary;
+    for (const [key, amount] of [["daily_races", balances?.daily_race_tickets], ["daily_legend_race", balances?.daily_legend_tickets], ["team_stadium", balances?.rp?.current]]) {
+        const label = document.querySelector(`[data-daily-task="${key}"]`)?.closest("label");
+        if (!label) continue;
+        let quantity = label.querySelector(".daily-balance");
+        if (amount == null) {
+            quantity?.remove();
+            continue;
+        }
+        if (!quantity) {
+            quantity = make("small", "daily-balance");
+            label.append(quantity);
+        }
+        quantity.textContent = amount + (key === "team_stadium" ? " RP" : " left");
+        quantity.title = key === "team_stadium" ? "RP left" : "Tickets left";
     }
+    const stopBtn = $("util-dailies-stop-btn");
     if (stopBtn) {
-        stopBtn.disabled = !dailiesRunning;
+        stopBtn.disabled = !dailiesRunning || state.dailiesPending;
     }
     renderDailyProgress(d);
     const summaryMeta = $("util-dailies-summary-meta");
@@ -5671,7 +5752,7 @@ function renderUtilitiesDailies(session) {
     if (resultsHost) {
         resultsHost.innerHTML = "";
         if (!resultEntries.length && !dailiesRunning) {
-            const empty = make("div", "util-result-empty", "No tasks run yet.");
+            const empty = make("div", "util-result-empty", "Results will appear here as each task finishes.");
             resultsHost.append(empty);
         } else {
             for (const [task, info] of resultEntries) {
@@ -5684,29 +5765,29 @@ function renderUtilitiesDailies(session) {
     }
 }
 
-async function fetchUtilitiesDailiesStatus() {
-    if (!state.session || !state.session.logged_in || state.dailiesPollInFlight) {
-        return;
+function applyDailies(snapshot, started = false) {
+    if (!state.session?.logged_in || !snapshot) return;
+    const wasRunning = state.dailies?.running;
+    state.session.dailies = state.dailies = snapshot;
+    renderUtilitiesDailies(state.session);
+    if (snapshot.running) {
+        ensureDailiesPolling();
+    } else {
+        stopDailiesPolling();
+        if (wasRunning || started) {
+            if (snapshot.status === "stopped") refreshCareer();
+            else refreshSession().catch(() => markDisconnected());
+        }
     }
+}
+
+async function fetchUtilitiesDailiesStatus() {
+    if (!state.session?.logged_in || state.dailiesPollInFlight || state.dailiesPending) return;
+    const previous = state.dailies;
     state.dailiesPollInFlight = true;
     try {
         const res = await api("/api/utilities/dailies", "GET", null, 6000);
-        if (res && res.dailies) {
-            const wasRunning = Boolean(state.dailies && state.dailies.running);
-            state.dailies = res.dailies;
-            if (res.dailies.config) {
-                state.dailiesConfig = res.dailies.config;
-            }
-            renderUtilitiesDailies(state.session);
-            if (res.dailies.running) {
-                ensureDailiesPolling();
-            } else {
-                stopDailiesPolling();
-                if (wasRunning) {
-                    refreshSession().catch(() => {});
-                }
-            }
-        }
+        if (previous === state.dailies && !state.dailiesPending) applyDailies(res.dailies);
     } catch (_e) {
         if (state.dailies?.running) {
             $("utilities-status-badge").textContent = "RECONNECTING";
@@ -5738,15 +5819,23 @@ async function saveDailiesConfigPatch(patch) {
     const cfg = Object.assign(readDailiesConfigForm(), patch || {});
     state.dailiesConfig = cfg;
     renderUtilitiesDailies(state.session);
-    try {
-        const res = await api("/api/utilities/dailies/config", "POST", { config: cfg });
-        if (res && res.dailies_config) {
-            state.dailiesConfig = res.dailies_config;
-            renderUtilitiesDailies(state.session);
+    const save = (state.dailiesSave || Promise.resolve()).then(async () => {
+        if (cfg !== state.dailiesConfig) return;
+        try {
+            const res = await api("/api/utilities/dailies/config", "POST", { config: cfg });
+            if (cfg === state.dailiesConfig && res.dailies_config) {
+                state.dailiesConfig = res.dailies_config;
+                renderUtilitiesDailies(state.session);
+            }
+        } catch (error) {
+            if (cfg === state.dailiesConfig) {
+                setBanner("util-dailies-error", `Config save failed: ${error.message}`, "error");
+            }
         }
-    } catch (error) {
-        setBanner("util-dailies-error", `Config save failed: ${error.message}`, "error");
-    }
+    });
+    state.dailiesSave = save;
+    await save;
+    if (state.dailiesSave === save) state.dailiesSave = null;
 }
 
 function selectedDailyTasksFromUi() {
@@ -5761,25 +5850,36 @@ function selectedDailyTasksFromUi() {
 }
 
 async function triggerDailiesRun() {
+    if (state.dailiesPending || state.dailies?.running || state.careerStarting || state.careerStopping || state.careerRefreshing ||
+        !state.session?.logged_in || state.session.runner?.running) return;
     const tasks = selectedDailyTasksFromUi();
     if (tasks.length === 0) {
         setBanner("util-dailies-error", "Select at least one daily task.", "error");
         return;
     }
     const cfg = readDailiesConfigForm();
-    state.dailiesConfig = cfg;
     setBanner("util-dailies-error", "", "");
+    await sendDailiesCommand("run", { tasks, config: cfg });
+}
+
+async function sendDailiesCommand(command, payload) {
+    if (state.dailiesPending) return;
+    state.dailiesPending = true;
+    renderUtilitiesDailies(state.session);
     try {
-        const res = await api("/api/utilities/dailies/run", "POST", { tasks, config: cfg });
-        if (res && res.dailies) {
-            state.dailies = res.dailies;
-            renderUtilitiesDailies(state.session);
-            if (res.dailies.running) {
-                ensureDailiesPolling();
-            }
+        if (command === "run" && state.dailiesSave) await state.dailiesSave;
+        if (!state.session?.logged_in) {
+            state.dailiesPending = false;
+            return;
         }
+        const res = await api(`/api/utilities/dailies/${command}`, "POST", payload);
+        state.dailiesPending = false;
+        applyDailies(res.dailies, command === "run");
     } catch (error) {
+        state.dailiesPending = false;
+        renderUtilitiesDailies(state.session);
         setBanner("util-dailies-error", error.message, "error");
+        fetchUtilitiesDailiesStatus();
     }
 }
 
@@ -5791,7 +5891,7 @@ function addLegendIcon(button, name) {
     button.prepend(icon);
 }
 
-function bindDailyPicker() {
+function bindUtilitiesPicker() {
     const dialog = $("daily-picker");
     const search = $("daily-search");
     const list = $("daily-options");
@@ -5806,7 +5906,7 @@ function bindDailyPicker() {
         const below = bottom - rect.bottom;
         const above = rect.top - top;
         const up = below < 240 && above > below;
-        dialog.style.width = Math.max(search.hidden ? 180 : 196, rect.width) + "px";
+        dialog.style.width = Math.max(search.hidden ? 168 : 226, rect.width) + "px";
         dialog.style.left = Math.max(8, Math.min(rect.left, innerWidth - dialog.offsetWidth - 8)) + "px";
         dialog.style.maxHeight = Math.max(0, (up ? above : below) - 10) + "px";
         dialog.style.top = (up ? rect.top - dialog.offsetHeight : rect.bottom) + "px";
@@ -5853,8 +5953,9 @@ function bindDailyPicker() {
             else rows[(next + rows.length) % rows.length]?.focus();
         }
     };
-    for (const select of document.querySelectorAll(".daily-task select")) {
+    for (const select of document.querySelectorAll(".daily-task select, #veterans select")) {
         const trigger = make("button", "line-select");
+        const label = select.getAttribute("aria-label") || select.closest("label").firstChild.textContent;
         trigger.type = "button";
         trigger.setAttribute("aria-haspopup", "dialog");
         trigger.setAttribute("aria-controls", dialog.id);
@@ -5869,8 +5970,11 @@ function bindDailyPicker() {
             anchor?.setAttribute("aria-expanded", "false");
             anchor = trigger;
             trigger.setAttribute("aria-expanded", "true");
-            dialog.setAttribute("aria-label", select.getAttribute("aria-label"));
-            search.hidden = select.id !== "util-legend-select";
+            dialog.setAttribute("aria-label", label);
+            search.hidden = !["util-legend-select", "vet-target", "vet-spark"].includes(select.id);
+            const kind = select.id === "vet-spark" ? "spark" : select.id === "vet-target" ? "trainee" : "opponent";
+            search.setAttribute("aria-label","Find " + kind);
+            empty.textContent = "No matching " + kind + "s";
             search.value = "";
             empty.hidden = true;
             list.replaceChildren();
@@ -5881,9 +5985,11 @@ function bindDailyPicker() {
                 row.setAttribute("aria-pressed", String(option.selected));
                 row.append(make("span", "", name));
                 if (select.id === "util-legend-select") addLegendIcon(row, name);
+                if (select.id === "vet-target" && option.value) veteranDesk.addIcon(row, option.value);
                 if (detail) row.append(make("small", "", detail));
                 row.onclick = () => {
                     dialog.close();
+                    trigger.focus({preventScroll:true});
                     if (option.selected) return;
                     select.value = option.value;
                     select.dispatchEvent(new Event("change"));
@@ -5901,7 +6007,8 @@ function bindDailyPicker() {
 }
 
 function bindUtilitiesEvents() {
-    bindDailyPicker();
+    bindUtilitiesPicker();
+    veteranDesk.bind();
     const refreshBtn = $("util-account-refresh-btn");
     if (refreshBtn) {
         refreshBtn.addEventListener("click", async () => {
@@ -5910,15 +6017,15 @@ function bindUtilitiesEvents() {
             refreshBtn.textContent = "Refreshing...";
             setBanner("util-account-feedback", "", "");
             try {
-                const res = await api("/api/account/summary?fresh=1");
-                if (res && res.account && state.session) {
-                    state.session.account = res.account;
+                if (state.utilitiesFolio === "veterans") {
+                    await veteranDesk.load(true);
+                    return;
                 }
-                if (res && res.summary && state.session) {
-                    state.session.account_summary = res.summary;
+                if (await refreshCareer()) {
+                    setBanner("util-account-feedback", "Account state refreshed.", "ok");
+                } else {
+                    setBanner("util-account-feedback", "Account wasn’t refreshed. Try again when idle.", "error");
                 }
-                if (state.session) applySession(state.session);
-                setBanner("util-account-feedback", "Account state refreshed.", "ok");
             } catch (error) {
                 setBanner("util-account-feedback", `Refresh failed: ${error.message}`, "error");
             } finally {
@@ -5952,17 +6059,6 @@ function bindUtilitiesEvents() {
     }
     const stopBtn = $("util-dailies-stop-btn");
     if (stopBtn) {
-        stopBtn.addEventListener("click", async () => {
-            stopBtn.disabled = true;
-            try {
-                const res = await api("/api/utilities/dailies/stop", "POST", {});
-                if (res && res.dailies) {
-                    state.dailies = res.dailies;
-                    renderUtilitiesDailies(state.session);
-                }
-            } catch (error) {
-                setBanner("util-dailies-error", error.message, "error");
-            }
-        });
+        stopBtn.addEventListener("click", () => sendDailiesCommand("stop", {}));
     }
 }

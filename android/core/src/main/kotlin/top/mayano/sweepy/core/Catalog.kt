@@ -214,7 +214,9 @@ class Catalog(assets: AssetSource) {
         val tpInfo = JsonCodec.asMap(data["tp_info"]) ?: emptyMap()
         val items = data["item_list"] ?: data["user_item_array"]
         var careerSrc = JsonCodec.asMap(data["single_mode_chara_light"] ?: data["single_mode_chara"])
+        val careerId = JsonCodec.asLong(careerSrc?.get("single_mode_chara_id"))
         var gmPreview: LinkedHashMap<String, Any?>? = null
+        var hasRaceHistory = false
         val wireRaceHistory = mutableListOf<LinkedHashMap<String, Int>>()
         if (careerData != null) {
             var inner: Map<String, Any?> = StateStripper.unwrapData(careerData)
@@ -227,7 +229,11 @@ class Catalog(assets: AssetSource) {
                     }
                 }
             }
-            JsonCodec.asMap(inner["chara_info"])?.let { careerSrc = it }
+            JsonCodec.asMap(inner["chara_info"])?.let { details ->
+                val detailId = JsonCodec.asLong(details["single_mode_chara_id"])
+                careerSrc = if (detailId == 0L || detailId == careerId) careerSrc.orEmpty() + details else details
+            }
+            hasRaceHistory = inner["race_history"] is List<*>
             for (item in JsonCodec.asList(inner["race_history"]) ?: emptyList()) {
                 val row = JsonCodec.asMap(item) ?: continue
                 val tR = JsonCodec.asInt(row["turn"], 0)
@@ -299,7 +305,7 @@ class Catalog(assets: AssetSource) {
             val scenId = JsonCodec.asInt(careerSrc["scenario_id"], 0)
             linkedMapOf<String, Any?>(
                 "active" to true,
-                "single_mode_chara_id" to JsonCodec.asLong(careerSrc["single_mode_chara_id"], 0L),
+                "single_mode_chara_id" to (JsonCodec.asLong(careerSrc["single_mode_chara_id"]).takeIf { it > 0 } ?: careerId),
                 "card_id" to cid,
                 "chara_id" to charaId,
                 "name" to charaName(cid),
@@ -308,6 +314,15 @@ class Catalog(assets: AssetSource) {
                 "scenario_id" to scenId,
                 "scenario_label" to if (scenId > 0) scenarioLabel(scenId) else "",
             ).apply {
+                val stats = linkedMapOf<String, Int>()
+                for ((name, key) in listOf(
+                    "hp" to "vital", "max_hp" to "max_vital", "mood" to "motivation",
+                    "speed" to "speed", "stamina" to "stamina", "power" to "power",
+                    "guts" to "guts", "wit" to "wiz", "sp" to "skill_point", "fans" to "fans",
+                )) {
+                    careerSrc[key]?.let { stats[name] = JsonCodec.asInt(it) }
+                }
+                if (stats.isNotEmpty()) put("stats", stats)
                 if (careerSrc["proper_ground_turf"] != null || careerSrc["proper_distance_short"] != null) {
                     put(
                         "aptitudes",
@@ -352,7 +367,7 @@ class Catalog(assets: AssetSource) {
                         put("support_card_ids", supPairs.map { it.second })
                     }
                 }
-                if (wireRaceHistory.isNotEmpty()) {
+                if (hasRaceHistory) {
                     put("race_history", wireRaceHistory)
                 }
                 if (gmPreview != null) {
@@ -373,10 +388,42 @@ class Catalog(assets: AssetSource) {
         )
     }
 
+    fun formatAccountSummary(raw: Map<String, Any?>): Map<String, Any?> {
+        val data = StateStripper.unwrapData(raw)
+        fun section(key: String) = JsonCodec.asMap(data[key]).orEmpty()
+        fun size(key: String) = JsonCodec.asList(data[key]).orEmpty().size
+        val items = JsonCodec.asList(data["item_list"] ?: data["user_item_array"] ?: data["user_item"])
+            .orEmpty().mapNotNull(JsonCodec::asMap).associate { JsonCodec.asInt(it["item_id"]) to JsonCodec.asInt(it["number"]) }
+        fun count(id: Int) = items[id] ?: 0
+        val free = JsonCodec.asInt(section("coin_info")["fcoin"], count(43))
+        val paid = JsonCodec.asInt(section("coin_info")["coin"])
+        fun gauge(key: String, max: Int) = mapOf(
+            "current" to JsonCodec.asInt(section("${key}_info")["current_$key"]),
+            "max" to JsonCodec.asInt(section("${key}_info")["max_$key"], max))
+        return mapOf(
+            "carats_total" to free + paid, "carats_free" to free, "carats_paid" to paid,
+            "tp" to gauge("tp", 100), "rp" to gauge("rp", 5),
+            "monies" to count(59), "support_points" to count(110), "club_points" to count(134),
+            "friend_points" to count(98), "goddess_statues" to count(115), "clocks" to count(95),
+            "toughness_30" to count(32), "carrot_jelly" to count(35), "carrot_jelly_mini" to count(34),
+            "daily_race_tickets" to count(96), "daily_legend_tickets" to count(168), "legend_race_tickets" to count(97),
+            "trainee_tickets" to count(41), "support_tickets" to count(111), "parfaits" to count(116),
+            "shoes" to mapOf("sprint" to count(1), "mile" to count(4), "medium" to count(7), "long" to count(10), "dirt" to count(13)),
+            "counts" to mapOf("veterans" to (JsonCodec.asList(data["trained_chara_array"])?.size ?: size("trained_chara")),
+                "veterans_max" to (section("user_info")["max_trained_chara_num"]
+                    ?: section("common_define")["trained_chara_max_num"] ?: data["trained_chara_max_num"]),
+                "trainees" to size("card_list"),
+                "supports" to size("support_card_list"), "team_class" to section("team_stadium_user")["team_class"],
+                "team_best_point" to section("team_stadium_user")["best_point"],
+                "club_name" to JsonCodec.asMap(section("circle_data")["circle_info"])?.get("name")),
+            "unread_presents" to (section("menu_badge_info")["present_num"] ?: section("menu_badge_info")["no_receive_present_num"])
+        )
+    }
+
     fun formatVeterans(rawData: Map<String, Any?>?): List<LinkedHashMap<String, Any?>> {
         if (rawData == null) return emptyList()
         val data = StateStripper.unwrapData(rawData)
-        val rawVets = JsonCodec.asList(data["trained_chara_array"]) ?: return emptyList()
+        val rawVets = JsonCodec.asList(data["trained_chara_array"] ?: data["trained_chara"]) ?: return emptyList()
         val out = mutableListOf<LinkedHashMap<String, Any?>>()
         for (item in rawVets) {
             val tc = JsonCodec.asMap(item) ?: continue

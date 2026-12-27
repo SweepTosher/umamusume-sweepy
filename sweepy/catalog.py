@@ -242,7 +242,9 @@ class Catalog:
         items = data.get("item_list") or data.get("user_item_array") or []
 
         career_src = data.get("single_mode_chara_light") or data.get("single_mode_chara")
+        career_id = career_src.get("single_mode_chara_id") if isinstance(career_src, dict) else None
         gm_preview: dict[str, Any] | None = None
+        raw_rh = None
         wire_race_history: list[dict[str, int]] = []
         if isinstance(career_data, dict):
             inner = unwrap_data(career_data)
@@ -253,7 +255,12 @@ class Catalog:
                         inner = wrapped
                         break
             if isinstance(inner.get("chara_info"), dict):
-                career_src = inner["chara_info"]
+                details = inner["chara_info"]
+                detail_id = details.get("single_mode_chara_id")
+                if isinstance(career_src, dict) and (not detail_id or detail_id == career_id):
+                    career_src = {**career_src, **details}
+                else:
+                    career_src = details
             raw_rh = inner.get("race_history")
             if isinstance(raw_rh, list):
                 for row in raw_rh:
@@ -310,7 +317,7 @@ class Catalog:
             scen_id = int(career_src.get("scenario_id") or 0)
             career_out = {
                 "active": True,
-                "single_mode_chara_id": int(career_src.get("single_mode_chara_id") or 0),
+                "single_mode_chara_id": int(career_src.get("single_mode_chara_id") or career_id or 0),
                 "card_id": cid,
                 "chara_id": chara_id,
                 "name": self.chara_name(cid),
@@ -319,6 +326,16 @@ class Catalog:
                 "scenario_id": scen_id,
                 "scenario_label": scenario_label(scen_id) if scen_id > 0 else "",
             }
+            stats = {
+                name: _as_int(career_src[key], 0)
+                for name, key in (
+                    ("hp", "vital"), ("max_hp", "max_vital"), ("mood", "motivation"),
+                    ("speed", "speed"), ("stamina", "stamina"), ("power", "power"),
+                    ("guts", "guts"), ("wit", "wiz"), ("sp", "skill_point"), ("fans", "fans"),
+                ) if career_src.get(key) is not None
+            }
+            if stats:
+                career_out["stats"] = stats
             if career_src.get("proper_ground_turf") is not None or career_src.get("proper_distance_short") is not None:
                 career_out["aptitudes"] = {
                     "ground": [
@@ -354,7 +371,7 @@ class Catalog:
                 sup_pairs.sort(key=lambda item: item[0])
                 if sup_pairs:
                     career_out["support_card_ids"] = [scid for _, scid in sup_pairs]
-            if wire_race_history:
+            if isinstance(raw_rh, list):
                 career_out["race_history"] = wire_race_history
             if gm_preview is not None:
                 career_out["gm"] = gm_preview

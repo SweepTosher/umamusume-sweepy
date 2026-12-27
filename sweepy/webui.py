@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import errno
 import json
 import mimetypes
+import secrets
 import os
 from pathlib import Path
 import signal
@@ -37,7 +38,7 @@ from sweepy.config import (
     scenario_label,
     supported_scenario_ids,
 )
-from sweepy.dailies import DAILY_LEGENDS, DailyChoreRunner
+from sweepy.dailies import DAILY_LEGENDS, DailyChoreRunner, read_current_account
 from sweepy.macro_runner import MacroCareerRunner
 from sweepy.qr_svg import render_qr_svg
 from sweepy.stripper import (
@@ -158,12 +159,7 @@ class SweepyAppState:
         )
         self.public_dir = resolved_public
         self.catalog = Catalog(self.public_dir)
-        self.runner = MacroCareerRunner(
-            account_salt=self.config.account_salt(),
-            runtime_dir=self.config.runtime_dir,
-        )
-        self.runner.set_burn_clocks(self.config.load_settings()["burn_clocks"])
-        self.dailies = DailyChoreRunner()
+        self._reset_runners()
 
         self._provider_factory = provider_factory
         self._bootstrap_fn = bootstrap_fn
@@ -173,6 +169,7 @@ class SweepyAppState:
         self._auth_lock = threading.RLock()
         self._provider: Any = None
         self._client: Any = None
+        self._roster_session = secrets.token_hex(16)
         self._raw_account_data: dict[str, Any] | None = None
         self._dashboard: dict[str, Any] | None = None
         self._last_qr_url: str = ""
@@ -181,6 +178,14 @@ class SweepyAppState:
         self._brain_probe_at: float = 0.0
         self._synced_finished_data_id: int | None = None
         self._device_state: dict[str, Any] | None = self._take_legacy_device_state()
+
+    def _reset_runners(self) -> None:
+        self.runner = MacroCareerRunner(
+            account_salt=self.config.account_salt(),
+            runtime_dir=self.config.runtime_dir,
+        )
+        self.runner.set_burn_clocks(self.config.load_settings()["burn_clocks"])
+        self.dailies = DailyChoreRunner()
 
     def _take_legacy_device_state(self) -> dict[str, Any] | None:
         path = self.config.device_file
@@ -263,6 +268,7 @@ class SweepyAppState:
             with self._lock:
                 old_client = self._client
                 self._client = client
+                self._roster_session = secrets.token_hex(16)
                 self._raw_account_data = raw_data
                 self._dashboard = dashboard
                 if isinstance(device_state, dict):
@@ -277,36 +283,52 @@ class SweepyAppState:
             return out
 
     def _sync_runner_settlement(self) -> None:
-        latest, marker = self.runner.latest_account_snapshot()
+        runner = self.runner
+        latest, marker = runner.latest_account_snapshot()
         if latest is None:
             return
         with self._lock:
-            if self._synced_finished_data_id == marker:
+            if runner is not self.runner or self._synced_finished_data_id == marker:
                 return
             self._synced_finished_data_id = marker
-            if (
-                isinstance(self._raw_account_data, dict)
-                and self._raw_account_data.get("trained_chara_array")
-                and not latest.get("trained_chara_array")
-            ):
-                merged = dict(latest)
-                merged["trained_chara_array"] = self._raw_account_data["trained_chara_array"]
-                latest = merged
-            prev_dash = self._dashboard if isinstance(self._dashboard, dict) else None
-            self._raw_account_data = latest
-            next_dash = self.catalog.format_account_status(latest)
-            if isinstance(prev_dash, dict) and isinstance(next_dash, dict):
-                prev_car = prev_dash.get("career")
-                next_car = next_dash.get("career")
-                if (
-                    isinstance(prev_car, dict)
-                    and isinstance(next_car, dict)
-                    and str(prev_car.get("card_id") or "") == str(next_car.get("card_id") or "")
-                ):
-                    for keep_k in ("aptitudes", "mandatory_turns", "race_history", "support_card_ids", "gm"):
-                        if prev_car.get(keep_k) and not next_car.get(keep_k):
-                            next_car[keep_k] = prev_car[keep_k]
-            self._dashboard = next_dash
+            self._apply_account_snapshot(latest)
+
+    def _apply_account_snapshot(self, data: dict[str, Any], career_data: dict[str, Any] | None = None) -> None:
+        if "trained_chara_array" not in data and "trained_chara" not in data:
+            cached = self._raw_account_data or {}
+            roster = cached.get("trained_chara_array", cached.get("trained_chara"))
+            if isinstance(roster, list):
+                data = {**data, "trained_chara_array": roster}
+        prev = (self._dashboard or {}).get("career")
+        dashboard = self.catalog.format_account_status(data, career_data=career_data)
+        career = dashboard.get("career")
+        if (prev and career and prev.get("single_mode_chara_id")
+                and prev["single_mode_chara_id"] == career.get("single_mode_chara_id")):
+            keys = ["aptitudes", "mandatory_turns", "race_history", "support_card_ids"]
+            if prev.get("turn") == career.get("turn"):
+                keys.append("gm")
+                if "stats" in prev:
+                    career["stats"] = {**prev["stats"], **career.get("stats", {})}
+            for key in keys:
+                if key in prev:
+                    career.setdefault(key, prev[key])
+        self._raw_account_data = data
+        self._dashboard = dashboard
+
+    def _dashboard_runner(self) -> dict[str, Any]:
+        snapshot = self.runner.snapshot()
+        with self._lock:
+            career = (self._dashboard or {}).get("career")
+        if snapshot.get("running"):
+            return snapshot
+        outdated = career and (
+            not career.get("single_mode_chara_id")
+            or career["single_mode_chara_id"] != snapshot.get("single_mode_chara_id")
+            or 0 < int(snapshot.get("turn") or 0) < int(career.get("turn") or 0)
+        )
+        if outdated or (not career and snapshot.get("stopped")):
+            return {"running": False, "finished": False, "status": "idle", "turn": 0, "history": []}
+        return snapshot
 
     def _account_view(self, runner_snapshot: dict[str, Any]) -> dict[str, Any] | None:
         with self._lock:
@@ -318,13 +340,16 @@ class SweepyAppState:
             if isinstance(career, dict):
                 updated_career = dict(career)
                 live_turn = int(runner_snapshot.get("turn") or 0)
+                newer = runner_snapshot.get("running") or live_turn > int(career.get("turn") or 0)
                 if live_turn > int(updated_career.get("turn") or 0):
                     updated_career["turn"] = live_turn
+                    updated_career.pop("stats", None)
+                    updated_career.pop("gm", None)
                 live_apts = runner_snapshot.get("aptitudes")
-                if isinstance(live_apts, dict):
+                if isinstance(live_apts, dict) and (newer or "aptitudes" not in career):
                     updated_career["aptitudes"] = dict(live_apts)
                 live_rh = runner_snapshot.get("race_history")
-                if isinstance(live_rh, list) and live_rh:
+                if live_turn > 0 and isinstance(live_rh, list) and (newer or "race_history" not in career):
                     updated_career["race_history"] = [dict(r) for r in live_rh]
                 live_sups = runner_snapshot.get("support_card_ids")
                 if isinstance(live_sups, list) and live_sups:
@@ -370,26 +395,26 @@ class SweepyAppState:
             self._brain_online = True
             self._brain_health = health
 
-    def _refresh_account(self, *, force: bool = False) -> None:
+    def _refresh_account(self, *, force: bool = False) -> bool:
         if not force:
-            return
+            return False
         with self._lock:
-            if self._client is None or self._dashboard is None or self.runner.running:
-                return
+            if self._client is None or self._dashboard is None or self.runner.running or self.dailies.running:
+                return False
         if not self._auth_lock.acquire(blocking=False):
-            return
+            return False
         try:
             with self._lock:
                 client = self._client
-                if client is None or self.runner.running:
-                    return
+                if client is None or self.runner.running or self.dailies.running:
+                    return False
             try:
-                raw = client.login(read_info=True)
+                raw = read_current_account(client)
             except Exception:
-                return
+                return False
             data = unwrap_data(raw)
             if not data:
-                return
+                return False
             career_res: dict[str, Any] | None = None
             light = data.get("single_mode_chara_light") or data.get("single_mode_chara")
             active_scen = int(light.get("scenario_id") or 0) if isinstance(light, dict) else 0
@@ -398,19 +423,18 @@ class SweepyAppState:
                     career_res = client.load_career(scenario_id=active_scen)
                 except Exception:
                     career_res = None
-            dashboard = self.catalog.format_account_status(data, career_data=career_res)
             with self._lock:
-                self._raw_account_data = data
-                self._dashboard = dashboard
+                self._apply_account_snapshot(data, career_res)
+            return True
         finally:
             self._auth_lock.release()
 
     def session_payload(self, *, refresh: bool = False) -> dict[str, Any]:
         self._sync_runner_settlement()
-        self._refresh_account(force=refresh)
+        refreshed = self._refresh_account(force=refresh)
         settings = self.config.load_settings()
         self._refresh_brain_status(settings)
-        runner_snapshot = self.runner.snapshot()
+        runner_snapshot = self._dashboard_runner()
         with self._lock:
             logged_in = self._client is not None and self._dashboard is not None
             brain_online = self._brain_online
@@ -435,6 +459,7 @@ class SweepyAppState:
         key_seed, key_rotated = self.config.consume_api_key_seed_info()
         base: dict[str, Any] = {
             "ok": True,
+            "account_refreshed": refreshed,
             "logged_in": logged_in,
             "password_auth": True,
             "brain": {
@@ -686,6 +711,9 @@ class SweepyAppState:
                 self._provider = None
                 self._raw_account_data = None
                 self._dashboard = None
+                self._synced_finished_data_id = None
+                if forget_credentials:
+                    self._reset_runners()
                 self._last_qr_url = ""
             if client is not None:
                 client.close()
@@ -693,8 +721,8 @@ class SweepyAppState:
                 provider.close()
             if forget_credentials:
                 self._forget_saved_token()
-            self.runner.clear_account_data()
-            self._synced_finished_data_id = None
+            else:
+                self.runner.clear_account_data()
 
     def logout(self) -> dict[str, Any]:
         self._teardown(forget_credentials=True)
@@ -821,15 +849,15 @@ class SweepyAppState:
         }
 
     def _probe_active_career(self, client: Any) -> tuple[dict[str, Any], int]:
-        raw = unwrap_data(client.login(read_info=False))
+        raw = unwrap_data(read_current_account(client))
         if not raw:
             raise RuntimeError("Account probe returned no data")
         active_light = raw.get("single_mode_chara_light") or raw.get("single_mode_chara")
         if not (isinstance(active_light, dict) and int(active_light.get("single_mode_chara_id") or 0) > 0):
             raise RuntimeError("no active career (start one in-game)")
-        active_scen = int(active_light.get("scenario_id") or 3)
+        active_scen = int(active_light.get("scenario_id") or 0)
         if not is_scenario_supported(active_scen):
-            raise RuntimeError(f"Career scenario {active_scen} is not supported.")
+            raise RuntimeError(f"Career scenario {active_scen} is not supported (only Grand Masters is supported).")
         return raw, active_scen
 
     def start_career_run(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -904,8 +932,10 @@ class SweepyAppState:
             if not is_model_unlocked(active_scen, req_mode):
                 raise ModeSealedError(f"{model_label(req_mode)} is sealed for {scenario_label(active_scen)}")
 
-            if raw_account is not None and raw_account.get("trained_chara_array") and not probe_data.get("trained_chara_array"):
-                probe_data = {**probe_data, "trained_chara_array": raw_account["trained_chara_array"]}
+            if raw_account and "trained_chara_array" not in probe_data and "trained_chara" not in probe_data:
+                roster = raw_account.get("trained_chara_array", raw_account.get("trained_chara"))
+                if isinstance(roster, list):
+                    probe_data = {**probe_data, "trained_chara_array": roster}
             raw_account = probe_data
 
             burn_clocks = bool(body.get("burn_clocks", settings["burn_clocks"]))
@@ -949,6 +979,8 @@ class SweepyAppState:
             brain = self._brain_factory(settings["api_url"], settings["api_key"])
             brain.on_key_refresh = self._save_rotated_key
             apply_turn_delay(client, settings["turn_delay"])
+            with self._lock:
+                self._apply_account_snapshot(raw_account)
             self.runner.start(
                 client,
                 brain,
@@ -959,10 +991,7 @@ class SweepyAppState:
                 mode=req_mode,
                 account_data=raw_account,
             )
-            return {
-                "ok": True,
-                "runner": self.runner.snapshot(),
-            }
+            return self.runner_status()
 
     def _save_rotated_key(self, api_key: str) -> None:
         try:
@@ -972,7 +1001,7 @@ class SweepyAppState:
 
     def runner_status(self) -> dict[str, Any]:
         self._sync_runner_settlement()
-        snapshot = self.runner.snapshot()
+        snapshot = self._dashboard_runner()
         return {
             "ok": True,
             "runner": snapshot,
@@ -992,39 +1021,46 @@ class SweepyAppState:
 
     def stop_runner(self) -> dict[str, Any]:
         self.runner.stop()
-        return {
-            "ok": True,
-            "runner": self.runner.snapshot(),
-        }
+        return self.runner_status()
 
-    def _merge_refreshed_account(self, raw_data: dict[str, Any]) -> dict[str, Any]:
+    def _merge_refreshed_account(self, raw_data: dict[str, Any], *, source: Any = None) -> dict[str, Any]:
         latest = unwrap_data(raw_data)
+        if not latest:
+            raise ValueError("Account refresh returned no data")
         with self._lock:
-            prev = self._raw_account_data if isinstance(self._raw_account_data, dict) else {}
-            merged = dict(prev)
+            if source is not None and source is not self._client:
+                raise ValueError("Account changed during refresh")
+            merged = dict(self._raw_account_data or {})
+            merged.pop("single_mode_chara_light", None)
+            merged.pop("single_mode_chara", None)
+            if "trained_chara_array" in latest or "trained_chara" in latest:
+                merged.pop("trained_chara_array", None)
+                merged.pop("trained_chara", None)
             merged.update(latest)
-            if prev.get("trained_chara_array") and not latest.get("trained_chara_array") and not latest.get("trained_chara"):
-                merged["trained_chara_array"] = prev["trained_chara_array"]
-            self._raw_account_data = merged
-            self._dashboard = self.catalog.format_account_status(merged)
+            self._apply_account_snapshot(merged)
             return merged
 
+    def _utility_account(self, refresh: bool) -> dict[str, Any]:
+        acquired = refresh and self._auth_lock.acquire(blocking=False)
+        try:
+            with self._lock:
+                client = self._client
+                raw = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
+            if client is None:
+                raise ValueError("Not logged in")
+            if acquired and not self.runner.running and not self.dailies.running:
+                raw = self._merge_refreshed_account(read_current_account(client), source=client)
+            if raw is None:
+                raise ValueError("No account data loaded")
+            return raw
+        finally:
+            if acquired:
+                self._auth_lock.release()
+
     def account_summary(self, *, refresh: bool = False) -> dict[str, Any]:
-        with self._lock:
-            client = self._client
-            raw_acc = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
-        if client is None:
-            raise ValueError("Not logged in")
-        if refresh and not self.runner.running and not self.dailies.running:
-            fresh = client.login(read_info=False)
-            if isinstance(fresh, dict):
-                raw_acc = self._merge_refreshed_account(fresh)
-        if raw_acc is None:
-            raise ValueError("No account data loaded")
-        dashboard = self.catalog.format_account_status(raw_acc)
+        raw_acc = self._utility_account(refresh)
+        dashboard = self._account_view(self._dashboard_runner()) or self.catalog.format_account_status(raw_acc)
         summary = self.catalog.format_account_summary(raw_acc)
-        with self._lock:
-            self._dashboard = dashboard
         vets = self.catalog.format_veterans(raw_acc)
         return {
             "ok": True,
@@ -1034,17 +1070,7 @@ class SweepyAppState:
         }
 
     def collection_export(self, *, refresh: bool = False) -> dict[str, Any]:
-        with self._lock:
-            client = self._client
-            raw_acc = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
-        if client is None:
-            raise ValueError("Not logged in")
-        if refresh and not self.runner.running and not self.dailies.running:
-            fresh = client.login(read_info=False)
-            if isinstance(fresh, dict):
-                raw_acc = self._merge_refreshed_account(fresh)
-        if raw_acc is None:
-            raise ValueError("No account data loaded")
+        raw_acc = self._utility_account(refresh)
         payload = build_collection_export(raw_acc)
         return {
             "ok": True,
@@ -1057,7 +1083,80 @@ class SweepyAppState:
             },
         }
 
-    def veterans_export(self, *, refresh: bool = False) -> dict[str, Any]:
+    def veteran_roster(self, *, refresh: bool = False) -> dict[str, Any]:
+        with self._auth_lock:
+            raw = self._veterans_account(refresh)
+            return self._roster_payload(raw)
+
+    def _roster_payload(self, raw: dict[str, Any]) -> dict[str, Any]:
+        protected = {}
+        for key, reason in (("team_data_array", "Team"), ("trained_chara_favorite_array", "Favorite")):
+            for entry in raw.get(key) or []:
+                protected[entry.get("trained_chara_id")] = reason
+        for tid in raw.get("room_match_entry_chara_id_array") or []:
+            protected[tid] = "Room match"
+        fields = ("card_id", "factor_id_array", "factor_info_array", "win_saddle_id_array", "position_id")
+        own = (*fields, "trained_chara_id", "rank_score", "scenario_id", "is_locked", "create_time",
+              "rank", "wins", "rarity", "fans", "support_card_list")
+        rows = []
+        for vet in raw.get("trained_chara_array", raw.get("trained_chara")) or []:
+            if not isinstance(vet, dict) or not vet.get("trained_chara_id"):
+                continue
+            row = {k: vet[k] for k in own if k in vet}
+            reason = protected.get(vet["trained_chara_id"])
+            if vet.get("is_locked") != 0:
+                reason = "Locked"
+            elif vet.get("use_type") != 0 or vet.get("is_saved") != 1:
+                reason = "Unavailable"
+            row["protected"] = reason
+            row["parents"] = [
+                {k: parent[k] for k in fields if k in parent}
+                for parent in vet.get("succession_chara_array") or []
+                if isinstance(parent, dict) and str(parent.get("position_id")) in ("10", "20")
+            ]
+            rows.append(row)
+        return {"ok": True, "veterans": rows, "roster_session": self._roster_session}
+
+    def transfer_veterans(self, body: dict[str, Any]) -> dict[str, Any]:
+        requested = body.get("veterans")
+        if body.get("confirmed") is not True or not isinstance(requested, list) or not requested:
+            raise ValueError("Select and confirm veterans first")
+        with self._auth_lock:
+            if not self._client or body.get("roster_session") != self._roster_session:
+                raise ValueError("Account changed. Refresh your roster.")
+            if self.runner.running or self.dailies.running:
+                raise ValueError("Wait for the active run to finish")
+            before = self._roster_payload(self._veterans_account(True))
+            current = {v["trained_chara_id"]: v for v in before["veterans"]}
+            ids = []
+            for item in requested:
+                tid = item.get("trained_chara_id") if isinstance(item, dict) else None
+                if type(tid) is not int or tid <= 0 or tid in ids or tid not in current:
+                    raise ValueError("Selection changed. Refresh your roster.")
+                v = current[tid]
+                if v["protected"] or any(v.get(k) != item.get(k) for k in ("card_id", "rank_score", "create_time")):
+                    raise ValueError("A selected veteran is protected or changed. Refresh your roster.")
+                ids.append(tid)
+            failure = None
+            try:
+                self._client.call("trained_chara/remove", {"trained_chara_id_array": ids},
+                                  retry_208=0, retry_205=0, transport_retries=0, _ticket_refresh_budget=0,
+                                  _app_version_retry_budget=0, _resource_version_retry_budget=0, _transient_rc_budget=0)
+            except Exception as exc:
+                failure = exc
+            try:
+                after = self._roster_payload(self._veterans_account(True))
+            except Exception as exc:
+                raise ValueError("Transfer status unknown. Refresh your roster before trying again.") from exc
+            remaining = {v["trained_chara_id"] for v in after["veterans"]}
+            if current.keys() - set(ids) - remaining:
+                raise ValueError("Transfer status unknown. Refresh your roster before trying again.")
+            after["transferred"] = [tid for tid in ids if tid not in remaining]
+            if failure is not None and not after["transferred"]:
+                raise ValueError("Transfer failed. All selected veterans are still on your roster.") from failure
+            return after
+
+    def _veterans_account(self, refresh: bool) -> dict[str, Any]:
         with self._lock:
             client = self._client
             raw_acc = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
@@ -1066,21 +1165,31 @@ class SweepyAppState:
         if refresh and not self.runner.running and not self.dailies.running:
             res = client.load_trained_charas()
             inner = unwrap_data(res)
-            if inner:
-                with self._lock:
-                    merged = dict(self._raw_account_data or {})
-                    if isinstance(inner.get("trained_chara_array"), list):
-                        merged["trained_chara_array"] = inner["trained_chara_array"]
-                    elif isinstance(inner.get("trained_chara"), list):
-                        merged["trained_chara_array"] = inner["trained_chara"]
-                    if isinstance(inner.get("trained_chara_favorite_array"), list):
-                        merged["trained_chara_favorite_array"] = inner["trained_chara_favorite_array"]
-                    self._raw_account_data = merged
-                    self._dashboard = self.catalog.format_account_status(merged)
-                    raw_acc = merged
+            updated = inner.get("trained_chara_array", inner.get("trained_chara"))
+            if not isinstance(updated, list):
+                raise ValueError("Could not verify roster")
+            ids = {row.get("trained_chara_id") for row in updated if isinstance(row, dict)}
+            if len(ids) != len(updated) or any(type(tid) is not int or tid <= 0 for tid in ids):
+                raise ValueError("Could not verify roster")
+            with self._lock:
+                if client is not self._client:
+                    raise ValueError("Account changed during refresh")
+                merged = dict(self._raw_account_data or {})
+                merged["trained_chara_array"] = updated
+                if "trained_chara" in merged:
+                    merged["trained_chara"] = updated
+                for key in ("team_data_array", "trained_chara_favorite_array", "room_match_entry_chara_id_array"):
+                    if isinstance(inner.get(key), list):
+                        merged[key] = inner[key]
+                self._raw_account_data = merged
+                raw_acc = merged
         if raw_acc is None:
             raise ValueError("No account data loaded")
-        payload = build_veterans_export(raw_acc)
+        return unwrap_data(raw_acc)
+
+    def veterans_export(self, *, refresh: bool = False) -> dict[str, Any]:
+        with self._auth_lock:
+            payload = build_veterans_export(self._veterans_account(refresh))
         return {
             "ok": True,
             "json": payload,
@@ -1133,7 +1242,7 @@ class SweepyAppState:
                 tasks=tasks if tasks is not None else "all",
                 config=cfg,
                 raw_account=raw_acc,
-                on_account_refresh=self._merge_refreshed_account,
+                on_account_refresh=lambda data: self._merge_refreshed_account(data, source=client),
             )
             return {"ok": True, "dailies": snap, "dailies_config": cfg}
 
@@ -1268,6 +1377,9 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
             if path == "/styles.css":
                 self._send_file(app_state.public_dir / "styles.css")
                 return
+            if path in ("/veterans.js", "/uql.js", "/data/lineage.json"):
+                self._send_file(app_state.public_dir / path[1:])
+                return
             if path == "/app.js":
                 self._send_file(app_state.public_dir / "app.js")
                 return
@@ -1331,6 +1443,10 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                         )
                         return
                     self._send_json(200, export)
+                    return
+                if path == "/api/utilities/veterans":
+                    fresh = parse_qs(target.query).get("fresh") == ["1"]
+                    self._send_json(200, app_state.veteran_roster(refresh=fresh))
                     return
                 if path == "/api/account/summary":
                     fresh = parse_qs(target.query).get("fresh") == ["1"]
@@ -1438,6 +1554,9 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                     return
                 if path == "/api/career/runner/stop":
                     self._send_json(200, app_state.stop_runner())
+                    return
+                if path == "/api/utilities/veterans/transfer":
+                    self._send_json(200, app_state.transfer_veterans(body))
                     return
                 if path == "/api/utilities/dailies/config":
                     self._send_json(200, app_state.set_dailies_config(body))

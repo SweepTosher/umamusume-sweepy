@@ -1,0 +1,481 @@
+function createVeteranUql(db, roster) {
+    const norm = s => String(s).toLowerCase().replaceAll("_"," ").replace(/\s+/g," ").trim();
+    const fail = message => { throw new Error(message); };
+    const ranks = "G G+ F F+ E E+ D D+ C C+ B B+ A A+ S S+ SS SS+".split(" ");
+    for (const grade of ["UG","UF","UE","UD","UC","UB","UA","US"]) {
+        for (let i=0;i<10;i++) ranks.push(grade+(i || ""));
+    }
+    const scenarios = ["URA Finale","Unity Cup","Grand Live","Trackblazer","Grand Masters"];
+    const factors = new Map();
+    const characters = new Map();
+    const races = new Map();
+    const supports = new Map();
+    const legacyNames = roster.map(v => v.name + " #" + v.tid);
+    const complex = new Set();
+    function index(map,label,id) {
+        if (!label) return;
+        const key = norm(label);
+        if (!map.has(key)) map.set(key,[]);
+        if (!map.get(key).includes(id)) map.get(key).push(id);
+        if (/[(),+*/;='<>-]|\b(and|or|not|in|like|has|mod|between)\b/i.test(key)) complex.add(key);
+    }
+    for (const [key,[name]] of Object.entries(db.factors)) {
+        index(factors,name,+key);
+        index(factors,name.replace(/\s*[○◎]$/,""),+key);
+    }
+    for (const [alias,id] of Object.entries({wisdom:5,intelligence:5,middle:33,short:31,nige:21,senko:22,sashi:23,oikomi:24})) index(factors,alias,id);
+    for (const [id,name] of Object.entries(db.base)) index(characters,name,+id);
+    for (const [id,name] of Object.entries(db.names)) {
+        const outfit = name.match(/^\[(.+?)\] (.*)/);
+        if (!outfit) continue;
+        index(characters,name,+id);
+        index(characters,outfit[2]+" ["+outfit[1]+"]",+id);
+    }
+    const skins=Object.entries(db.skins || {}).map(([id,skin])=>{
+        const label=db.base[Math.floor(id/100)]+" ["+skin+"]";
+        index(characters,label,+id);
+        return label;
+    });
+    for (const [id,name] of Object.entries(db.g1)) {
+        index(races,name,+id);
+        index(races,name.split(" (")[0],+id);
+        if (name.includes("Japanese Derby")) index(races,"Japanese Derby",+id);
+    }
+    for (const [id,name] of Object.entries(db.supports)) {
+        index(supports,name,+id);
+        index(supports,name.split(" (")[0],+id);
+        index(supports,name.split(" [")[0],+id);
+    }
+    const escape = s => s.replace(/[.*+?^$()|[\]\\]/g,"\\$&");
+    const special = new RegExp("(?<![a-z0-9])(?:"+[...complex,...ranks.filter(x=>x.endsWith("+"))]
+        .sort((a,b)=>b.length-a.length).map(s=>escape(s).replaceAll(" ","\\s+")).join("|")+")(?![a-z0-9])","gi");
+    const colors = {blue:[1],pink:[2],red:[2],green:[3],white:[4,5,6,7],common:[4],race:[5],scenario:[6]};
+    const ops = {
+        "=":(a,b)=>a===b,"==":(a,b)=>a===b,"!=":(a,b)=>a!==b,"<>":(a,b)=>a!==b,
+        ">":(a,b)=>a>b,"<":(a,b)=>a<b,">=":(a,b)=>a>=b,"<=":(a,b)=>a<=b,
+        "+":(a,b)=>a+b,"-":(a,b)=>a-b,"*":(a,b)=>a*b,"/":(a,b)=>Math.trunc(a/b),
+        "%":(a,b)=>a%b,mod:(a,b)=>a%b
+    };
+    const unavailable = Symbol("missing field");
+    const sum = (xs,fn) => xs.reduce((s,x)=>s+fn(x),0);
+    const scoped = name => norm(name)
+        .replace(/^(?:grand ?parent|great parent) ([12])\b/,"gp$1")
+        .replace(/^(?:any )?(?:grand parent|grandparent|great parent)s?\b/,"gp")
+        .replace(/^(left|right) parent (?=.)/,"$1 ");
+    const scopePattern = /^(main parent|main|parent|gp1|gp2|left|right|any gp|gp|grandparents?|great parents?|p1|p2)(?: |$)/;
+    const slots = (r,scope) => {
+        if (!scope) return r.members;
+        if (scope === "main" || scope === "main parent" || scope === "parent") return r.heads;
+        const pos = ["gp1","left"].includes(scope) ? 10 : ["gp2","right"].includes(scope) ? 20 : 0;
+        const members = scope === "p1" ? r.heads.slice(0,1) : scope === "p2" ? r.heads.slice(1,2) :
+            r.members.filter(m=>m.position && (!pos || m.position===pos));
+        if (!members.length) throw unavailable;
+        return members;
+    };
+    function compile(text, target) {
+        const literals = [];
+        const hide = (_,v) => "§"+(literals.push(v)-1)+"§";
+        if (text.includes("§")) fail("Unexpected character");
+        let input = text.trim().replace(/^where\s+/i,"")
+            .replace(/(?<![\p{L}\d])'((?:[^']|'')*)'|"([^"]*)"/gu,(_,a,b)=>hide(_,a?.replaceAll("''","'") ?? b))
+            .replace(/([=,(]\s*)\[((?:[^\[\]]|\[[^\]]*\])*)\]/g,(_,sep,v)=>sep+hide(_,v));
+        if (!input || /^where$/i.test(input)) fail("Expected a condition");
+        if (input.includes('"') || /(^|\s)'/.test(input)) fail("Close the quoted value");
+        input = input.replace(special,s=>hide(s,s)).replace(/;$/,"").trim();
+        if (!input) fail("Expected a condition");
+        const parts = input.split(/(>=|<=|<>|==|!=|[=<>(),+*/%]|(?<![a-z])-|-(?![a-z])|\b(?:and|or|not|between|has|contains|in|does|have|like|ilike|mod)\b)/i)
+            .map(x=>x.trim()).filter(Boolean).map(x=>x.replace(/§(\d+)§/g,(_,i)=>literals[i] ?? ""));
+        let legacy, order, requiresTarget=false, explicitTarget=false;
+        const groups = new Set(), scores=[], tokens=[];
+        let depth=0;
+        for (let k=0;k<parts.length;) {
+            const key = norm(parts[k]);
+            if (!depth && (!k || norm(parts[k-1])==="and") && /^(target|(?:(?:my|your|owned) )?legacy|sort by)$/.test(key)) {
+                if (!["=","=="].includes(parts[k+1]) || !parts[k+2]) fail("Choose a value for "+key);
+                const value=parts[k+2], label=norm(value);
+                if (key==="target") {
+                    if (explicitTarget) fail("Choose one trainee");
+                    explicitTarget=true;
+                    target=characters.get(label)?.[0] || Number(label);
+                    if (!db.base[target] && !db.names[target]) fail("Unknown trainee · "+value);
+                    if (target>9999 && !db.aptitudes[target]) target=Math.floor(target/100);
+                } else if (key==="sort by") {
+                    if (order) fail("Use one sort field");
+                    order=label.replace(/^total /,"").replace("white skills amount","white count");
+                } else {
+                    if (legacy) fail("Choose one legacy");
+                    const matches=roster.filter(v=>[String(v.tid),"#"+v.tid,norm(v.name),norm(v.name+" #"+v.tid)].includes(label));
+                    if (matches.length!==1) fail("Choose a veteran by name and #ID");
+                    legacy=matches[0];
+                }
+                k+=3;
+                if (k<parts.length && norm(parts[k])!=="and") fail("Use AND after "+key);
+                if (k<parts.length) {
+                    if (!parts[k+1]) fail("Expected another condition");
+                    k++;
+                } else if (norm(tokens.at(-1))==="and") tokens.pop();
+                continue;
+            }
+            if (key==="(") depth++;
+            if (key===")") depth--;
+            tokens.push(parts[k++]);
+        }
+        if (depth) fail(depth>0 ? "Missing )" : "Unexpected )");
+        let i=0;
+        const peek=()=>norm(tokens[i] ?? "");
+        const take=key=>peek()===key && (++i>0);
+        const need=key=>take(key) || fail("Expected "+key);
+        const read=()=>tokens[i++] || fail("Expected a value");
+        const comparison=()=>/^(?:[<>]=?|==?|!=|<>)$/.test(peek());
+        const factorIds=name=>{
+            const ids=factors.get(norm(name)) || (/^\d+$/.test(name) && db.factors[name] ? [+name] : null);
+            if (!ids) fail("Unknown spark · "+name);
+            for (const id of ids) groups.add(id);
+            return ids;
+        };
+        function sparkValue(scope,ids) {
+            const levels=row=>slots(row,scope).map(m=>sum(m.sparks,f=>ids.includes(f.group) ? f.stars : 0));
+            const fn=row=>scope ? Math.max(0,...levels(row)) : sum(levels(row),x=>x);
+            fn.levels=scope ? levels : row=>[fn(row)];
+            fn.count=row=>levels(row).filter(Boolean).length;
+            return fn;
+        }
+        function numeric(field) {
+            const raw=scoped(field).replace(/ stars sum$/," stars").replace(/^total /,"");
+            const scope=raw.match(scopePattern)?.[1];
+            const name=raw.replace(scopePattern,"").replace(/^(blue|red|green|pink|white) (?:spark|factor) (count|stars)$/,"$1 $2");
+            if (factors.has(name)) {
+                const ids=factorIds(name);
+                return sparkValue(scope,ids);
+            }
+            const color=name.match(/^(blue|pink|red|green|white|common|scenario|race)(?: white)? (count|stars|skills amount|sparks?|factors?)$/);
+            if (color) {
+                const matches=row=>(scope ? slots(row,scope).flatMap(x=>x.sparks) : row.line)
+                    .filter(f=>colors[color[1]].includes(f.type));
+                if (color[2]==="stars") return row=>sum(matches(row),f=>f.stars);
+                if (/count|amount/.test(color[2])) return row=>matches(row).length;
+                const fn=row=>Math.max(0,...fn.levels(row));
+                fn.levels=row=>matches(row).map(f=>f.stars);
+                return fn;
+            }
+            if (scope && !["main","main parent","parent"].includes(scope) && !["g1","g1 wins"].includes(name)) {
+                fail("Unavailable for this slot · "+field);
+            }
+            switch(name) {
+                case "rating": case "score": case "rank score": return r=>sum(r.heads,v=>v.score);
+                case "rank": return r=>Math.max(...r.heads.map(v=>v.raw.rank ?? NaN));
+                case "rarity":return r=>Math.max(...r.heads.map(v=>v.raw.rarity ?? NaN));
+                case "fans":return r=>sum(r.heads,v=>v.raw.fans ?? NaN);
+                case "wins": case "win count":return r=>sum(r.heads,v=>v.raw.wins ?? NaN);
+                case "g1": case "g1 wins":return r=>sum(slots(r,scope || "main"),m=>m.wins.length);
+                case "affinity": requiresTarget=true; return r=>r.affinity ?? NaN;
+                case "race affinity":return r=>r.raceBonus;
+                case "copies":return r=>Math.max(...r.heads.map(v=>v.copies));
+                case "locked": case "protected":return r=>Number(r.heads.some(v=>v[name]));
+                case "lb": case "limit break": case "limitbreak": case "limit break count":
+                    return r=>Math.max(...r.heads.flatMap(v=>(v.raw.support_card_list || []).map(c=>c.limit_break_count)));
+                case "support card count":return r=>sum(r.heads,v=>v.raw.support_card_list?.length ?? NaN);
+                case "id": case "trained chara id":return r=>r.heads[0].tid;
+                default:fail("Unknown UQL field · "+field);
+            }
+        }
+        function testValue(fn) {
+            if (take("between")) {
+                const lo=arithmetic(); need("and"); const hi=arithmetic();
+                if (fn.predicate || lo.predicate || hi.predicate) fail("Expected a number");
+                return r=>{
+                    const low=lo(r), high=hi(r);
+                    const values=fn.levels ? fn.levels(r) : [fn(r)];
+                    if (!values.length || ![low,high,...values].every(Number.isFinite)) throw unavailable;
+                    return values.some(x=>x>=low && x<=high);
+                };
+            }
+            if (!comparison()) return fn;
+            if (fn.predicate) fail("Unexpected comparison");
+            const operator=read(), op=ops[operator];
+            if (/^\d+x$/i.test(peek())) {
+                if (!fn.count) fail("Use x with a named spark");
+                const n=parseInt(read(),10);
+                return r=>op(fn.count(r),n);
+            }
+            const rhs=arithmetic();
+            if (rhs.predicate) fail("Expected a number");
+            return r=>{
+                const right=rhs(r);
+                if (!Number.isFinite(right)) throw unavailable;
+                if (fn.levels) {
+                    const levels=fn.levels(r);
+                    if (!levels.length) throw unavailable;
+                    if (operator==="!=" || operator==="<>") return levels.every(x=>x!==right);
+                    return levels.some(x=>(x>0 || right===0) && op(x,right));
+                }
+                const left=fn(r);
+                if (!Number.isFinite(left)) throw unavailable;
+                return op(left,right);
+            };
+        }
+        function atom() {
+            if (take("(")) { const fn=expression(); need(")"); return fn; }
+            if (take("-")) { const value=atom(); return r=>-value(r); }
+            const field=read();
+            if (/^\d+(\.\d+)?$/.test(field)) return ()=>Number(field);
+            if (/^(true|false)$/i.test(field)) return ()=>Number(norm(field)==="true");
+            return numeric(field);
+        }
+        function arithmetic(min=1) {
+            let fn=atom();
+            while (true) {
+                const level=["*","/","%","mod"].includes(peek()) ? 2 : ["+","-"].includes(peek()) ? 1 : 0;
+                if (level<min) return fn;
+                const left=fn, op=ops[norm(read())], right=arithmetic(level+1);
+                if (left.predicate || right.predicate) fail("Expected a number");
+                fn=r=>op(left(r),right(r));
+            }
+        }
+        function list(item) {
+            if (!take("(")) return [item()];
+            const result=[];
+            do { result.push(item()); } while (take(","));
+            need(")");
+            return result;
+        }
+        function preference(key) {
+            const lineage=key.startsWith("lineage");
+            const weights={priority:0,weight:1,...(lineage ? {stack_weight:1000,base:110,decay:50,occurrence_weight:0} :
+                {type_weight:100,level_weight:1,match_weight:0})};
+            const skills=[];
+            take("in") || take("=");
+            list(()=>{
+                if (peek()==="(") {
+                    list(()=>skills.push(factorIds(read())));
+                    return;
+                }
+                const skill=read();
+                if (peek()==="=") {
+                    i++;
+                    const param=norm(skill).replaceAll(" ","_").replace(/^(group|priority_group|prio_group)$/,"priority");
+                    if (!Object.hasOwn(weights,param)) fail("Unsupported weight · "+skill);
+                    const sign=take("-") ? -1 : 1;
+                    const n=Number(read())*sign;
+                    if (!Number.isFinite(n)) fail("Expected a number");
+                    weights[param]=param==="priority" ? Math.max(0,n) : n;
+                } else skills.push(factorIds(skill));
+            });
+            if (!skills.length) fail("Choose at least one skill");
+            const score=r=>{
+                if (lineage) {
+                    const copies=skills.map(ids=>r.members.filter(m=>m.sparks.some(f=>ids.includes(f.group))).length)
+                        .filter(Boolean).sort((a,b)=>b-a);
+                    return sum(copies,n=>n*weights.occurrence_weight)+copies.reduce((s,n,j)=>
+                        s+weights.stack_weight*(weights.base/100)**n*(weights.decay/100)**j,0);
+                }
+                const main=r.heads.flatMap(m=>m.sparks);
+                const pool=key.includes("main") ? main : key.includes("any") ? [...r.line,...main] : r.line;
+                return sum(skills,ids=>{
+                    const hits=pool.filter(f=>ids.includes(f.group));
+                    if (!hits.length) return 0;
+                    const copies=key.includes("main") ? hits.length : sum(r.members,m=>m.sparks.filter(f=>ids.includes(f.group)).length);
+                    return weights.type_weight+copies*weights.match_weight+sum(hits,f=>f.stars)*weights.level_weight;
+                });
+            };
+            scores.push({priority:weights.priority,fn:r=>score(r)*weights.weight});
+            return r=>lineage || skills.some(ids=>(key.includes("main") ? r.heads.flatMap(m=>m.sparks) : r.line).some(f=>ids.includes(f.group)));
+        }
+        function clause() {
+            if (take("not")) { const fn=condition(clause()); return r=>!fn(r); }
+            const key=scoped(peek());
+            if (/^(optional( main| any)?|lineage) white$/.test(key)) { i++; return preference(key); }
+            const scope=key.match(scopePattern)?.[1];
+            const name=key.replace(scopePattern,"");
+            const kind= /^(characters?|umas?|charas?|chara id)$/.test(name) || /^(main|left|right) parent$/.test(key) ? "character" :
+                /^(race wins|win saddles|race results)$/.test(name) ? "race" :
+                /^(scenario|scenario id)$/.test(name) ? "scenario" :
+                /^(support card|support card id|support)$/.test(name) ? "support" :
+                /^(name|outfit|mark)$/.test(name) ? "text" : "";
+            if (scope && !["main","main parent","parent"].includes(scope) && (["scenario","support","text"].includes(kind) || name==="rank")) {
+                fail("Unavailable for this slot · "+key);
+            }
+            if (name==="rank" && tokens[i+1] && ranks.includes(tokens[i+2]?.toUpperCase()) && /^(?:[<>]=?|==?|!=|<>)$/.test(tokens[i+1])) {
+                const op=ops[tokens[i+1]], n=ranks.indexOf(tokens[i+2].toUpperCase())+1;
+                i+=3;
+                return r=>{
+                    if (r.heads.some(v=>v.raw.rank!=null && op(v.raw.rank,n))) return true;
+                    if (r.heads.some(v=>v.raw.rank==null)) throw unavailable;
+                    return false;
+                };
+            }
+            const implied=["has","contains","does"].includes(key);
+            const collection=implied || scope && !name || /^(?:(blue|pink|red|green|white) )?(sparks?|skills?|factors?)$/.test(name) &&
+                /^(has|does|contains|in|not)$/i.test(tokens[i+1]);
+            if (!kind && !collection) {
+                const value=arithmetic();
+                const fn=testValue(value);
+                if (fn===value && !value.predicate) fn.numeric=true;
+                return fn;
+            }
+            if (!implied) i++;
+            const supportCall=kind==="support" && take("(");
+            const neg=take("not") || take("!=") || take("<>") || (take("does") && need("not") && need("have"));
+            const like=take("ilike") ? "i" : take("like") ? "s" : "";
+            if (!supportCall && !like && !take("has") && !take("contains") && !take("in") && !take("=") && !take("==") && !neg) fail("Expected a comparison");
+            const all=take("all");
+            if (!all) take("any");
+            const tests=list(()=>{
+                const value=read(), v=norm(value);
+                if (kind==="text") {
+                    if (like && (value.length>180 || (value.match(/%/g)||[]).length>6)) fail("Pattern too long");
+                    const pattern=like && new RegExp("^"+escape(value).replaceAll("%",".*").replaceAll("_",".")+"$",like);
+                    return r=>r.heads.some(m=>pattern ? pattern.test(m[name]) : norm(m[name])===v);
+                }
+                if (like) fail("Use LIKE with name, outfit or mark");
+                if (kind==="scenario") {
+                    const id=Number(v) || ({aoharu:2,mant:4,ura:1,gm:5,gl:3})[v] || scenarios.map(norm).indexOf(v)+1;
+                    if (!scenarios[id-1]) fail("Unknown scenario · "+value);
+                    return r=>{
+                        if (r.heads.some(m=>Number(m.raw.scenario_id)===id)) return true;
+                        if (r.heads.some(m=>!Number(m.raw.scenario_id))) throw unavailable;
+                        return false;
+                    };
+                }
+                if (kind) {
+                    const dict={character:characters,race:races,support:supports}[kind];
+                    const ids=dict.get(v) || (/^\d+$/.test(v) ? [+v] : null);
+                    if (!ids) fail("Unknown "+kind+" · "+value);
+                    if (kind==="race") return r=>slots(r,scope || "main").some(m=>m.saddles.some(id=>ids.includes(id)));
+                    if (kind==="character") return r=>slots(r,scope).some(m=>ids.includes(m.id) || ids.includes(m.card));
+                    return card=>ids.includes(card.support_card_id);
+                }
+                const ids=factorIds(value);
+                const types=colors[name.split(" ")[0]];
+                if (types && !ids.some(id=>types.includes(db.factors[id][1]))) fail("Wrong spark color · "+value);
+                const fn=sparkValue(scope,ids);
+                return comparison() ? testValue(fn) : r=>fn(r)>0;
+            });
+            const matches=x=>all ? tests.every(t=>t(x)) : tests.some(t=>t(x));
+            if (kind==="support") {
+                let lb=()=>true;
+                if (peek()===(supportCall ? "," : "and") && /^(lb|limitbreak|limit break|limit break count)$/.test(norm(tokens[i+1]))) {
+                    i+=2;
+                    if (!comparison()) fail("Expected a limit break comparison");
+                    const op=ops[read()], n=Number(read());
+                    if (!Number.isFinite(n)) fail("Expected a limit break number");
+                    lb=card=>op(card.limit_break_count,n);
+                }
+                if (supportCall) need(")");
+                return r=>{
+                    if (r.heads.some(m=>!Array.isArray(m.raw.support_card_list))) throw unavailable;
+                    const cards=r.heads.flatMap(m=>m.raw.support_card_list).filter(lb);
+                    return neg!==(all ? tests.every(t=>cards.some(t)) : cards.some(matches));
+                };
+            }
+            if (all && scope && !kind && scope!=="p2") {
+                return r=>{
+                    const members=slots(r,scope);
+                    if (!members.length) throw unavailable;
+                    const single=m=>matches({members:[m],heads:[m]});
+                    return neg!==(scope==="gp" ? members.every(single) : members.some(single));
+                };
+            }
+            return r=>neg!==matches(r);
+        }
+        function condition(fn) {
+            if (fn.numeric) fail("Expected a comparison");
+            return fn;
+        }
+        function combine(left,right,decisive) {
+            return r=>{
+                let value;
+                try { value=left(r); }
+                catch (error) {
+                    if (error===unavailable && right(r)===decisive) return decisive;
+                    throw error;
+                }
+                return value===decisive ? decisive : right(r);
+            };
+        }
+        function conjunction() {
+            let fn=clause();
+            while (take("and")) {
+                const left=condition(fn), right=condition(clause());
+                fn=combine(left,right,false);
+            }
+            return fn;
+        }
+        function expression() {
+            let fn=conjunction();
+            while (take("or")) {
+                const left=condition(fn), right=condition(conjunction());
+                fn=combine(left,right,true);
+            }
+            if (!fn.numeric) fn.predicate=true;
+            return fn;
+        }
+        const test=tokens.length ? condition(expression()) : ()=>true;
+        if (i<tokens.length) fail("Unexpected · "+tokens[i]);
+        if (order) scores.push({priority:-1,fn:numeric(order)});
+        if (requiresTarget && !target) fail("Choose a trainee for affinity");
+        if (legacy && legacy.id===(target>9999 ? Math.floor(target/100) : +target)) fail("Legacy and trainee must differ");
+        const priorities=[...new Set(scores.map(s=>s.priority))].sort((a,b)=>a-b);
+        function match(a,b,affinity) {
+            const heads=b ? [a,b] : [a];
+            let combined;
+            const row={heads,affinity,members:heads.flatMap(v=>[v,...v.parents]),
+                get raceBonus() { return sum(heads,v=>v.raceBonus)+(b ? 3*a.wins.filter(k=>b.wins.includes(k)).length : 0); },
+                get line() {
+                    if (!b) return a.line;
+                    if (combined) return combined;
+                    const byId=new Map(a.line.map(f=>[f.group,f]));
+                    for (const f of b.line) {
+                        const prior=byId.get(f.group);
+                        byId.set(f.group,prior ? {...f,stars:f.stars+prior.stars} : f);
+                    }
+                    return combined=[...byId.values()];
+                }};
+            try {
+                if (test(row)!==true) return null;
+                return priorities.map(p=>sum(scores,s=>s.priority===p ? s.fn(row) : 0));
+            } catch (error) {
+                if (error===unavailable) return null;
+                throw error;
+            }
+        }
+        const directional=tokens.some(token=>/^p[12](?: |$)/.test(norm(token)));
+        return {match,legacy,target,groups,directional,ordered:!!scores.length};
+    }
+    function suggest(input,cleanup,paired) {
+        const examples=cleanup ? ["Main blue sparks <= 2 and Copies > 1","Main white count < 4","Wins < 10 and Main pink sparks = 1"] :
+            paired ? ["Affinity >= 300 and Mile >= 4","Speed + Power >= 12","has all (Groundwork, Mile)"] :
+            ["Main Speed = 3","Groundwork >= 2 and Mile >= 4","White count >= 12","target = Special Week and Affinity >= 100"];
+        if (!input.trim()) return {from:0,values:examples};
+        if (/(?:\d+x?|\))\s+$/i.test(input)) return {from:input.length,values:["and ","or "]};
+        const fields=["Main","GP1","GP2","GP","has all (","has any (","does not have","Rating","Rank","Copies","Wins","White count","Blue stars","Pink stars","White stars","Affinity","Race affinity","Race wins has","Characters in (","Main character =","Scenario =","Support card =","Target =","Owned legacy =","Sort by =","optional white in (","lineage white in ("];
+        const context=input.split(/\b(?:and|or)\s+/i).pop().trimStart();
+        const value=context.match(/^(.*?)(?:[=<>!]+|\b(?:has|contains|have|in)\b)\s*(?:(?:all|any)\s*)?\(?([^,]*,)*\s*(.*)$/i);
+        let choices, typed;
+        if (value) {
+            const field=norm(value[1]);
+            typed=value[3];
+            if (field.includes("legacy")) choices=legacyNames.map(x=>"["+x+"]");
+            else if (/target|chara|uma|parent$/.test(field)) choices=[...Object.values(db.base),...skins,...Object.values(db.names).filter(x=>x.startsWith("[")).map(x=>x.replace(/^\[(.*?)\] (.+)$/,"$2 [$1]"))];
+            else if (/race wins|saddles/.test(field)) choices=Object.values(db.g1);
+            else if (field==="scenario") choices=scenarios;
+            else if (field==="rank") choices=ranks;
+            else if (field==="sort by") choices=["Total Blue stars","Total Pink stars","Total White stars","White skills amount","Rating","Affinity"];
+            else if (field==="support card") choices=Object.values(db.supports);
+            else if (/\b(?:has|contains|have|in)\b/i.test(context)) choices=Object.values(db.factors).map(f=>f[0]);
+            else return null;
+        } else {
+            typed=context.replace(/^(?:not\s+)?(?:(?:Main|GP[12]?|Left|Right|P[12])\s+)?/i,"");
+            if (factors.has(norm(typed)) && /\s$/.test(input)) {
+                return {from:input.length,values:[">= ","= ","<= ","!= ","between "]};
+            }
+            choices=[...fields,...Object.values(db.factors).map(f=>f[0])];
+        }
+        const prefix=typed==="[]" ? "" : norm(typed);
+        const values=[...new Set(choices)].filter(x=>norm(x).includes(prefix) && norm(x)!==prefix)
+            .sort((a,b)=>Number(norm(b).startsWith(prefix))-Number(norm(a).startsWith(prefix))).slice(0,9);
+        return {from:input.length-typed.length,values};
+    }
+    return {compile,suggest};
+}
+if (typeof module!=="undefined") module.exports=createVeteranUql;

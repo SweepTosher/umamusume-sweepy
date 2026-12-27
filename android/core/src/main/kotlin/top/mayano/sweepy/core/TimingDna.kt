@@ -291,7 +291,7 @@ class TimingDna(
     ): Long {
         val idx = max(0, attempt)
         val mode = kind.trim().lowercase()
-        val ra = retryAfterSec?.takeIf { it.isFinite() }?.coerceIn(0.0, 28.0) ?: 0.0
+        val ra = retryAfterSec?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
         if (disabled && !ignoreDisabled) {
             val base = when (mode) {
                 "cooltime" -> min(1.8, 0.35 + 0.25 * min(idx, 5))
@@ -299,7 +299,7 @@ class TimingDna(
                 "version", "ticket" -> min(1.2, 0.25 + 0.15 * min(idx, 3))
                 else -> min(4.0, 0.45 * 1.6.pow(min(idx, 4)))
             }
-            return (max(base, min(10.0, ra)) * 1000.0).toLong().coerceAtLeast(10L)
+            return kotlin.math.ceil(max(base, ra) * 1000.0).toLong().coerceAtLeast(10L)
         }
         val sec = synchronized(lock) {
             val (lo, hi, mean) = when (mode) {
@@ -330,7 +330,7 @@ class TimingDna(
             )
             dt = max(lo, min(hi, dt))
             if (ra > 0.0) {
-                dt = max(dt, min(30.0, ra + randUniformLocked(0.55, 1.85)))
+                dt = max(dt, ra + randUniformLocked(0.55, 1.85))
             }
             dt
         }

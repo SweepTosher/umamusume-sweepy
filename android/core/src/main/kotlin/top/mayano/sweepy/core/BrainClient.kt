@@ -125,7 +125,7 @@ class BrainClient(
         state: Map<String, Any?>,
         delta: Map<String, Any?>,
         options: Map<String, Any?>,
-        scenarioId: Int = 3,
+        scenarioId: Int = 5,
         onWait: ((Map<String, Any?>) -> Unit)? = null,
     ): Map<String, Any?> {
         if (apiKey.isEmpty()) throw BrainApiException("no api key")
@@ -137,7 +137,7 @@ class BrainClient(
             "delta" to delta,
             "options" to options,
         )
-        val compressed = gzipCompress(JsonCodec.encode(bodyObj).toByteArray(Charsets.UTF_8))
+        val compressed = gzipCompress(decisionJson.toJson(bodyObj).toByteArray(Charsets.UTF_8))
         val seg = scenarioApiSegment(scenarioId)
         val url = "$apiUrl/v1/$seg/decide"
         val client = if (seg == "gm") gmCallClient else callClient
@@ -296,7 +296,7 @@ class BrainClient(
         }
     }
 
-    fun closeCareer(viewerIdHash: String, scenarioId: Int = 3): Map<String, Any?> {
+    fun closeCareer(viewerIdHash: String, scenarioId: Int = 5): Map<String, Any?> {
         if (apiKey.isEmpty()) throw BrainApiException("no api key")
         if (viewerIdHash.isBlank()) throw BrainApiException("viewer_id_hash is empty")
         val compressed = gzipCompress(
@@ -341,6 +341,7 @@ class BrainClient(
     }
 
     companion object {
+        private val decisionJson = JsonCodec.gson.newBuilder().serializeNulls().create()
         const val MAX_RESPONSE_BYTES = 4 * 1024 * 1024
         const val GM_DECIDE_TIMEOUT_SEC = 120L
         const val GM_JOB_POLL_INTERVAL_MS = 500L
@@ -357,9 +358,16 @@ class BrainClient(
         val TERMINAL_OPS = setOf("terminal_skills", "terminal_finish")
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
-        fun scenarioApiSegment(scenarioId: Int): String = if (scenarioId == 5) "gm" else "gl"
+        fun scenarioApiSegment(scenarioId: Int): String {
+            if (scenarioId != 5) {
+                throw ContractMismatchException(
+                    "scenario $scenarioId is not supported (Grand Live has been retired; only Grand Masters is supported)"
+                )
+            }
+            return "gm"
+        }
 
-        fun verifyContract(meta: Map<String, Any?>, scenarioId: Int = 3): List<String> {
+        fun verifyContract(meta: Map<String, Any?>, scenarioId: Int = 5): List<String> {
             val version = (meta["contract_version"] ?: "").toString()
             if (version != CLIENT_CONTRACT_VERSION) {
                 throw ContractMismatchException("contract ${version.ifEmpty { "unknown" }} != $CLIENT_CONTRACT_VERSION")

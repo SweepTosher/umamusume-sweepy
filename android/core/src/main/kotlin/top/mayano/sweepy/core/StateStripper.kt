@@ -20,7 +20,7 @@ object StateStripper {
         "single_mode_factor_select_common",
     )
 
-    fun allowedTopKeysForScenario(scenarioId: Int = 3): Set<String> =
+    fun allowedTopKeysForScenario(scenarioId: Int = 5): Set<String> =
         if (scenarioId == 5) {
             (ALLOWED_TOP_KEYS - "live_data_set") + GM_EXTRA_TOP_KEYS
         } else {
@@ -104,7 +104,7 @@ object StateStripper {
         val effScenario = scenarioId ?: run {
             val chara = JsonCodec.asMap(source["chara_info"])
             val detected = JsonCodec.asInt(chara?.get("scenario_id"), 0)
-            if (detected > 0) detected else if ("venus_data_set" in source) 5 else 3
+            if (detected > 0) detected else 5
         }
         val allowedKeys = allowedTopKeysForScenario(effScenario)
 

@@ -108,6 +108,9 @@ class LocalHttpServerTest {
 
                 for (assetPath in listOf(
                     "/grimoire-shader.js",
+                    "/uql.js",
+                    "/veterans.js",
+                    "/data/lineage.json",
                     "/sweepy-gm.webp",
                     "/sweepy-gl.webp",
                     "/data/portrait_manifest.json",
@@ -173,8 +176,8 @@ class LocalHttpServerTest {
                     assertEquals(5L, JsonCodec.asLong(sel["scenario_id"]))
                     assertEquals("scoremaxxer", sel["mode"])
                     val scens = JsonCodec.asList(parsed["scenarios"])!!
-                    assertEquals(2, scens.size)
-                    assertEquals(listOf(3L, 5L), scens.map { JsonCodec.asLong(JsonCodec.asMap(it)!!["id"]) })
+                    assertEquals(1, scens.size)
+                    assertEquals(listOf(5L), scens.map { JsonCodec.asLong(JsonCodec.asMap(it)!!["id"]) })
                 }
 
                 val badHost = rawHttpRequest(
@@ -216,10 +219,20 @@ class LocalHttpServerTest {
                     assertEquals(5.0, JsonCodec.asDouble(m["max"]))
                 }
 
-                val modeOk = testHttp.newCall(
+                val modeGlRejected = testHttp.newCall(
                     Request.Builder()
                         .url("$base/api/settings/mode")
                         .post("""{"scenario_id":3,"mode":"scoremaxxer"}""".toRequestBody("application/json".toMediaType()))
+                        .build()
+                ).execute()
+                modeGlRejected.use { r ->
+                    assertEquals(400, r.code)
+                }
+
+                val modeOk = testHttp.newCall(
+                    Request.Builder()
+                        .url("$base/api/settings/mode")
+                        .post("""{"scenario_id":5,"mode":"scoremaxxer"}""".toRequestBody("application/json".toMediaType()))
                         .build()
                 ).execute()
                 modeOk.use { r ->
@@ -227,7 +240,7 @@ class LocalHttpServerTest {
                     val m = JsonCodec.decodeMap(r.body.string())
                     assertEquals(true, m["ok"])
                     val sel = JsonCodec.asMap(m["selection"])!!
-                    assertEquals(3L, JsonCodec.asLong(sel["scenario_id"]))
+                    assertEquals(5L, JsonCodec.asLong(sel["scenario_id"]))
                     assertEquals("scoremaxxer", sel["mode"])
                 }
 
@@ -246,13 +259,13 @@ class LocalHttpServerTest {
                     assertEquals("parent_farmer", sel["mode"])
                 }
 
-                val modeSealedGlParent = testHttp.newCall(
+                val modeSealedGmAce = testHttp.newCall(
                     Request.Builder()
                         .url("$base/api/settings/mode")
-                        .post("""{"scenario_id":3,"mode":"parent_farmer"}""".toRequestBody("application/json".toMediaType()))
+                        .post("""{"scenario_id":5,"mode":"ace_factory"}""".toRequestBody("application/json".toMediaType()))
                         .build()
                 ).execute()
-                modeSealedGlParent.use { r ->
+                modeSealedGmAce.use { r ->
                     assertEquals(403, r.code)
                     val m = JsonCodec.decodeMap(r.body.string())
                     assertEquals("mode_sealed", m["error"])
@@ -278,16 +291,14 @@ class LocalHttpServerTest {
                     assertEquals(linkedMapOf("31" to 163L, "72" to 81L), sched.mapValues { JsonCodec.asLong(it.value) })
                 }
 
-                val parentSealedGl = testHttp.newCall(
+                val parentRejectedGl = testHttp.newCall(
                     Request.Builder()
                         .url("$base/api/settings/parent")
                         .post("""{"scenario_id":3}""".toRequestBody("application/json".toMediaType()))
                         .build()
                 ).execute()
-                parentSealedGl.use { r ->
-                    assertEquals(403, r.code)
-                    val m = JsonCodec.decodeMap(r.body.string())
-                    assertEquals("mode_sealed", m["error"])
+                parentRejectedGl.use { r ->
+                    assertEquals(400, r.code)
                 }
 
                 val cmRes = testHttp.newCall(
@@ -347,10 +358,11 @@ class LocalHttpServerTest {
         val transitions = mutableListOf<Boolean>()
         var brainCalls = 0
         var lastStrippedSawTrainer = false
+        var dailyIndexCalls = 0
 
         val turn78Chara = linkedMapOf<String, Any?>(
             "single_mode_chara_id" to 77777L,
-            "scenario_id" to 3,
+            "scenario_id" to 5,
             "card_id" to 100101,
             "turn" to 78,
             "playing_state" to 5,
@@ -386,7 +398,7 @@ class LocalHttpServerTest {
             if (url.startsWith("https://127.0.0.1:") || url.startsWith("http://127.0.0.1:")) {
                 return@Interceptor chain.proceed(req)
             }
-            if (url == "https://brain.test.invalid/sweepy/v1/gl/decide") {
+            if (url == "https://brain.test.invalid/sweepy/v1/gm/decide") {
                 brainCalls++
                 val buf = Buffer()
                 req.body?.writeTo(buf)
@@ -397,7 +409,7 @@ class LocalHttpServerTest {
                     lastStrippedSawTrainer = true
                 }
                 val (code, jsonOut) = if (brainCalls == 1) {
-                    200 to """{"op":"rpc_step","params":{"endpoint":"single_mode_live/exec_command","payload":{"command_id":101,"current_turn":78}}}"""
+                    200 to """{"op":"rpc_step","params":{"endpoint":"single_mode_venus/exec_command","payload":{"command_id":101,"current_turn":78}}}"""
                 } else {
                     409 to """{"detail":"Career finished","code":"career_complete"}"""
                 }
@@ -409,7 +421,7 @@ class LocalHttpServerTest {
                     .body(jsonOut.toResponseBody("application/json; charset=utf-8".toMediaType()))
                     .build()
             }
-            if (url == "https://brain.test.invalid/sweepy/v1/gl/close") {
+            if (url == "https://brain.test.invalid/sweepy/v1/gm/close") {
                 return@Interceptor Response.Builder()
                     .request(req)
                     .protocol(Protocol.HTTP_1_1)
@@ -419,6 +431,7 @@ class LocalHttpServerTest {
                     .build()
             }
             if (url.startsWith("https://api.games.umamusume.com/umamusume/")) {
+                if (url.endsWith("/daily_race/index")) dailyIndexCalls++
                 val buf = Buffer()
                 req.body?.writeTo(buf)
                 val unpacked = UmaCrypto.unpack(buf.readByteArray(), udid)
@@ -426,6 +439,8 @@ class LocalHttpServerTest {
                 val respData = linkedMapOf<String, Any?>(
                     "response_code" to 1,
                     "data" to linkedMapOf(
+                        "item_list" to listOf(mapOf("item_id" to 96, "number" to 2)),
+                        "daily_race_record_array" to listOf(mapOf("daily_race_id" to 8, "is_cleared" to 1)),
                         "chara_info" to turn78Chara,
                         "home_info" to linkedMapOf("available_continue_num" to 3, "available_free_continue_num" to 0),
                         "live_data_set" to linkedMapOf(
@@ -517,7 +532,45 @@ class LocalHttpServerTest {
                     assertEquals(100101L, JsonCodec.asMap(dlJson["chara_info"])?.get("card_id"))
                 }
             }
+            val balances = java.util.concurrent.CompletableFuture<Map<String, Any?>>()
+            umaClient.itemMap[96] = 2
+            val tasks = listOf("daily_races")
+            engine.dailyRaces.start(umaClient, emptyMap(), mapOf("humanize_timings" to false, "daily_race_id" to 4), tasks) {
+                balances.complete(engine.catalog.formatAccountSummary(it))
+            }
+            assertEquals(2, balances.get(5, java.util.concurrent.TimeUnit.SECONDS)["daily_race_tickets"])
+            val results = JsonCodec.asMap(engine.dailyRaces.snapshot()["results"])!!
+            assertTrue(JsonCodec.asMap(results["daily_races"])!!["summary"].toString().contains("tickets kept"))
+            assertEquals(1, dailyIndexCalls)
+
+            val stopped = java.util.concurrent.CountDownLatch(1)
+            val pending = DailyRaces(createRepoAssetSource()) { active -> if (!active) stopped.countDown() }
+            pending.start(umaClient, emptyMap(), mapOf("humanize_timings" to true), tasks) {}
+            val deadline = System.nanoTime() + 2_000_000_000L
+            while (pending.snapshot()["step"] != "daily_race/index" && System.nanoTime() < deadline) Thread.sleep(5)
+            assertEquals("daily_race/index", pending.snapshot()["step"])
+            pending.stop()
+            assertTrue(stopped.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals("stopped", pending.snapshot()["status"])
+            assertEquals(1, dailyIndexCalls)
+            engine.logout()
+            assertEquals(null, engine.runner.finalTurnExport())
+            assertEquals("idle", engine.dailyRaces.snapshot()["status"])
         }
+    }
+
+    @Test
+    fun `partial career load retains identity and renders zero values`() {
+        val light = mapOf("single_mode_chara_id" to 84L, "card_id" to 100101, "scenario_id" to 5, "turn" to 20)
+        val dashboard = Catalog(createRepoAssetSource()).formatAccountStatus(
+            mapOf("single_mode_chara_light" to light),
+            mapOf("chara_info" to mapOf("speed" to 255, "vital" to 0, "skill_point" to 0)),
+        )
+        val career = JsonCodec.asMap(dashboard["career"])!!
+        assertEquals(84L, career["single_mode_chara_id"])
+        assertEquals(5, career["scenario_id"])
+        assertEquals(20, career["turn"])
+        assertEquals(mapOf("hp" to 0, "speed" to 255, "sp" to 0), career["stats"])
     }
 
     @Test
@@ -714,13 +767,22 @@ class LocalHttpServerTest {
                 val bodyBytes = GZIPInputStream(ByteArrayInputStream(buf.readByteArray())).use { it.readBytes() }
                 val bodyMap = JsonCodec.decodeMap(bodyBytes.toString(Charsets.UTF_8))
                 val stateMap = JsonCodec.asMap(bodyMap["state"])!!
+                if (decideCalls <= 2) {
+                    assertEquals(true, JsonCodec.asMap(bodyMap["options"])?.get("resume"))
+                    assertEquals(listOf(88001L), JsonCodec.asMap(bodyMap["delta"])?.get("drained_stories"))
+                }
+                if (decideCalls == 4) {
+                    val venus = JsonCodec.asMap(stateMap["venus_data_set"])!!
+                    assertFalse("race_start_info" in venus || "race_reward_info" in venus)
+                }
                 if ("venus_data_set" in stateMap) sawVenusInStripped = true
                 if ("live_data_set" in stateMap) sawLiveInStripped = true
                 if ("HiddenGMTrainer" in JsonCodec.encode(stateMap)) sawTrainerInStripped = true
 
                 val (code, jsonOut) = when (decideCalls) {
-                    1 -> 202 to """{"job_id":"job-gm-1","status":"queued","queue_depth":2,"elapsed_ms":100}"""
-                    2 -> 200 to """{"op":"venus_race_macro","params":{"phase":"entry","current_turn":34}}"""
+                    1 -> 503 to """{"detail":"busy"}"""
+                    2 -> 202 to """{"job_id":"job-gm-1","status":"queued","queue_depth":2,"elapsed_ms":100}"""
+                    3 -> 200 to """{"op":"venus_race_macro","params":{"phase":"entry","current_turn":34}}"""
                     else -> 409 to """{"detail":"Career finished","code":"career_complete"}"""
                 }
                 return@Interceptor Response.Builder()
@@ -763,17 +825,23 @@ class LocalHttpServerTest {
                 if (ep == "single_mode_venus/venus_race_out") {
                     outChara["turn"] = 35
                 }
+                val venus = LinkedHashMap(gmVenus)
+                if (ep.endsWith("/venus_race_start")) venus["race_start_info"] = mapOf("program_id" to 44)
+                if (ep.endsWith("/venus_race_end")) venus["race_reward_info"] = mapOf("result_rank" to 1)
                 val respData = linkedMapOf<String, Any?>(
                     "response_code" to 1,
                     "data" to linkedMapOf(
                         "chara_info" to outChara,
                         "home_info" to linkedMapOf("available_continue_num" to 3, "available_free_continue_num" to 0),
-                        "venus_data_set" to gmVenus,
+                        "venus_data_set" to venus,
                         "race_reward_info" to linkedMapOf("result_rank" to 1),
                         "unchecked_event_array" to emptyList<Any>(),
                         "race_condition_array" to emptyList<Any>(),
                     ),
                 )
+                if (ep.endsWith("/check_event")) {
+                    respData["data"] = mapOf("chara_info" to outChara)
+                }
                 val packed = UmaCrypto.pack(UmaCrypto.makeSid(viewerId.toString(), udid), udidRaw, authBytes, respData, udid)
                 return@Interceptor Response.Builder()
                     .request(req)
@@ -816,7 +884,7 @@ class LocalHttpServerTest {
             "venus_data_set" to gmVenus,
             "live_data_set" to linkedMapOf("stale" to 1),
             "trainerName" to "HiddenGMTrainer",
-            "unchecked_event_array" to emptyList<Any>(),
+            "unchecked_event_array" to listOf(mapOf("event_id" to 3, "story_id" to 88001)),
         )
         val snap = runner.runSync(
             umaClient,
@@ -826,6 +894,7 @@ class LocalHttpServerTest {
             initialState = initialState,
             maxSteps = 10,
         )
+        assertEquals(1, calledUmaEndpoints.count { it.endsWith("/check_event") })
         assertTrue(sawAsyncHeader)
         assertTrue(sawVenusInStripped)
         assertFalse(sawLiveInStripped)
@@ -926,6 +995,18 @@ class LocalHttpServerTest {
     }
 
     @Test
+    fun `sparse and stale continue responses cannot restore a used clock`(@TempDir tmp: Path) {
+        val store = RuntimeStore(tmp.resolve("rt"))
+        val runner = CareerRunner(fastSleep = true, accountSalt = store.accountSalt(), runtimeDir = store.runtimeDir)
+        val home = mapOf("available_continue_num" to 2, "available_free_continue_num" to 1)
+        val state = linkedMapOf<String, Any?>("home_info" to home)
+        runner.applyContinue(state, emptyMap(), 1)
+        assertEquals(mapOf("available_continue_num" to 1, "available_free_continue_num" to 0), state["home_info"])
+        runner.applyContinue(state, mapOf("home_info" to home), 2)
+        assertEquals(mapOf("available_continue_num" to 0, "available_free_continue_num" to 0), state["home_info"])
+    }
+
+    @Test
     fun `red team GM initialState routes all RPCs to single_mode_venus handles rejections legacy pause and failed training`(@TempDir tmp: Path) {
         val store = RuntimeStore(tmp.resolve("rt"))
         val udid = "749cc182-4824-4f40-bbee-63639c60aaca"
@@ -937,6 +1018,7 @@ class LocalHttpServerTest {
         val seenDeltas = mutableListOf<Map<String, Any?>>()
         var decideCalls = 0
         var gainSkillsCalls = 0
+        var commandsSent = 0
 
         val baseChara = linkedMapOf<String, Any?>(
             "single_mode_chara_id" to 88888L,
@@ -971,8 +1053,9 @@ class LocalHttpServerTest {
                     1 -> 200 to """{"op":"rpc_step","params":{"endpoint":"single_mode_venus/spirit_use","payload":{"current_turn":34}}}"""
                     2 -> 200 to """{"op":"rpc_step","params":{"endpoint":"single_mode_venus/gain_skills","payload":{"gain_skill_info_array":[{"skill_id":1001,"level":1},{"skill_id":1002,"level":1}],"current_turn":34}}}"""
                     3 -> 200 to """{"op":"rpc_step","params":{"endpoint":"single_mode_venus/exec_command","payload":{"command_id":101,"current_turn":34}}}"""
-                    4 -> 200 to """{"op":"rpc_step","params":{"endpoint":"single_mode_venus/factor_select","payload":{"skill_id_array":[55501],"current_turn":35}}}"""
-                    5 -> 200 to """{"op":"rpc_step","params":{"endpoint":"single_mode_venus/finish","payload":{"current_turn":35,"factor_lottery_id":1}}}"""
+                    4 -> 200 to """{"op":"rpc_step","params":{"endpoint":"single_mode_venus/exec_command","payload":{"command_id":0,"command_group_id":304,"current_turn":35}}}"""
+                    5 -> 200 to """{"op":"rpc_step","params":{"endpoint":"single_mode_venus/factor_select","payload":{"skill_id_array":[55501],"current_turn":36}}}"""
+                    6 -> 200 to """{"op":"rpc_step","params":{"endpoint":"single_mode_venus/finish","payload":{"current_turn":36,"factor_lottery_id":1}}}"""
                     else -> 409 to """{"detail":"Career finished","code":"career_complete"}"""
                 }
                 return@Interceptor Response.Builder()
@@ -1011,8 +1094,9 @@ class LocalHttpServerTest {
                     }
                 }
                 val outChara = LinkedHashMap(baseChara)
-                if (ep == "single_mode_venus/exec_command") {
-                    outChara["turn"] = 35
+                if (ep == "single_mode_venus/exec_command") commandsSent++
+                if (commandsSent > 0) {
+                    outChara["turn"] = 34 + commandsSent
                     outChara["speed"] = 790
                 }
                 val respData = linkedMapOf<String, Any?>(
@@ -1021,13 +1105,21 @@ class LocalHttpServerTest {
                         "chara_info" to outChara,
                         "home_info" to linkedMapOf(
                             "available_continue_num" to 3,
-                            "command_info_array" to listOf(mapOf("command_id" to 101, "command_type" to 1, "training_partner_array" to listOf(1))),
+                            "command_info_array" to listOf(
+                                mapOf("command_id" to 101, "command_type" to 1, "training_partner_array" to listOf(1)),
+                                mapOf("command_id" to 0, "command_group_id" to 302, "training_partner_array" to listOf(2)),
+                                mapOf("command_id" to 0, "command_group_id" to 304, "training_partner_array" to listOf(3)),
+                            ),
                         ),
                         "venus_data_set" to linkedMapOf<String, Any?>(),
                         "unchecked_event_array" to emptyList<Any>(),
                         "race_condition_array" to emptyList<Any>(),
                     ),
                 )
+                if (ep == "single_mode_venus/exec_command") {
+                    val id = if (commandsSent == 1) 101 else 0
+                    respData["data"] = mapOf("command_result" to mapOf("command_id" to id, "result_state" to 1))
+                }
                 val packed = UmaCrypto.pack(UmaCrypto.makeSid(viewerId.toString(), udid), udidRaw, authBytes, respData, udid)
                 return@Interceptor Response.Builder()
                     .request(req)
@@ -1079,8 +1171,12 @@ class LocalHttpServerTest {
         assertTrue("single_mode_venus/gain_skills" in calledUmaEndpoints)
         assertTrue("single_mode_venus/factor_select" in calledUmaEndpoints)
         assertTrue("single_mode_venus/finish" in calledUmaEndpoints)
+        assertTrue(seenDeltas[0].containsKey("last_command"))
         assertEquals(true, seenDeltas[1]["rejected_wisdom"])
         assertEquals(listOf(1001L), seenDeltas[2]["rejected_skills"])
+        val lastCommand = JsonCodec.asMap(seenDeltas[4]["last_command"])!!
+        assertEquals(304L, lastCommand["command_id"])
+        assertEquals(listOf(3L), lastCommand["partners"])
 
         val catalog = Catalog(createRepoAssetSource())
         val acct = catalog.formatAccountStatus(

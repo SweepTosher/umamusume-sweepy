@@ -20,7 +20,7 @@ internal fun pickRacer(veterans: List<Map<String, Any?>>, ground: String, distan
     }.maxWithOrNull(compareBy({ asInt(it["rank_score"]) }, { JsonCodec.asLongOrNull(it["trained_chara_id"]) }))
 }
 
-internal class DailyRaces(assets: AssetSource) {
+internal class DailyRaces(assets: AssetSource, private val onRunningChanged: (Boolean) -> Unit = {}) {
     val legends by lazy {
         asList(JsonCodec.decodeAny(assets.readText("daily_legends.json") ?: "[]")).orEmpty().mapNotNull(::asMap)
     }
@@ -29,6 +29,7 @@ internal class DailyRaces(assets: AssetSource) {
         private set
     @Volatile private var stopped = false
     private var status = "idle"
+    private var error: String? = null
     private var action = ""
     private var started = 0L
     private var ended = 0L
@@ -40,7 +41,7 @@ internal class DailyRaces(assets: AssetSource) {
 
     @Synchronized fun snapshot() = mapOf(
         "running" to running, "status" to status, "last_action" to action,
-        "results" to results.toMap(),
+        "results" to results.toMap(), "error" to error,
         "step" to step, "match" to match, "delay_sec" to delay / 1000.0,
         "step_sec" to if (running) (System.nanoTime() - stepStarted) / 1e9 else 0.0,
         "elapsed_sec" to ((if (running) System.nanoTime() else ended) - started) / 1e9,
@@ -48,7 +49,10 @@ internal class DailyRaces(assets: AssetSource) {
 
     fun stop() { stopped = true }
 
-    @Synchronized fun start(client: UmaClient, account: Map<String, Any?>, cfg: Map<String, Any?>, requested: Any?) {
+    @Synchronized fun start(
+        client: UmaClient, account: Map<String, Any?>, cfg: Map<String, Any?>, requested: Any?,
+        onAccountRefresh: (Map<String, Any?>) -> Unit,
+    ) {
         check(!running) { "Daily tasks already running" }
         val humanize = cfg["humanize_timings"] != false
         client.timing?.beginRun("dailies")
@@ -59,6 +63,8 @@ internal class DailyRaces(assets: AssetSource) {
         require(selected.isNotEmpty()) { "Select a task" }
         val session = DailySession(client, cfg, LinkedHashMap(StateStripper.unwrapData(account)))
         results.clear()
+        error = null
+        action = ""
         started = System.nanoTime()
         stepStarted = started
         step = ""
@@ -67,10 +73,12 @@ internal class DailyRaces(assets: AssetSource) {
         stopped = false
         status = "running"
         running = true
+        onRunningChanged(true)
         kotlin.concurrent.thread(name = "DailyRaces") {
             try {
                 for ((idx, task) in selected.withIndex()) {
                     if (stopped) break
+                    session.trialSnapshot = null
                     if (idx > 0) {
                         session.browsePause(1.35, 4.2)
                         if (stopped) break
@@ -84,6 +92,7 @@ internal class DailyRaces(assets: AssetSource) {
                         }
                     }
                     var result: Result<String> = Result.failure(IllegalStateException("Unstarted"))
+                    var stopQueue = false
                     for (taskTry in 0 until 2) {
                         result = runCatching {
                             when (task) {
@@ -92,18 +101,31 @@ internal class DailyRaces(assets: AssetSource) {
                                 else -> session.runRace(task == "daily_legend_race")
                             }
                         }
+                        if (stopped) return@thread
                         val err = result.exceptionOrNull() as? StateRecoveryException
-                        if (taskTry == 0 && err != null && err.code in setOf(201, 202, 217, 709, 1503)) {
-                            session.errorRetryPause(if (err.code == 1503) "day_change" else "session", 0)
-                            if (stopped) break
-                            val fresh = StateStripper.unwrapData(client.login(readInfo = false))
-                            if (fresh.isNotEmpty()) {
-                                session.account.putAll(fresh)
-                            }
-                            continue
+                        if (err == null) break
+                        if (err.recovery == "abort" || err.ambiguous || err.code in UmaClient.TERMINAL_RESULT_CODES) {
+                            stopQueue = true
+                            break
                         }
-                        break
+                        if (err.code !in setOf(201, 202, 217, 709, 1503)) break
+                        if (taskTry > 0 || err.endpoint == "load/index" || err.endpoint == "tool/start_session") {
+                            stopQueue = true
+                            break
+                        }
+                        session.errorRetryPause(if (err.code == 1503) "day_change" else "session", 0)
+                        if (stopped) break
+                        try {
+                            val fresh = StateStripper.unwrapData(client.login(maxRetries = 0, readInfo = false))
+                            session.account.clear()
+                            session.account.putAll(fresh)
+                        } catch (e: Exception) {
+                            result = Result.failure(e)
+                            stopQueue = true
+                            break
+                        }
                     }
+                    if (stopped) break
                     synchronized(this) {
                         val summary = result.getOrElse {
                             if (it is StateRecoveryException && it.code == 102) when (it.endpoint) {
@@ -115,16 +137,34 @@ internal class DailyRaces(assets: AssetSource) {
                         }
                         results[task] = mapOf("ok" to (result.isSuccess && !(task == "club" && session.donationRejected)), "summary" to summary)
                     }
-                    val failEx = result.exceptionOrNull() as? StateRecoveryException
-                    if (result.isFailure && (failEx?.recovery == "abort" || failEx?.code in UmaClient.TERMINAL_RESULT_CODES)) break
+                    if (stopQueue) result.getOrThrow()
                 }
+                if (!stopped) {
+                    synchronized(this) {
+                        action = "Refreshing account"
+                        step = "load/index"
+                        stepStarted = System.nanoTime()
+                        delay = 0
+                        match = ""
+                    }
+                    val fresh = session.trialSnapshot ?: run {
+                        session.browsePause(0.8, 1.9)
+                        if (stopped) return@thread
+                        StateStripper.unwrapData(client.refreshAccount())
+                    }
+                    check(fresh.isNotEmpty()) { "Account refresh failed" }
+                    if (!stopped) onAccountRefresh(fresh)
+                }
+            } catch (e: Exception) {
+                if (!stopped) synchronized(this) { error = e.message ?: "Daily tasks failed" }
             } finally {
                 synchronized(this) {
-                    status = if (stopped) "stopped" else "finished"
+                    status = if (stopped) "stopped" else if (error != null) "error" else "finished"
                     action = ""
                     ended = System.nanoTime()
                     running = false
                 }
+                onRunningChanged(false)
             }
         }
     }
@@ -134,6 +174,13 @@ internal class DailyRaces(assets: AssetSource) {
         val cfg: Map<String, Any?>,
         val account: LinkedHashMap<String, Any?>,
     ) {
+        var trialSnapshot: Map<String, Any?>? = null
+
+        private fun reloadAccount(): Map<String, Any?> {
+            waitForEndpoint("load/index")
+            return StateStripper.unwrapData(client.refreshAccount())
+        }
+
         private fun sleepInterruptible(waitMs: Long) {
             if (waitMs <= 0L) return
             val endMs = (System.nanoTime() / 1_000_000L) + waitMs
@@ -174,6 +221,11 @@ internal class DailyRaces(assets: AssetSource) {
             streak: Int = 0,
             scale: Double = 1.0,
         ): Map<String, Any?> {
+            waitForEndpoint(endpoint, streak, scale)
+            return StateStripper.unwrapData(client.call(endpoint, args))
+        }
+
+        private fun waitForEndpoint(endpoint: String, streak: Int = 0, scale: Double = 1.0) {
             val timing = client.timing
             val waitMs = if (cfg["humanize_timings"] == false || timing == null) 0L
                 else ((timing.sampleEndpointDelay(
@@ -188,7 +240,7 @@ internal class DailyRaces(assets: AssetSource) {
                 delay = waitMs
             }
             sleepInterruptible(waitMs)
-            return StateStripper.unwrapData(client.call(endpoint, args))
+            check(!stopped) { "Stopped" }
         }
 
         var donationRejected = false
@@ -196,6 +248,8 @@ internal class DailyRaces(assets: AssetSource) {
         fun club(): String {
             val circle = asMap(account["circle_data"]) ?: return "Not in a club"
             val member = asMap(circle["circle_user"])
+            if (asMap(circle["circle_info"]).isNullOrEmpty() && asLong(member?.get("circle_id")) <= 0 &&
+                asLong(circle["circle_id"]) <= 0) return "Not in a club"
             val room = call("circle/room_enter")
             var used = asInt(room["daily_donated_count"])
             var receivedAny = false
@@ -207,11 +261,11 @@ internal class DailyRaces(assets: AssetSource) {
             }
             var syncedStock = false
             if (receivedAny) {
-                client.login(readInfo = false)
+                reloadAccount()
                 syncedStock = true
             }
             val me = client.viewerId
-            if (me <= 0) return "Missing club member ID"
+            check(me > 0) { "Missing club member ID" }
             val given = mutableSetOf<Long>()
             val totals = mutableMapOf<Long, Int>()
             for (donation in asList(room["circle_item_donate_array"]).orEmpty().mapNotNull(::asMap)) {
@@ -257,7 +311,7 @@ internal class DailyRaces(assets: AssetSource) {
                         var retried = false
                         if (!syncedStock) {
                             val oldOwn = stock.getValue(item)
-                            client.login(readInfo = false)
+                            reloadAccount()
                             syncedStock = true
                             for (shoeId in shoes.keys) {
                                 client.itemMap[shoeId]?.let { stock[shoeId] = it }
@@ -296,6 +350,7 @@ internal class DailyRaces(assets: AssetSource) {
                         .sumOf { asInt(it["item_num"]) }
                     used = maxOf(used + (if (confirmed > 0) 1 else 0), asInt(fresh["daily_donated_count"]))
                     if (confirmed == 0) {
+                        donationRejected = true
                         note = " · Donation unconfirmed (208)"
                         break
                     }
@@ -318,44 +373,75 @@ internal class DailyRaces(assets: AssetSource) {
             }
         }
 
+        private var played = 0
+        private var wins = 0
+        private var pendingTrial = false
+
+        private fun settleTrial(result: Map<String, Any?>) {
+            if (!pendingTrial) return
+            played++
+            if (asInt(result["final_win_type"]) == 1) wins++
+            pendingTrial = false
+        }
+
         fun trials(): String {
-            var played = 0
-            var wins = 0
+            fun summary() = "Played $played · $wins " + if (wins == 1) "win" else "wins"
             try {
                 val index = call("team_stadium/index")
-                if (asInt(index["term_state"], 1) != 1) return "Weekly tally · skipped"
-                if (asInt(index["race_status"]) == 2) call("team_stadium/all_race_end")
-                var rp = asInt(asMap(index["rp_info"] ?: account["rp_info"])?.get("current_rp"))
-                if (rp <= 0) return "No RP left"
+                if (asInt(index["term_state"], 1) != 1) return if (played > 0) summary() else "Weekly tally · skipped"
+                fun balance(vararg sources: Map<String, Any?>): Int {
+                    for (source in sources) {
+                        val value = asInt(asMap(source["rp_info"])?.get("current_rp"), -1)
+                        if (value >= 0) return value
+                    }
+                    val fresh = reloadAccount()
+                    val value = asInt(asMap(fresh["rp_info"])?.get("current_rp"), -1)
+                    if (value <= 0) trialSnapshot = fresh
+                    check(value >= 0) { "Could not verify remaining RP" }
+                    return value
+                }
+                var rp = if (asInt(index["race_status"]) == 2) {
+                    val settled = call("team_stadium/all_race_end")
+                    settleTrial(settled)
+                    balance(settled)
+                } else {
+                    balance(index, account)
+                }
+                if (rp <= 0 && played == 0) return "No RP left"
                 val strength = asInt(cfg["tt_opponent_strength"], 2)
                 while (rp > 0 && !stopped) {
                     val matchScale = if (played > 0) 0.90 else 1.0
                     match = "Match ${played + 1} · $rp RP left"
                     val offers = call("team_stadium/opponent_list", streak = played, scale = matchScale)
                     val opponent = asList(offers["opponent_info_array"]).orEmpty().mapNotNull(::asMap)
-                        .minByOrNull { kotlin.math.abs(asInt(it["strength"]) - strength) } ?: break
+                        .minWithOrNull(compareBy({ kotlin.math.abs(asInt(it["strength"], 2) - strength) },
+                            { asInt(it["strength"], 2) })) ?: break
                     if (stopped) break
                     call("team_stadium/decide_frame_order", mapOf(
-                        "opponent_info" to opponent, "opponent_strength" to asInt(opponent["strength"], strength),
+                        "opponent_info" to opponent,
                     ), streak = played, scale = matchScale)
                     val start = call("team_stadium/start", mapOf("item_id_array" to emptyList<Int>()), streak = played, scale = matchScale)
-                    val count = asList(start["race_result_array"])?.size?.takeIf { it > 0 } ?: 5
-                    for (round in 1..count) {
-                        match = "Match ${played + 1} · Round $round/$count"
-                        call("team_stadium/replay_check", mapOf("round" to round), streak = round - 1, scale = matchScale)
+                    pendingTrial = true
+                    var checked = maxOf(0, asInt(start["last_checked_round"]))
+                    val rounds = asList(start["race_result_array"]).orEmpty().mapIndexedNotNull { idx, row ->
+                        asMap(row)?.let { if ("round" in it) asInt(it["round"]) else idx + 1 }
+                    }.toSortedSet()
+                    for (round in rounds) {
+                        if (round <= checked || round > 5) continue
+                        match = "Match ${played + 1} · Round $round"
+                        val reply = call("team_stadium/replay_check", mapOf("round" to round), streak = round - 1, scale = matchScale)
+                        checked = maxOf(round, asInt(reply["last_checked_round"]))
                     }
                     val end = call("team_stadium/all_race_end", scale = matchScale)
-                    played++
-                    if (asInt(end["final_win_type"]) == 1) wins++
-                    val remaining = asMap(end["rp_info"] ?: start["rp_info"])
-                    rp = minOf(rp - 1, asInt(remaining?.get("current_rp"), rp - 1))
+                    settleTrial(end)
+                    rp = if (rp > 1) minOf(rp - 1, balance(end, start)) else 0
                     if (rp > 0 && !stopped) browsePause(1.5, 4.2)
                 }
             } catch (e: StateRecoveryException) {
                 if (e.code != 2800 && e.code != 919) throw e
-                return "Team Trials closed · $played played"
+                return if (played > 0) summary() else "Team Trials closed"
             }
-            return "Played $played · $wins wins"
+            return summary()
         }
 
         fun runRace(legend: Boolean): String {
@@ -368,7 +454,7 @@ internal class DailyRaces(assets: AssetSource) {
                 call("$type/index")
             } catch (e: StateRecoveryException) {
                 if (!legend || e.code != 102) throw e
-                val fresh = StateStripper.unwrapData(client.login(readInfo = false))
+                val fresh = reloadAccount()
                 playing = asMap(fresh["daily_legend_race_playing_info"])
                 null
             }
@@ -401,11 +487,13 @@ internal class DailyRaces(assets: AssetSource) {
             val records = asList(index["${type}_record_array"]).orEmpty().mapNotNull(::asMap)
             val wanted = asInt(cfg["${type}_id"], if (legend) 0 else 4)
             if (!legend) {
-                val cleared = records.filter { asInt(it["is_cleared"]) == 1 }.map { asInt(it["daily_race_id"]) }
-                val id = cleared.firstOrNull { it == wanted } ?: cleared.maxOrNull() ?: return "No cleared daily race"
+                val id = wanted
                 require(id in 1..8) { "Unknown daily course" }
+                if (records.none { asInt(it["daily_race_id"]) == id && asInt(it["is_cleared"]) == 1 }) {
+                    return "Selected daily race not cleared · tickets kept"
+                }
                 val distance = if (id <= 4) 1600 else 2000
-                val racer = pickRacer(vets, "turf", distance) ?: return "No A/S racer for Turf ${distance}m"
+                val racer = pickRacer(vets, "turf", distance) ?: error("No A/S racer for Turf ${distance}m")
                 if (stopped) return "Stopped"
                 val args = mapOf(
                     "daily_race_id" to id, "trained_chara_id" to racer["trained_chara_id"],
@@ -415,7 +503,7 @@ internal class DailyRaces(assets: AssetSource) {
                     call("daily_race_skip/race_skip", args)
                 } catch (e: StateRecoveryException) {
                     if (e.code != 102) throw e
-                    val fresh = StateStripper.unwrapData(client.login(readInfo = false))
+                    val fresh = reloadAccount()
                     val items = asList(fresh["user_item"] ?: fresh["user_item_array"] ?: fresh["item_list"])
                     val ticket = items.orEmpty().mapNotNull(::asMap).firstOrNull { asInt(it["item_id"]) == 96 }
                     when (asInt(ticket?.get("number"), -1)) {
@@ -430,9 +518,9 @@ internal class DailyRaces(assets: AssetSource) {
             if (records.none { asInt(it["daily_legend_race_id"]) == id }) {
                 return if (settledPending > 0) "Finished pending Legend Race$pendingDetail" else "Selected legend unavailable"
             }
-            val race = legends.firstOrNull { asInt(it["id"]) == id } ?: return "Unknown legend course"
+            val race = legends.firstOrNull { asInt(it["id"]) == id } ?: error("Unknown legend course")
             val racer = pickRacer(vets, race["ground"].toString(), asInt(race["distance"]), asInt(race["chara_id"]))
-                ?: return if (settledPending > 0) "Finished pending Legend Race$pendingDetail" else "No eligible A/S racer other than the Legend opponent"
+                ?: return if (settledPending > 0) "Finished pending Legend Race$pendingDetail" else error("No eligible A/S racer other than the Legend opponent")
             var runs = settledPending
             var detail = if (settledPending > 0) pendingDetail.removePrefix(" · ").ifEmpty { "settled" } else "Stopped"
             while (!stopped && (runs - settledPending) < tickets && (client.itemMap[168] ?: 0) > 0) {
@@ -461,7 +549,8 @@ internal class DailyRaces(assets: AssetSource) {
                 runs++
                 detail = end["rank"]?.let { "rank $it" } ?: "settled"
             }
-            return "${race["name"]} × $runs · $detail"
+            val prefix = if (settledPending > 0) "Finished pending race$pendingDetail · " else ""
+            return "$prefix${race["name"]} × ${runs - settledPending} · $detail"
         }
 
         private fun style(racer: Map<String, Any?>) = asInt(racer["running_style"]).takeIf { it in 1..4 } ?: 2

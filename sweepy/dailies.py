@@ -4,6 +4,7 @@ import json
 import random
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -50,6 +51,13 @@ def _as_int(raw: Any, default: int = 0) -> int:
         return int(raw)
     except (TypeError, ValueError):
         return default
+
+
+def read_current_account(client: Any, *, relogin: bool = False) -> dict[str, Any]:
+    refresh = getattr(client, "refresh_account", None)
+    if not callable(refresh):
+        return client.login(read_info=False)
+    return client.login(max_retries=0, read_info=False) if relogin else refresh()
 
 
 def _item_amount(client: Any, raw_account: dict[str, Any] | None, item_id: int) -> int:
@@ -125,6 +133,27 @@ def normalize_tasks(raw_tasks: Any) -> list[str]:
         return []
     wanted = {item for item in items if item in TASK_LABELS}
     return [t for t in ALL_DAILY_TASKS if t in wanted]
+
+
+@dataclass
+class _TrialProgress:
+    played: int = 0
+    wins: int = 0
+    pending: bool = False
+    snapshot: dict[str, Any] | None = None
+
+    def settle(self, result):
+        if self.pending:
+            self.played += 1
+            if _as_int(result.get("final_win_type")) == 1:
+                self.wins += 1
+            self.pending = False
+
+    def result(self):
+        matches = "match" if self.played == 1 else "matches"
+        wins = "win" if self.wins == 1 else "wins"
+        return {"ok": True, "matches": self.played, "wins": self.wins,
+                "summary": f"Played {self.played} {matches} ({self.wins} {wins})"}
 
 
 class DailyChoreRunner:
@@ -370,13 +399,15 @@ class DailyChoreRunner:
             account_snapshot = dict(raw_account) if isinstance(raw_account, dict) else {}
             if not unwrap_data(account_snapshot):
                 ms = self._human_wait(client, "load/index", humanize)
-                loaded = client.login(read_info=False)
+                loaded = read_current_account(client)
                 if isinstance(loaded, dict):
                     account_snapshot = loaded
                     self._record("account", "Synced account state", "", ms)
 
+            trials = _TrialProgress()
             for idx, task in enumerate(ordered):
                 self._check_stop()
+                trials.snapshot = None
                 with self._lock:
                     self._step = task
                     self._step_started = time.monotonic()
@@ -395,7 +426,7 @@ class DailyChoreRunner:
                         elif task == "club":
                             res = self._run_club(client, account_snapshot, cfg, humanize)
                         elif task == "team_stadium":
-                            res = self._run_team_stadium(client, account_snapshot, cfg, humanize)
+                            res = self._run_team_stadium(client, account_snapshot, cfg, humanize, trials)
                         else:
                             res = {"ok": False, "summary": f"Unknown task: {task}"}
                         break
@@ -406,18 +437,27 @@ class DailyChoreRunner:
                         if (
                             _task_try == 0
                             and code in _RELOGIN_DAILY_CODES
+                            and getattr(exc, "endpoint", None) not in ("load/index", "tool/start_session")
+                            and getattr(exc, "recovery", None) != "abort"
+                            and not getattr(exc, "ambiguous", False)
                             and callable(getattr(client, "login", None))
                         ):
                             kind = "day_change" if code == 1503 else "session"
                             ms = self._error_retry_pause(client, humanize, kind=kind, attempt=0)
-                            loaded = client.login(read_info=False)
-                            if isinstance(loaded, dict):
+                            try:
+                                loaded = read_current_account(client, relogin=True)
+                            except Exception as login_error:
+                                exc = login_error
+                                code = getattr(exc, "code", None)
+                                stop_queue = True
+                            else:
                                 account_snapshot = loaded
                                 if on_account_refresh is not None:
                                     on_account_refresh(loaded)
-                            self._record(task, f"Re-logged in after rc={code}; retrying", "", ms)
-                            continue
-                        if code in _TERMINAL_DAILY_CODES or getattr(exc, "recovery", None) == "abort":
+                                self._record(task, f"Re-logged in after rc={code}; retrying", "", ms)
+                                continue
+                        if (code in _TERMINAL_DAILY_CODES or code in _RELOGIN_DAILY_CODES
+                                or getattr(exc, "recovery", None) == "abort" or getattr(exc, "ambiguous", False)):
                             stop_queue = True
                         message = str(exc)
                         if code == 102:
@@ -432,15 +472,23 @@ class DailyChoreRunner:
                 with self._lock:
                     self._results[task] = res
                 if stop_queue:
-                    break
+                    with self._lock:
+                        self._status = "error"
+                        self._error = res["summary"]
+                        self._last_action = "ERROR"
+                    return
 
             self._check_stop()
             with self._lock:
                 self._step = "load/index"
+                self._match = ""
                 self._step_started = time.monotonic()
                 self._delay = 0
-            ms = self._browse_pause(client, humanize, 0.8, 1.9)
-            refreshed = client.login(read_info=False)
+            refreshed = trials.snapshot
+            ms = 0
+            if refreshed is None:
+                ms = self._browse_pause(client, humanize, 0.8, 1.9)
+                refreshed = read_current_account(client)
             if isinstance(refreshed, dict) and on_account_refresh is not None:
                 on_account_refresh(refreshed)
             self._record("account", "Refreshed account summary", "", ms)
@@ -482,13 +530,11 @@ class DailyChoreRunner:
             return {"ok": True, "runs": 0, "summary": "No daily race tickets"}
         if not cleared:
             return {"ok": True, "runs": 0, "summary": "No cleared daily race to skip"}
-        wanted_rid = _as_int(cfg.get("daily_race_id"), 4)
-        target = next((r for r in cleared if _as_int(r.get("daily_race_id")) == wanted_rid), None)
-        if target is None:
-            target = max(cleared, key=lambda r: _as_int(r.get("daily_race_id")))
-        rid = _as_int(target.get("daily_race_id"))
+        rid = _as_int(cfg.get("daily_race_id"), 4)
         if rid not in range(1, 9):
             return {"ok": False, "runs": 0, "summary": f"Unknown daily race {rid}"}
+        if not any(_as_int(r.get("daily_race_id")) == rid for r in cleared):
+            return {"ok": True, "runs": 0, "summary": "Selected daily race not cleared · tickets kept"}
         distance = 1600 if rid <= 4 else 2000
         vet = _pick_veteran(account, "turf", distance)
         if vet is None:
@@ -504,7 +550,7 @@ class DailyChoreRunner:
             if getattr(exc, "code", None) != 102:
                 raise
             self._human_wait(client, "load/index", humanize)
-            fresh = unwrap_data(client.login(read_info=False))
+            fresh = unwrap_data(read_current_account(client))
             items = fresh.get("user_item") or fresh.get("user_item_array") or fresh.get("item_list") or []
             remaining = next((_as_int(i.get("number"), -1) for i in items if _as_int(i.get("item_id")) == 96), -1)
             if remaining == 0:
@@ -542,7 +588,7 @@ class DailyChoreRunner:
                 if getattr(exc, "code", None) != 102:
                     raise
                 self._human_wait(client, "load/index", humanize)
-                fresh = unwrap_data(client.login(read_info=False))
+                fresh = unwrap_data(read_current_account(client))
                 if fresh:
                     account = {**unwrap_data(account), **fresh}
                 playing = unwrap_data(account).get("daily_legend_race_playing_info") or {}
@@ -553,7 +599,8 @@ class DailyChoreRunner:
                 stage = _as_int(pending.get("state"), -1)
                 if stage in (1, 2):
                     runner_id = _as_int(playing.get("trained_chara_id"))
-                    vets = unwrap_data(account).get("trained_chara_array") or []
+                    data = unwrap_data(account)
+                    vets = data.get("trained_chara_array", data.get("trained_chara")) or []
                     runner = next((v for v in vets if _as_int(v.get("trained_chara_id")) == runner_id), {})
                     style = _as_int(runner.get("running_style"))
                     if stage == 1:
@@ -638,8 +685,10 @@ class DailyChoreRunner:
             detail = f"rank {rank}" if rank > 0 else "settled"
             self._record("daily_legend_race", f"Settled legend race {lid}", detail, ms)
             runs += 1
-        return {"ok": True, "runs": runs, "daily_legend_race_id": lid, "rank": rank,
-                "summary": f"{race['name']} × {runs} · {detail}"}
+        summary = f"{race['name']} × {runs - settled_pending} · {detail}"
+        if settled_pending:
+            summary = f"Finished pending race{pending_detail} · {summary}"
+        return {"ok": True, "runs": runs, "daily_legend_race_id": lid, "rank": rank, "summary": summary}
 
     def _run_club(
         self,
@@ -673,9 +722,9 @@ class DailyChoreRunner:
                 raise
 
         synced_stock = False
-        if received_any and callable(getattr(client, "login", None)):
+        if received_any:
             self._human_wait(client, "load/index", humanize)
-            fresh_acc = unwrap_data(client.login(read_info=False))
+            fresh_acc = unwrap_data(read_current_account(client))
             if fresh_acc:
                 account = fresh_acc
                 synced_stock = True
@@ -729,7 +778,7 @@ class DailyChoreRunner:
                     if not synced_stock and callable(getattr(client, "login", None)):
                         old_own = stock[iid]
                         self._human_wait(client, "load/index", humanize)
-                        fresh_acc = unwrap_data(client.login(read_info=False))
+                        fresh_acc = unwrap_data(read_current_account(client))
                         synced_stock = True
                         if fresh_acc:
                             account = fresh_acc
@@ -761,6 +810,7 @@ class DailyChoreRunner:
                                 if _as_int(d.get("viewer_id")) == my_id and _as_int(d.get("request_id")) == rid)
                     donated_today = max(donated_today + int(count > 0), _as_int(reply.get("daily_donated_count")))
                     if not count:
+                        rejected = True
                         actions.append("Donation unconfirmed (208)")
                         break
                     sent += count
@@ -798,31 +848,57 @@ class DailyChoreRunner:
         account: dict[str, Any],
         cfg: dict[str, Any],
         humanize: bool,
+        progress: _TrialProgress | None = None,
     ) -> dict[str, Any]:
+        progress = progress or _TrialProgress()
         try:
-            return self._play_trials(client, account, cfg, humanize)
+            return self._play_trials(client, account, cfg, humanize, progress)
         except Exception as exc:
             if getattr(exc, "code", None) in (919, 2800):
+                if progress.played:
+                    return progress.result()
                 return {"ok": True, "skipped": True, "summary": "Team Trials closed"}
             raise
 
-    def _play_trials(self, client, account, cfg, humanize):
+    def _play_trials(self, client, account, cfg, humanize, progress):
         self._human_wait(client, "team_stadium/index", humanize)
         index = unwrap_data(client.team_stadium_index())
         if _as_int(index.get("term_state"), 1) != 1:
+            if progress.played:
+                return progress.result()
             return {"ok": True, "skipped": True, "matches": 0, "summary": "Weekly tally · skipped"}
+
+        def balance(*sources):
+            for source in sources:
+                info = source.get("rp_info")
+                if isinstance(info, dict):
+                    value = _as_int(info.get("current_rp"), -1)
+                    if value >= 0:
+                        return value
+            self._human_wait(client, "load/index", humanize)
+            fresh = read_current_account(client)
+            info = unwrap_data(fresh).get("rp_info")
+            value = _as_int(info.get("current_rp"), -1) if isinstance(info, dict) else -1
+            if value <= 0:
+                progress.snapshot = fresh
+            if value < 0:
+                raise ValueError("Could not verify remaining RP")
+            return value
+
         if _as_int(index.get("race_status")) == 2:
             self._human_wait(client, "team_stadium/all_race_end", humanize)
-            client.team_stadium_all_race_end()
-        rp_info = index.get("rp_info") or unwrap_data(account).get("rp_info") or {}
-        rp = _as_int(rp_info.get("current_rp"))
-        if rp <= 0:
+            settled = unwrap_data(client.team_stadium_all_race_end())
+            progress.settle(settled)
+            rp = balance(settled)
+        else:
+            rp = balance(index, unwrap_data(account))
+        if rp <= 0 and not progress.played:
             return {"ok": True, "matches": 0, "summary": "No RP left"}
 
         strength = _as_int(cfg.get("tt_opponent_strength"), 2)
-        played = wins = 0
         while rp > 0:
             self._check_stop()
+            played = progress.played
             self._match = f"Match {played + 1} · {rp} RP left"
             match_scale = 0.90 if played > 0 else 1.0
             ms = self._human_wait(client, "team_stadium/opponent_list", humanize, streak=played, scale=match_scale)
@@ -842,30 +918,32 @@ class DailyChoreRunner:
 
             ms = self._human_wait(client, "team_stadium/start", humanize, streak=played, scale=match_scale)
             start_res = unwrap_data(client.team_stadium_start([]))
+            progress.pending = True
             rounds = start_res.get("race_result_array") if isinstance(start_res.get("race_result_array"), list) else []
             r_word = "round" if len(rounds) == 1 else "rounds"
             self._record("team_stadium", "Started Team Trials match", f"{len(rounds)} {r_word}", ms)
 
-            round_total = max(1, len(rounds)) if rounds else 5
-            for r_num in range(1, round_total + 1):
-                self._match = f"Match {played + 1} · Round {r_num}/{round_total}"
+            checked = max(0, _as_int(start_res.get("last_checked_round")))
+            round_ids = sorted({
+                _as_int(row.get("round", pos))
+                for pos, row in enumerate(rounds, 1) if isinstance(row, dict)
+            })
+            for r_num in round_ids:
+                if not checked < r_num <= 5:
+                    continue
+                self._match = f"Match {played + 1} · Round {r_num}"
                 ms = self._human_wait(client, "team_stadium/replay_check", humanize, streak=r_num - 1, scale=match_scale)
-                client.team_stadium_replay_check(r_num)
-                self._record("team_stadium", f"Settled round {r_num}/{round_total}", "", ms)
+                reply = unwrap_data(client.team_stadium_replay_check(r_num))
+                checked = max(r_num, _as_int(reply.get("last_checked_round")))
+                self._record("team_stadium", f"Settled round {r_num}", "", ms)
 
             ms = self._human_wait(client, "team_stadium/all_race_end", humanize, scale=match_scale)
             end_res = unwrap_data(client.team_stadium_all_race_end())
-            win_type = _as_int(end_res.get("final_win_type"), 0)
+            progress.settle(end_res)
             score = _as_int(((end_res.get("total_score_info") or {}).get("final_total_score")), 0)
-            if win_type == 1:
-                wins += 1
-            played += 1
-            remaining = end_res.get("rp_info") or start_res.get("rp_info") or {}
-            rp = min(rp - 1, _as_int(remaining.get("current_rp"), rp - 1))
-            self._record("team_stadium", f"Finished match {played}", f"score {score}", ms)
+            self._record("team_stadium", f"Finished match {progress.played}", f"score {score}", ms)
+            rp = min(rp - 1, balance(end_res, start_res)) if rp > 1 else 0
             if rp > 0:
                 self._browse_pause(client, humanize, 1.5, 4.0)
 
-        mt_word = "match" if played == 1 else "matches"
-        w_word = "win" if wins == 1 else "wins"
-        return {"ok": True, "matches": played, "wins": wins, "summary": f"Played {played} {mt_word} ({wins} {w_word})"}
+        return progress.result()

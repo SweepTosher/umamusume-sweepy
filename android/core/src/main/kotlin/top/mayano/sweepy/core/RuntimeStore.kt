@@ -43,21 +43,10 @@ data class ScenarioSpec(
 )
 
 val SCENARIO_REGISTRY: Map<Int, ScenarioSpec> = linkedMapOf(
-    3 to ScenarioSpec(
-        id = 3,
-        slug = "grand_live",
-        roman = "I",
-        label = "Grand Live",
-        models = linkedMapOf(
-            "scoremaxxer" to true,
-            "parent_farmer" to false,
-            "ace_factory" to false,
-        ),
-    ),
     5 to ScenarioSpec(
         id = 5,
         slug = "grand_masters",
-        roman = "II",
+        roman = "I",
         label = "Grand Masters",
         models = linkedMapOf(
             "scoremaxxer" to true,
@@ -68,11 +57,6 @@ val SCENARIO_REGISTRY: Map<Int, ScenarioSpec> = linkedMapOf(
 )
 
 private val SCENARIO_ALIASES: Map<String, Int> = mapOf(
-    "3" to 3,
-    "gl" to 3,
-    "grand_live" to 3,
-    "grand-live" to 3,
-    "grandlive" to 3,
     "5" to 5,
     "gm" to 5,
     "venus" to 5,

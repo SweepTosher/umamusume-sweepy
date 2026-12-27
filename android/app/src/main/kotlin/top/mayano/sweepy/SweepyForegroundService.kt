@@ -23,7 +23,7 @@ class SweepyForegroundService : Service() {
     private val refreshTick = object : Runnable {
         override fun run() {
             val runtime = SweepyApplication.runtime(this@SweepyForegroundService)
-            if (!runtime.engine.runner.running) {
+            if (!runtime.engine.automationRunning) {
                 shutdownService()
                 return
             }
@@ -44,15 +44,14 @@ class SweepyForegroundService : Service() {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
         )
 
-        if (intent?.action == ACTION_STOP_RUN) {
-            runtime.ioExecutor.execute {
-                runCatching { runtime.engine.stopRunner() }
-                mainHandler.post { shutdownService() }
+        when (intent?.action) {
+            ACTION_STOP_DAILIES -> runtime.engine.stopDailyRaces()
+            ACTION_STOP_RUN -> runtime.ioExecutor.execute {
+                if (runtime.engine.runner.running) runCatching { runtime.engine.stopRunner() }
             }
-            return START_NOT_STICKY
         }
 
-        if (!runtime.engine.runner.running) {
+        if (!runtime.engine.automationRunning) {
             shutdownService()
             return START_NOT_STICKY
         }
@@ -65,6 +64,7 @@ class SweepyForegroundService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         val runtime = SweepyApplication.runtime(this)
+        runtime.engine.stopDailyRaces()
         runtime.ioExecutor.execute { runCatching { runtime.engine.stopRunner() } }
         shutdownService()
     }
@@ -98,14 +98,19 @@ class SweepyForegroundService : Service() {
     }
 
     private fun buildNotification(runtime: SweepyRuntime): Notification {
-        val snap = runtime.engine.runner.snapshot()
+        val daily = runtime.engine.activeDailyStatus()
+        val snap = daily ?: runtime.engine.runner.snapshot()
         val turn = JsonCodec.asInt(snap["turn"], 0)
-        val lastAction = (snap["last_action"] ?: "Running career").toString()
+        val lastAction = (snap["last_action"] as? String).orEmpty().ifBlank { "Starting…" }
         val stats = JsonCodec.asMap(snap["stats"])
         val spd = JsonCodec.asInt(stats?.get("speed"), 0)
         val wit = JsonCodec.asInt(stats?.get("wit"), 0)
 
-        val title = if (turn > 0) "Sweepy · Turn $turn/78" else "Sweepy · Career Active"
+        val title = when {
+            daily != null -> "Sweepy · Auto-Dailies"
+            turn > 0 -> "Sweepy · Turn $turn/78"
+            else -> "Sweepy · Career Active"
+        }
         val body = if (turn > 0 && (spd > 0 || wit > 0)) {
             "$lastAction · SPD $spd · WIT $wit"
         } else {
@@ -117,7 +122,7 @@ class SweepyForegroundService : Service() {
         val openPending = PendingIntent.getActivity(this, 0, openIntent, PENDING_FLAGS)
 
         val stopIntent = Intent(this, SweepyForegroundService::class.java)
-            .setAction(ACTION_STOP_RUN)
+            .setAction(if (daily != null) ACTION_STOP_DAILIES else ACTION_STOP_RUN)
         val stopPending = PendingIntent.getService(this, 1, stopIntent, PENDING_FLAGS)
 
         return NotificationCompat.Builder(this, SweepyApplication.NOTIF_CHANNEL_ID)
@@ -136,6 +141,7 @@ class SweepyForegroundService : Service() {
         private const val NOTIF_ID = 3901
         private const val TICK_INTERVAL_MS = 2500L
         private const val WAKELOCK_TIMEOUT_MS = 4L * 60L * 60L * 1000L
+        private const val ACTION_STOP_DAILIES = "top.mayano.sweepy.action.STOP_DAILIES"
         private const val ACTION_STOP_RUN = "top.mayano.sweepy.action.STOP_RUN"
         private const val PENDING_FLAGS = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
 

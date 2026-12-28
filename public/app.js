@@ -16,11 +16,14 @@ const state = {
     credInterval: 3,
     runnerTimer: null,
     runnerPollInFlight: false,
-    delayTimer: null,
+    careerRefreshing: false,
+    careerStarting: false,
+    careerStopping: false,
+    settingWrites: new Map(),
     disconnected: false,
     keyMask: "",
     keyEditorOpen: false,
-    historySig: "",
+    historySig: null,
     pendingTempt: null,
     pendingBurn: null,
     pendingCmMode: null,
@@ -62,48 +65,43 @@ const state = {
     utilitiesFolio: "ledger",
     dailies: null,
     dailiesConfig: null,
+    dailiesSave: null,
     dailiesTimer: null,
     dailiesPollInFlight: false,
+    dailiesPending: false,
     userPickedScenario: false,
     modeSeq: 0,
     portraitManifest: null,
     portraitMetrics: new Map(),
-    portraitSlug: "",
-    historyCount: 0,
-    hasBanner: false,
+    cardNames: null,
+    cardBaseNames: null,
     runBaseElapsed: 0,
     runSyncAt: 0,
     runIsActive: false,
     elapsedTimer: null,
+    sessionEpoch: 0,
+    sessionReqSeq: 0,
+    sessionInFlight: null,
+    lastFreshRefreshAt: 0,
+    retryNotBeforeAt: 0,
 };
 
 const TOTAL_TURNS = 78;
 const CONNECTION_LOST = "Connection lost. Reconnecting...";
-const STATUS_NO_CAREER = "Start a career in-game to begin.";
+const STATUS_NO_CAREER = "Start a career in-game, then refresh.";
 const STATUS_FINISHED = "Start a new career in-game to run again.";
-const STATUS_FINISHED_ACTIVE = "Career complete. Buy skills and finish in-game.";
-const CAREER_STATUS_MESSAGES = [STATUS_NO_CAREER, STATUS_FINISHED, STATUS_FINISHED_ACTIVE];
+const STATUS_FINISHED_ACTIVE = "Buy skills and finish in-game.";
+const STATUS_REFRESH_FAILED = "Couldn’t refresh career.";
+const CAREER_STATUS_MESSAGES = [STATUS_NO_CAREER, STATUS_FINISHED, STATUS_FINISHED_ACTIVE, STATUS_REFRESH_FAILED];
 const DEFAULT_SCENARIOS = [
     {
-        scenario_id: 3,
-        roman: "I",
-        label: "Grand Live",
-        short_label: "GL",
-        models: [
-            { id: "scoremaxxer", index: "01", label: "Scoremaxxer", description: "Highest final rank score", unlocked: true },
-            { id: "parent_farmer", index: "02", label: "Parent Farmer", description: "Sparks, affinity & white factors", unlocked: false },
-            { id: "ace_factory", index: "03", label: "Ace Factory", description: "Champions Meeting specialist", unlocked: false },
-        ],
-    },
-    {
         scenario_id: 5,
-        roman: "II",
         label: "Grand Masters",
         short_label: "GM",
         models: [
-            { id: "scoremaxxer", index: "01", label: "Scoremaxxer", description: "Highest final rank score", unlocked: true },
-            { id: "parent_farmer", index: "02", label: "Parent Farmer", description: "Sparks, affinity & white factors", unlocked: true },
-            { id: "ace_factory", index: "03", label: "Ace Factory", description: "Champions Meeting specialist", unlocked: false },
+            { id: "scoremaxxer", label: "Scoremaxxer", unlocked: true },
+            { id: "parent_farmer", label: "Parent Farmer", unlocked: true },
+            { id: "ace_factory", label: "Ace Factory", unlocked: false },
         ],
     },
 ];
@@ -191,6 +189,11 @@ function adoptDeviceState(payload) {
     }
 }
 
+function bumpSessionEpoch() {
+    state.sessionEpoch += 1;
+    state.sessionInFlight = null;
+}
+
 async function pushBrainKey(session) {
     const key = readBrainKey();
     if (!key || !session || !session.brain || session.brain.has_api_key) {
@@ -198,6 +201,7 @@ async function pushBrainKey(session) {
     }
     try {
         await api("/api/config/brain", "POST", { api_key: key });
+        bumpSessionEpoch();
         return await refreshSession();
     } catch (error) {
         setFeedback("key-feedback", error.message, "err");
@@ -452,7 +456,7 @@ function getCmConfig(session) {
 
 function isCmSupportBlocked(session) {
     const activeSession = session || state.session;
-    if (!activeSession || !activeSession.cm_enabled) {
+    if (!activeSession || !activeSession.cm_enabled || state.selectedMode !== "ace_factory") {
         return false;
     }
     const cfg = getCmConfig(activeSession);
@@ -519,17 +523,48 @@ function formatVeteranOption(v) {
     return `${v.name} · ${v.rank_score} pts · ${st} (${s.join("/")})`;
 }
 
-function formatVeteranSummary(v) {
-    if (!v) {
-        return "None selected";
+function renderTeammate(info, veteran) {
+    const portrait = state.portraitManifest?.[slugifyPortraitName(veteran.name)];
+    info.replaceChildren();
+    if (portrait) {
+        const frame = make("div", "mate-portrait");
+        const image = make("img", "");
+        image.alt = "";
+        image.addEventListener("load", () => fitPortraitBox(frame, image));
+        image.src = portrait.file;
+        frame.append(image);
+        info.append(frame);
+        if (image.complete && image.naturalWidth) requestAnimationFrame(() => fitPortraitBox(frame, image));
     }
-    const st = STYLE_SHORT[Number(v.running_style || 2)] || "?";
-    const s = v.stats || [0, 0, 0, 0, 0];
-    const gr = v.proper_ground || [1, 1];
-    const ds = v.proper_distance || [1, 1, 1, 1];
-    const gTxt = `Turf:${APT_GRADES[gr[0]] || "?"} Dirt:${APT_GRADES[gr[1]] || "?"}`;
-    const dTxt = `S:${APT_GRADES[ds[0]] || "?"} M:${APT_GRADES[ds[1]] || "?"} Md:${APT_GRADES[ds[2]] || "?"} L:${APT_GRADES[ds[3]] || "?"}`;
-    return `Rank ${v.rank_score} · ${st} · Spd ${s[0]} Sta ${s[1]} Pow ${s[2]} Gut ${s[3]} Wit ${s[4]} · ${gTxt} · ${dTxt} · ${v.skill_count} skills`;
+    const stats = make("div", "mate-stats");
+    ["Speed", "Stam", "Power", "Guts", "Wit"].forEach((label, i) => {
+        const item = make("span", "", label);
+        item.append(make("strong", "", fmtNum(veteran.stats?.[i])));
+        stats.append(item);
+    });
+    const grades = [...(veteran.proper_ground || [1,1]), ...(veteran.proper_distance || [1,1,1,1])];
+    const aptitudes = make("div", "mate-aptitudes");
+    ["Turf", "Dirt", "Sprint", "Mile", "Medium", "Long"].forEach((label, i) => {
+        const item = make("span", "", label + " ");
+        item.append(make("b", grades[i] >= 7 ? "is-fit" : "", APT_GRADES[grades[i]] || "?"));
+        aptitudes.append(item);
+    });
+    const identity = make("div", "mate-identity");
+    identity.append(make("strong", "", veteran.name), make("span", "",
+        [fmtNum(veteran.rank_score) + " pts", STYLE_SHORT[veteran.running_style || 2], veteran.skill_count + " skills"].filter(Boolean).join(" · ")));
+    info.append(identity, stats, aptitudes);
+}
+
+function saveSetting(path, value) {
+    const post = () => api(path, "POST", value);
+    const previous = state.settingWrites.get(path);
+    const request = previous ? previous.then(post, post) : post();
+    state.settingWrites.set(path, request);
+    const complete = () => {
+        if (state.settingWrites.get(path) === request) state.settingWrites.delete(path);
+    };
+    request.then(complete, complete);
+    return request;
 }
 
 async function saveCmConfig(patch) {
@@ -558,7 +593,7 @@ async function saveCmConfig(patch) {
     renderRunner((state.session || {}).runner);
     const seq = ++state.cmSeq;
     try {
-        const res = await api("/api/settings/cm", "POST", next);
+        const res = await saveSetting("/api/settings/cm", next);
         if (seq !== state.cmSeq) {
             return;
         }
@@ -713,7 +748,7 @@ function getLiveWireAptitudes(session) {
             source: "wire",
         };
     }
-    const rApts = session && session.runner && session.runner.aptitudes;
+    const rApts = career?.active && session.runner?.aptitudes;
     if (rApts && Array.isArray(rApts.ground) && Array.isArray(rApts.distance)) {
         return {
             ground: rApts.ground.slice(0, 2).map((x) => Number(x || 1)),
@@ -786,9 +821,10 @@ function parentRaceMatchesQuery(race, q) {
 function getParentRaceHistoryByProgram(session) {
     const out = new Map();
     const career = session && session.account && session.account.career;
-    const rh = (career && Array.isArray(career.race_history) && career.race_history.length)
-        ? career.race_history
-        : ((session && session.runner && Array.isArray(session.runner.race_history)) ? session.runner.race_history : []);
+    const runner = session?.runner;
+    const live = runner?.running && runner.turn > 0 && Array.isArray(runner.race_history);
+    const rh = live ? runner.race_history : Array.isArray(career?.race_history)
+        ? career.race_history : (runner?.race_history || []);
     for (const row of rh) {
         if (row && Number(row.turn) > 0 && Number(row.program_id) > 0) {
             out.set(`${Number(row.turn)}:${Number(row.program_id)}`, row);
@@ -833,6 +869,10 @@ function autoSelectParentRaces(maxGrade) {
     const apts = getEffectiveParentAptitudes(session);
     const minApt = Number(state.parentMinApt || 7);
     const mandatoryTurns = getParentMandatoryTurns(session, catalog);
+    const career = activeCareerInfo(session);
+    const firstTurn = Math.max(14, Number(career?.turn || 0));
+    if (session?.runner?.running || firstTurn > 72) return;
+    const raced = new Set(career ? [...getParentRaceHistoryByProgram(session).values()].map(row => Number(row.turn)) : []);
 
     const bestForTurn = (t) => {
         const tRow = byTurn.get(t);
@@ -877,12 +917,14 @@ function autoSelectParentRaces(maxGrade) {
     };
 
     const NEG = -1e12;
-    let dp = [0, NEG, NEG];
+    const streak = raced.has(firstTurn - 1) ? (raced.has(firstTurn - 2) ? 2 : 1) : 0;
+    let dp = [NEG, NEG, NEG];
+    dp[streak] = 0;
     const trace = new Map();
     const cands = new Map();
 
-    for (let t = 14; t <= 72; t += 1) {
-        const isMand = Boolean(mandatoryTurns[String(t)]);
+    for (let t = firstTurn; t <= 72; t += 1) {
+        const isMand = Boolean(mandatoryTurns[String(t)]) || raced.has(t);
         const cand = isMand ? null : bestForTurn(t);
         cands.set(t, cand);
         const ndp = [NEG, NEG, NEG];
@@ -936,7 +978,7 @@ function autoSelectParentRaces(maxGrade) {
     }
     const nextSched = {};
     let curS = bestEnd;
-    for (let t = 72; t >= 14; t -= 1) {
+    for (let t = 72; t >= firstTurn; t -= 1) {
         const info = trace.get(t)[curS];
         if (!info) {
             break;
@@ -958,7 +1000,7 @@ function summarizeParentConfig(cfg) {
     const nSched = Object.keys(cfg.race_schedule || {}).length;
     const nSkills = (cfg.target_skills || []).length;
     const nLocks = Object.keys(cfg.event_locks || {}).length;
-    const base = nSched === 0 ? "Free Train" : `${nSched} race${nSched === 1 ? "" : "s"}`;
+    const base = nSched === 0 ? "Free" : `${nSched} race${nSched === 1 ? "" : "s"}`;
     const totalEv = nSkills + nLocks;
     if (totalEv === 0) {
         return base;
@@ -988,7 +1030,7 @@ async function saveParentConfig(patch) {
     const seq = ++state.parentSeq;
     state.parentPendingSaves += 1;
     try {
-        const res = await api("/api/settings/parent", "POST", next);
+        const res = await saveSetting("/api/settings/parent", next);
         if (seq !== state.parentSeq) {
             return;
         }
@@ -1013,14 +1055,14 @@ function openParentTurnModal(turn) {
     state.parentModalTurn = Number(turn);
     state.parentModalGrade = 0;
     renderParentTurnModal(state.session);
+    if (!$("parent-turn-modal").hidden) $("parent-modal-close-btn").focus({preventScroll:true});
 }
 
 function closeParentTurnModal() {
+    const turn = state.parentModalTurn;
     state.parentModalTurn = null;
-    const modal = $("parent-turn-modal");
-    if (modal) {
-        modal.hidden = true;
-    }
+    $("parent-turn-modal").hidden = true;
+    if (turn) document.querySelector(`#parent-calendar-grid [data-turn="${turn}"]`)?.focus({preventScroll:true});
 }
 
 function renderParentTurnModal(session) {
@@ -1242,11 +1284,10 @@ function renderParentPanel(session) {
     const apts = getEffectiveParentAptitudes(session);
     const minApt = Number(state.parentMinApt || 7);
     const mandatoryTurns = getParentMandatoryTurns(session, catalog);
-    const raceHistory = getParentRaceHistoryByProgram(session);
-    const career = session && session.account && session.account.career;
+    const career = activeCareerInfo(session);
+    const raceHistory = career ? getParentRaceHistoryByProgram(session) : new Map();
     const careerActive = Boolean(career && career.active === true);
-    const runnerFinished = Boolean(session && session.runner && session.runner.finished === true);
-    const curTurn = careerActive && !runnerFinished ? Number(career.turn || 0) : 0;
+    const curTurn = careerActive ? Number(career.turn || 0) : 0;
 
     const summaryPill = $("parent-summary-pill");
     if (summaryPill) {
@@ -1264,7 +1305,7 @@ function renderParentPanel(session) {
     if (brainWarn) {
         if (brain.online && !hasParentModel) {
             brainWarn.style.display = "block";
-            brainWarn.textContent = "Connected server does not advertise the GM Parent Farmer model yet.";
+            brainWarn.textContent = "Parent Farmer is unavailable on this server.";
         } else {
             brainWarn.style.display = "none";
             brainWarn.textContent = "";
@@ -1280,10 +1321,10 @@ function renderParentPanel(session) {
     let nG2 = 0;
     let nG3 = 0;
     let nOP = 0;
-    const raceTurnsSet = new Set();
+    const raceTurnsSet = new Set(careerActive ? [...raceHistory.values()].map(row => Number(row.turn)) : []);
     for (const tk of schedKeys) {
         const tNum = Number(tk);
-        raceTurnsSet.add(tNum);
+        if (tNum >= curTurn) raceTurnsSet.add(tNum);
         const info = lookup.get(`${tk}:${Number(sched[tk])}`);
         const g = info ? Number(info.grade) : 400;
         if (g === 100) nG1 += 1;
@@ -1292,7 +1333,7 @@ function renderParentPanel(session) {
         else nOP += 1;
     }
     for (const mtk of Object.keys(mandatoryTurns)) {
-        raceTurnsSet.add(Number(mtk));
+        if (Number(mtk) >= curTurn) raceTurnsSet.add(Number(mtk));
     }
     const streakTurns = new Set();
     for (let t = 14; t <= 72; t += 1) {
@@ -1343,7 +1384,7 @@ function renderParentPanel(session) {
             const isOver = Boolean(apts.source === "override" && baseArr && baseArr[idx] !== val);
             const chip = make("button", `parent-apt-chip${isOver ? " is-override" : ""}`);
             chip.type = "button";
-            chip.title = `${label}: ${APT_GRADES[val] || "?"} (click to cycle)`;
+            chip.title = "Cycle aptitude";
             chip.append(make("span", "", label));
             chip.append(make("span", `parent-apt-grade ${parentAptTone(val)}`.trim(), APT_GRADES[val] || "~"));
             chip.addEventListener("click", () => cycleApt(kind, idx));
@@ -1395,7 +1436,7 @@ function renderParentPanel(session) {
     for (const id of ["parent-auto-g1-btn", "parent-auto-g2-btn", "parent-auto-g3-btn"]) {
         const b = $(id);
         if (b) {
-            b.disabled = running;
+            b.disabled = running || curTurn > 72;
         }
     }
     const clearBtn = $("parent-sched-clear-btn");
@@ -1495,6 +1536,7 @@ function renderParentPanel(session) {
                     const card = make("button", `parent-plan-card${isGoal ? " is-goal" : ""}${streakTurns.has(it.turn) && !isGoal ? " is-streak" : ""}`);
                     card.type = "button";
                     card.disabled = isGoal;
+                    card.dataset.turn = String(it.turn);
 
                     const frame = make("div", "parent-banner-frame");
                     if (bannerSet.size === 0 || bannerSet.has(rid)) {
@@ -1548,7 +1590,7 @@ function renderParentPanel(session) {
                 calHost.append(group);
             }
             if (!renderedAny) {
-                calHost.append(make("div", "parent-empty-state", q ? "No scheduled races match that search." : "No races scheduled."));
+                calHost.append(make("div", "parent-empty-state", q ? "No matching races." : "No races scheduled."));
             }
         } else {
             const yr = PARENT_YEARS.find((y) => y.key === state.parentYearView) || PARENT_YEARS[1];
@@ -1557,8 +1599,8 @@ function renderParentPanel(session) {
                     .filter((other) => other.key !== yr.key && (yearHits.get(other.key) || 0) > 0)
                     .map((other) => `${other.title} (${yearHits.get(other.key)})`);
                 const note = otherHits.length
-                    ? `No matches in ${yr.title}. Matches in ${otherHits.join(", ")}.`
-                    : "No races match that search.";
+                    ? `None in ${yr.title}. Matches in ${otherHits.join(", ")}.`
+                    : "No matching races.";
                 calHost.append(make("div", "parent-search-note", note));
             }
             const grid = make("div", "parent-year-slots");
@@ -1573,7 +1615,7 @@ function renderParentPanel(session) {
                 const activeRace = goalInfo || schedInfo;
                 const isGoal = Boolean(goalInfo);
                 const histRow = raceHistory.get(`${t}:${activeRace ? activeRace.program_id : 0}`) || null;
-                const isPast = curTurn > 1 && curTurn <= 72 && t < curTurn;
+                const isPast = t < curTurn;
                 const isCur = curTurn > 0 && curTurn <= 72 && t === curTurn;
                 if (!hasVolRaces && !goalInfo && !schedInfo) {
                     continue;
@@ -1595,10 +1637,16 @@ function renderParentPanel(session) {
                 );
                 btn.type = "button";
                 btn.disabled = isGoal;
+                btn.dataset.turn = String(t);
 
+                cell.classList.add(t % 2 ? "early" : "late");
+                cell.style.setProperty("--month", Math.ceil(t / 2) - Math.ceil(yr.startTurn / 2) + 1);
                 let rmBtn = null;
-                const foot = make("div", "parent-turn-foot");
-                foot.append(make("span", "parent-turn-date", parentTurnLabel(t)));
+                const foot = make("span", "parent-turn-foot");
+                const [month, half] = parentTurnLabel(t).split(" ");
+                const date = make("span", "parent-turn-date");
+                date.append(make("b", "", month), make("span", "", half));
+                btn.append(date);
 
                 if (activeRace) {
                     const rid = Number(activeRace.race_id);
@@ -1606,19 +1654,20 @@ function renderParentPanel(session) {
                     const surfTxt = Number(activeRace.ground) === 2 ? "Dirt" : "Turf";
                     btn.title = `T${t} ${parentFullTurnLabel(t)} · ${activeRace.name} (${activeRace.grade_label} ${activeRace.distance}m ${surfTxt})`;
 
+                    const booking = make("span", "parent-entry");
+                    booking.append(make("strong", "parent-available-name", activeRace.name),
+                        make("span", "parent-available-info", `${activeRace.grade_label} · ${surfTxt} ${activeRace.distance}m`));
+                    btn.append(booking);
                     if (bannerSet.size === 0 || bannerSet.has(rid)) {
                         const img = document.createElement("img");
                         img.src = `/assets/parent/races/${rid}.webp`;
-                        img.alt = activeRace.name;
+                        img.alt = "";
                         img.loading = "lazy";
                         btn.append(img);
-                    } else {
-                        btn.append(make("span", "parent-banner-fallback", activeRace.name || activeRace.grade_label || "RACE"));
                     }
-
                     const tagText = isGoal
                         ? (histRow && Number(histRow.result_rank) === 1 ? "WON" : "GOAL")
-                        : `${activeRace.grade_label} · ${APT_GRADES[sc.gApt] || "?"}/${APT_GRADES[sc.dApt] || "?"}`;
+                        : `${APT_GRADES[sc.gApt] || "?"}/${APT_GRADES[sc.dApt] || "?"}`;
                     const tagCls = isGoal ? "parent-turn-tag is-goal" : `parent-turn-tag${sc.min < minApt ? " is-warn" : ""}`;
                     foot.append(make("span", tagCls, tagText));
 
@@ -1643,33 +1692,32 @@ function renderParentPanel(session) {
                     const bestCompat = compatRaces[0] || null;
                     btn.title = bestCompat
                         ? `T${t} ${parentFullTurnLabel(t)} · ${bestCompat.grade_label} ${bestCompat.name} (${compatRaces.length} matching)`
-                        : `T${t} ${parentFullTurnLabel(t)} · Pick voluntary race`;
-                    if (isSearchHit && searchMatches.length > 0) {
-                        const topMatch = searchMatches[0];
-                        const hitWrap = make("div", "parent-turn-hit");
-                        hitWrap.append(buildParentGradeBadge(topMatch.grade, topMatch.grade_label));
-                        hitWrap.append(make("span", "parent-turn-hit-name", topMatch.name));
-                        if (searchMatches.length > 1) {
-                            hitWrap.append(make("span", "parent-turn-hit-more", `+${searchMatches.length - 1} more`));
-                        }
-                        btn.append(hitWrap);
+                        : `T${t} ${parentFullTurnLabel(t)} · Add race`;
+                    const choices = isSearchHit ? searchMatches : compatRaces;
+                    const first = choices[0];
+                    if (first) {
+                        const surface = Number(first.ground) === 2 ? "Dirt" : "Turf";
+                        const more = choices.length > 1 ? ` · +${choices.length - 1}` : "";
+                        const entry = make("span", "parent-entry");
+                        entry.append(make("span", "parent-available-name", first.name),
+                            make("span", "parent-available-info", `${surface} ${first.distance}m${more}`));
+                        btn.append(entry);
                     } else {
-                        btn.append(make("span", `parent-turn-plus${bestCompat ? " has-avail" : ""}`, "+"));
+                        btn.append(make("span", "parent-turn-plus", "Add"));
                     }
                     btn.addEventListener("click", () => openParentTurnModal(t));
                     if (isCur) {
                         foot.append(make("span", "parent-turn-tag is-now", "NOW"));
-                    } else if (bestCompat && Number(bestCompat.grade) <= 300) {
-                        const gCls = Number(bestCompat.grade) === 100 ? "is-g1" : (Number(bestCompat.grade) === 200 ? "is-g2" : "is-g3");
-                        foot.append(make("span", `parent-turn-avail ${gCls}`, bestCompat.grade_label));
+                    } else if (first && Number(first.grade) <= 300) {
+                        const grade = Number(first.grade);
+                        foot.append(make("span", "parent-turn-avail is-g" + grade / 100, first.grade_label));
                     }
                 }
-
+                btn.append(foot);
                 cell.append(btn);
                 if (rmBtn) {
                     cell.append(rmBtn);
                 }
-                cell.append(foot);
                 grid.append(cell);
             }
             calHost.append(grid);
@@ -1788,19 +1836,16 @@ function renderParentPanel(session) {
         const folios = [
             {
                 id: "schedule",
-                roman: "I",
                 label: "Race Schedule",
                 meta: schedKeys.length > 0 ? String(schedKeys.length) : "Free",
             },
             {
                 id: "filters",
-                roman: "II",
                 label: "Skill Filters",
                 meta: narrowedRows > 0 ? String(narrowedRows) : "All",
             },
             {
                 id: "events",
-                roman: "III",
                 label: "Event Choices",
                 meta: nEvActive > 0 ? String(nEvActive) : "Bot",
             },
@@ -1976,7 +2021,7 @@ function resolveParentEventLockClient(evCatalog, ev, evKey, targetSkills, eventL
 
 function getActiveDeckInfo(session) {
     const career = session && session.account && session.account.career;
-    const runner = session && session.runner;
+    const runner = career?.active && session.runner;
     const cardId = String((career && career.card_id) || (runner && runner.card_id) || "");
     const rawSups = (career && Array.isArray(career.support_card_ids) && career.support_card_ids.length)
         ? career.support_card_ids
@@ -2061,7 +2106,7 @@ function renderParentEventsBlock(session, cfg, running) {
         const list = $("parent-event-list");
         if (list && !list.childElementCount) {
             list.innerHTML = "";
-            list.append(make("div", "parent-pick-empty", "Loading event catalog..."));
+            list.append(make("div", "parent-pick-empty", "Loading events…"));
         }
         return;
     }
@@ -2249,7 +2294,7 @@ function renderParentEventsBlock(session, cfg, running) {
             if (deckToggleWrap) deckToggleWrap.hidden = false;
             if (deckToggleBtn) {
                 deckToggleBtn.textContent = state.parentDeckSkillsOpen
-                    ? `Hide deck skills (${availDeckSkills.length})`
+                    ? `Hide deck (${availDeckSkills.length})`
                     : `From deck (${availDeckSkills.length})`;
                 deckToggleBtn.setAttribute("aria-expanded", String(state.parentDeckSkillsOpen));
             }
@@ -2429,9 +2474,7 @@ function renderParentEventsBlock(session, cfg, running) {
             titlesEl.append(make("span", "parent-ev-owner", rec.ownerLabel));
             titlesEl.append(make("span", "parent-ev-title", String(ev.title || `Event ${ev.sid}`)));
             headEl.append(titlesEl);
-            if (hasManual) {
-                headEl.append(make("span", "parent-ev-badge is-pinned", `Pinned · C${manualIdx + 1}`));
-            } else if (resolved && resolved.tier === "skill") {
+            if (!hasManual && resolved && resolved.tier === "skill") {
                 headEl.append(make("span", "parent-ev-badge is-auto", resolved.label));
             }
             rowEl.append(headEl);
@@ -2441,8 +2484,8 @@ function renderParentEventsBlock(session, cfg, running) {
             botBtn.type = "button";
             botBtn.disabled = running || !hasManual;
             botBtn.title = hasManual
-                ? "Unpin and let Bot decide"
-                : (resolved ? "Controlled by Target Skill" : "Bot chooses automatically");
+                ? "Use bot"
+                : (resolved ? "Set by target skill" : "Auto");
             botBtn.addEventListener("click", () => {
                 if (running || !hasManual) return;
                 const nextLocks = { ...eventLocks };
@@ -2462,7 +2505,7 @@ function renderParentEventsBlock(session, cfg, running) {
                 const chBtn = make("button", cls);
                 chBtn.type = "button";
                 chBtn.disabled = running;
-                chBtn.title = isPinCh ? "Click to unpin" : `Pin Choice ${ci + 1}`;
+                chBtn.title = isPinCh ? "Unpin" : `Pin choice ${ci + 1}`;
                 chBtn.setAttribute("aria-pressed", String(isPinCh));
                 chBtn.append(make("span", "parent-ev-ch-num", String(ci + 1)));
                 chBtn.append(make("span", "parent-ev-ch-text", String(ch.s || `Choice ${ci + 1}`)));
@@ -2539,29 +2582,13 @@ function renderCmPanel(session) {
     }
 
     const brain = (session && session.brain) || {};
-    const brainBadge = $("cm-brain-badge");
     const brainWarn = $("cm-brain-warning");
     const hCm = brain.health && typeof brain.health.cm_mode === "boolean" ? brain.health.cm_mode : null;
     const hHasCm = brain.health && typeof brain.health.has_cm_model === "boolean" ? brain.health.has_cm_model : hCm;
-    if (brainBadge) {
-        if (!brain.online) {
-            brainBadge.textContent = "OFFLINE";
-            brainBadge.className = "runner-state is-idle";
-        } else if (hCm === true) {
-            brainBadge.textContent = "CM MODEL";
-            brainBadge.className = "runner-state is-finished";
-        } else if (hHasCm === true) {
-            brainBadge.textContent = "CM + SCORE READY";
-            brainBadge.className = "runner-state is-finished";
-        } else {
-            brainBadge.textContent = "SCOREMAXXER";
-            brainBadge.className = "runner-state is-error";
-        }
-    }
     if (brainWarn) {
         if (brain.online && hCm === false && hHasCm !== true) {
             brainWarn.style.display = "block";
-            brainWarn.textContent = "Connected brain server reports cm_mode=false (Scoremaxxer checkpoint). Restart mayano-api with MAYANO_CM_MODE=1 or MAYANO_CM_MODEL_PATH to serve the CM champion.";
+            brainWarn.textContent = "Champions Meeting is unavailable on this server.";
         } else {
             brainWarn.style.display = "none";
             brainWarn.textContent = "";
@@ -2579,7 +2606,7 @@ function renderCmPanel(session) {
         }
         const customOpt = document.createElement("option");
         customOpt.value = "custom";
-        customOpt.textContent = "Custom (uma.moe)";
+        customOpt.textContent = "Custom";
         presetSel.append(customOpt);
         const matched = findMatchingPreset(presets, cfg);
         presetSel.value = matched ? matched.slug : "custom";
@@ -2690,16 +2717,8 @@ function renderCmPanel(session) {
     const needTwoMates = roleNum === 2 || roleNum === 3 || isAceDebuffer;
 
     const hint = $("cm-role-hint");
-    const roleHints = {
-        0: "Solo: evaluates this Uma's own individual winrate (0 teammates).",
-        1: isAceDebuffer
-            ? "Ace (Debuffer target): select your 2 veteran ace teammates below so the model trains around them."
-            : "Ace: optional 0-2 veteran teammates (blank = auto-supplied mates).",
-        2: "Support (Debuffer): evaluates full 3-Uma team winrate around your 2 selected veterans. Requires 2 distinct veterans.",
-        3: "Support (Blocker): Front-runner blocker serving your 2 selected veterans. Requires 2 distinct veterans.",
-    };
     if (hint) {
-        hint.textContent = roleHints[roleNum] || "";
+        hint.textContent = roleNum === 1 && !needTwoMates ? "Teammates optional" : "";
     }
 
     const matesArea = $("cm-mates-area");
@@ -2715,7 +2734,7 @@ function renderCmPanel(session) {
         : vets;
     const countNode = $("cm-vet-count");
     if (countNode) {
-        countNode.textContent = `${vets.length} veteran${vets.length === 1 ? "" : "s"}`;
+        countNode.textContent = q ? `${filtered.length} of ${vets.length}` : `${vets.length} veteran${vets.length === 1 ? "" : "s"}`;
     }
 
     const mateIds = Array.isArray(cfg.mate_ids) ? cfg.mate_ids : [null, null];
@@ -2731,7 +2750,7 @@ function renderCmPanel(session) {
             sel.innerHTML = "";
             const blank = document.createElement("option");
             blank.value = "";
-            blank.textContent = needTwoMates ? "~ Select veteran teammate ~" : "Auto-supplied / None";
+            blank.textContent = needTwoMates ? "Select veteran" : "Auto";
             sel.append(blank);
             const listForSlot = [...filtered];
             if (curTid && byTid.has(curTid) && !listForSlot.some((v) => Number(v.trained_chara_id) === curTid)) {
@@ -2752,11 +2771,11 @@ function renderCmPanel(session) {
         }
         if (info) {
             if (curTid && byTid.has(curTid)) {
-                info.textContent = formatVeteranSummary(byTid.get(curTid));
+                renderTeammate(info, byTid.get(curTid));
             } else if (curTid) {
                 info.textContent = `Saved veteran #${curTid}`;
             } else {
-                info.textContent = needTwoMates ? "Required: select a veteran teammate" : "Auto-supplied by model / None";
+                info.textContent = "";
             }
         }
     }
@@ -2766,8 +2785,8 @@ function renderCmPanel(session) {
         if (isCmSupportBlocked(session)) {
             warn.style.display = "block";
             warn.textContent = isAceDebuffer
-                ? "Targeting a debuffer build: select your 2 veteran ace teammates below."
-                : "Support mode requires selecting 2 distinct veteran teammates before starting.";
+                ? "Choose two different aces for this debuffer."
+                : "Choose two different teammates for this support.";
         } else {
             warn.style.display = "none";
             warn.textContent = "";
@@ -2826,7 +2845,8 @@ function activeCareerMatchesSelection(session) {
     if (!career) {
         return false;
     }
-    return Number(career.scenario_id) === Number(state.selectedScenario) && isSelectionUnlocked(session);
+    return Number(career.scenario_id) === Number(state.selectedScenario) && isSelectionUnlocked(session) &&
+        !isRunnerFinishedInView(session, state.selectedScenario);
 }
 
 function slugifyPortraitName(rawName) {
@@ -2843,12 +2863,6 @@ function slugifyPortraitName(rawName) {
 function extractPortraitVariant(rawName) {
     const match = /\(([^)]+)\)\s*$/.exec(String(rawName || "").trim());
     return match ? match[1].trim() : "";
-}
-
-function titleCaseWords(text) {
-    return String(text || "")
-        .toLowerCase()
-        .replace(/\b([a-z])/g, (_, ch) => ch.toUpperCase());
 }
 
 function computePortraitMetrics(img) {
@@ -2963,132 +2977,28 @@ function computePortraitMetrics(img) {
     }
 }
 
-function targetShowcaseRem() {
-    if (window.innerWidth <= 960) {
-        return 14.4;
-    }
-    const rows = Math.max(0, Number(state.historyCount || 0));
-    const bannerDrop = state.hasBanner ? 2.0 : 0;
-    const base = rows === 0 ? 19.0 : Math.max(15.6, 18.8 - Math.min(rows, 5) * 0.52);
-    return Math.max(14.8, base - bannerDrop);
+function fitPortraitBox(frame, img) {
+    if (!frame || !img || img.hidden || !img.complete || !img.naturalWidth || !frame.clientWidth || !frame.clientHeight) return;
+    const m = computePortraitMetrics(img);
+    const width = frame.clientWidth;
+    const height = frame.clientHeight;
+    const headSpan = Math.max(0.24, (m.y1 - m.y0) * 0.31);
+    const scale = Math.min(width / (m.natW * Math.max(0.42, m.coreW * 0.92)), height / (m.natH * headSpan));
+    const w = m.natW * scale;
+    const h = m.natH * scale;
+    const x = width / 2 - m.xCore * w;
+    const padTop = Math.max(3, Math.round(height * 0.05));
+    img.style.width = w + "px";
+    img.style.height = h + "px";
+    img.style.left = x + "px";
+    img.style.top = (padTop - m.y0 * h) + "px";
 }
 
 function fitPortraitToStage() {
-    const showcase = $("folio-showcase");
-    const stage = $("trainee-art-stage");
-    const vp = $("trainee-art-viewport");
-    const img = $("career-art-img");
-    if (!showcase || !stage || !vp || !img) {
-        return;
-    }
-
-    const desktop = window.innerWidth > 960;
-    const hRem = targetShowcaseRem();
-    if (desktop) {
-        showcase.style.setProperty("--showcase-h", `${hRem.toFixed(2)}rem`);
-    } else {
-        showcase.style.removeProperty("--showcase-h");
-        showcase.style.removeProperty("--folio-col");
-    }
-
-    if (img.hidden || !img.complete || img.naturalWidth < 2 || img.naturalHeight < 2) {
-        vp.classList.remove("is-vignetted");
-        return;
-    }
-
-    const m = computePortraitMetrics(img);
-    const natW = img.naturalWidth;
-    const natH = img.naturalHeight;
-    const bwPx = Math.max(1, (m.x1 - m.x0) * natW);
-    const bhPx = Math.max(1, (m.y1 - m.y0) * natH);
-    const upperPx = Math.max(1, m.upperW * natW);
-    const corePx = Math.max(1, m.coreW * natW);
-    const figAspect = bhPx / bwPx;
-
-    const displayFrac = figAspect <= 1.45
-        ? 0.94
-        : Math.max(0.46, Math.min(0.84, 1.30 - 0.25 * figAspect));
-
-    if (desktop) {
-        const subRatio = upperPx / Math.max(bhPx * displayFrac, 1);
-        const colRem = Math.max(12.2, Math.min(17.4, hRem * subRatio * 1.12 + 1.35));
-        showcase.style.setProperty("--folio-col", `${colRem.toFixed(2)}rem`);
-    }
-
-    const rect = vp.getBoundingClientRect();
-    const vw = rect.width;
-    const vh = rect.height;
-    if (vw < 8 || vh < 8) {
-        return;
-    }
-
-    const isMedallion = vh <= 165 && vw <= 145;
-    let scale;
-    let drawW;
-    let drawH;
-    let left;
-    let top;
-
-    if (isMedallion) {
-        const headCropFrac = figAspect < 1.15 ? 0.56 : 0.34;
-        const scaleByBody = vh / Math.max(bhPx * headCropFrac, 1);
-        const scaleMinW = vw / Math.max(bwPx * 0.94, corePx * 1.35, 1);
-        const scaleMaxCore = (vw * 1.42) / Math.max(corePx, 1);
-        scale = Math.max(scaleMinW, Math.min(scaleByBody, scaleMaxCore));
-        drawW = natW * scale;
-        drawH = natH * scale;
-        top = Math.round(vh * 0.04) - m.y0 * drawH;
-        left = vw * 0.5 - m.xCore * drawW;
-        const opLeft = m.x0 * drawW;
-        const opRight = m.x1 * drawW;
-        if (opRight - opLeft >= vw) {
-            left = Math.min(-opLeft, Math.max(vw - opRight, left));
-        } else {
-            left = vw * 0.5 - ((m.x0 + m.x1) * 0.5) * drawW;
-        }
-        const opH = (m.y1 - m.y0) * drawH;
-        vp.classList.toggle("is-vignetted", opH > vh + 5);
-    } else {
-        const scaleFull = Math.min(vw / bwPx, vh / bhPx);
-        const scaleFillH = vh / Math.max(bhPx * displayFrac, 1);
-        const scaleFillW = (vw * 0.95) / Math.max(upperPx, bwPx * 0.65);
-        const maxSafeCore = (vw * 1.08) / corePx;
-        scale = Math.max(scaleFull, Math.min(Math.max(scaleFillH, scaleFillW * 0.96), maxSafeCore));
-
-        drawW = natW * scale;
-        drawH = natH * scale;
-        const opH = (m.y1 - m.y0) * drawH;
-        const opW = (m.x1 - m.x0) * drawW;
-
-        if (opH <= vh + 5) {
-            top = vh - m.y1 * drawH - 1;
-            left = vw * 0.5 - ((m.x0 + m.x1) * 0.5) * drawW;
-            vp.classList.remove("is-vignetted");
-        } else {
-            top = Math.round(vh * 0.03) - m.y0 * drawH;
-            left = vw * 0.5 - m.xCore * drawW;
-            if (opW <= vw) {
-                left = vw * 0.5 - ((m.x0 + m.x1) * 0.5) * drawW;
-            }
-            vp.classList.add("is-vignetted");
-        }
-    }
-
-    img.style.width = `${((drawW / vw) * 100).toFixed(3)}%`;
-    img.style.height = `${((drawH / vh) * 100).toFixed(3)}%`;
-    img.style.left = `${((left / vw) * 100).toFixed(3)}%`;
-    img.style.top = `${((top / vh) * 100).toFixed(3)}%`;
-}
-
-function monogramForName(name) {
-    const parts = String(name || "").trim().split(/\s+/).filter(Boolean);
-    if (!parts.length) {
-        return "改三";
-    }
-    if (parts.length === 1) {
-        return parts[0].slice(0, 2).toUpperCase();
-    }
-    return `${parts[0][0] || ""}${parts[parts.length - 1][0] || ""}`.toUpperCase();
+    fitPortraitBox($("folio-showcase"), $("career-art-img"));
+    document.querySelectorAll(".mate-portrait").forEach((frame) => {
+        fitPortraitBox(frame, frame.querySelector("img"));
+    });
 }
 
 function setFolioText(id, value) {
@@ -3155,6 +3065,8 @@ function isRunnerFinishedInView(session, viewScen) {
     }
     const career = activeCareerInfo(session);
     if (career && Number(career.scenario_id || 0) === scen) {
+        if (career.single_mode_chara_id && runner.single_mode_chara_id &&
+            String(career.single_mode_chara_id) !== String(runner.single_mode_chara_id)) return false;
         const cCid = String(career.card_id || "");
         const rCid = String(runner.card_id || "");
         if (cCid && rCid && cCid !== rCid) {
@@ -3164,45 +3076,6 @@ function isRunnerFinishedInView(session, viewScen) {
     return true;
 }
 
-function formatFinishedMeta(runner) {
-    const result = (runner && runner.result) || {};
-    const turn = Number(pick(result.turn, pick(runner && runner.turn, 0))) || 0;
-    const parts = [];
-    if (turn > 0) {
-        parts.push(`TURN ${turn} / ${TOTAL_TURNS}`);
-    }
-    if (result.rank_score != null) {
-        const scoreNum = Number(result.rank_score);
-        const scoreStr = Number.isFinite(scoreNum) ? scoreNum.toLocaleString("en-US") : String(result.rank_score);
-        parts.push(`SCORE ${scoreStr}`);
-    }
-    if (result.rank != null) {
-        parts.push(`RANK ${result.rank}`);
-    }
-    return parts.join(" · ") || "COMPLETE";
-}
-
-function formatFinishedActiveLine(runner) {
-    const result = (runner && runner.result) || {};
-    const parts = [];
-    if (result.rank_score != null) {
-        const scoreNum = Number(result.rank_score);
-        const scoreStr = Number.isFinite(scoreNum) ? scoreNum.toLocaleString("en-US") : String(result.rank_score);
-        parts.push(`Score ${scoreStr}`);
-    }
-    if (result.rank != null) {
-        parts.push(`Rank ${result.rank}`);
-    }
-    if (parts.length) {
-        return `Career complete. ${parts.join(" · ")}.`;
-    }
-    if (result.reason && result.reason !== "career_complete") {
-        const reason = String(result.reason).replace(/_/g, " ").trim();
-        return reason ? `Career complete (${reason}).` : STATUS_FINISHED_ACTIVE;
-    }
-    return STATUS_FINISHED_ACTIVE;
-}
-
 function syncScenarioArt(scenarioId) {
     const viewScen = Number(pick(scenarioId, state.selectedScenario)) || 5;
     const session = state.session || {};
@@ -3210,8 +3083,7 @@ function syncScenarioArt(scenarioId) {
     const account = session.account || {};
     const career = activeCareerInfo(session);
     const scenMeta = getScenarioMeta(viewScen, session);
-    const modMeta = getModelMeta(viewScen, state.selectedMode, session);
-    const scenLabel = scenMeta ? scenMeta.label : (viewScen === 3 ? "Grand Live" : "Grand Masters");
+    const scenLabel = scenMeta ? scenMeta.label : "Grand Masters";
 
     const careerInView = Boolean(
         career &&
@@ -3219,116 +3091,99 @@ function syncScenarioArt(scenarioId) {
             (runner.running === true && Number(runner.scenario_id) === viewScen))
     );
 
+    const finishedInView = isRunnerFinishedInView(session, viewScen);
     const summary = $("race-summary");
-    const races = careerInView ? [...getParentRaceHistoryByProgram(session).values()] : [];
+    const races = careerInView || finishedInView ? [...getParentRaceHistoryByProgram(session).values()] : [];
     const wins = races.filter(race => Number(race.result_rank) === 1).length;
     const scheduled = careerInView && runner.parent_active ? Number(runner.parent_scheduled_count || 0) : 0;
-    summary.hidden = !races.length && !scheduled;
+    summary.hidden = !careerInView && !races.length;
     summary.textContent = [
-        races.length ? `Races ${wins}W / ${races.length}` : "",
+        `Races ${wins}W / ${races.length}`,
         scheduled ? `${scheduled} scheduled` : "",
     ].filter(Boolean).join(" · ");
 
-    const standbyName = "Sweep Tosho";
-
-    const rawSubject = careerInView ? (career.name || standbyName) : standbyName;
-    const slug = slugifyPortraitName(rawSubject);
-    const portraits = state.portraitManifest || {};
-    const entry = slug ? (portraits[slug] || null) : null;
-
-    let displayName;
-    if (entry && entry.name) {
-        displayName = entry.name;
-    } else if (rawSubject === String(rawSubject).toUpperCase()) {
-        displayName = titleCaseWords(rawSubject);
-    } else {
-        displayName = String(rawSubject);
+    const completedCard = finishedInView ? Number(runner.card_id) : 0;
+    if (completedCard && !careerInView && !state.cardNames) {
+        state.cardNames = {};
+        state.cardBaseNames = {};
+        api("/data/lineage.json").then(data => {
+            state.cardNames = data.names || {};
+            state.cardBaseNames = data.base || {};
+            if (state.session?.logged_in) syncScenarioArt(state.selectedScenario);
+        }).catch(() => {});
     }
-
-    const variant = careerInView ? extractPortraitVariant(career.name) : "";
+    const subject = careerInView
+        ? career.name
+        : completedCard
+        ? state.cardNames?.[completedCard] || state.cardBaseNames?.[Math.floor(completedCard / 100)]
+        : "";
+    const slug = slugifyPortraitName(subject);
+    const entry = state.portraitManifest?.[slug];
+    const displayName = String(subject || "").replace(/^\[[^\]]+\]\s*/, "").replace(/\s*\([^)]+\)\s*$/, "");
+    const variant = extractPortraitVariant(subject) || String(subject || "").match(/^\[([^\]]+)\]/)?.[1];
+    const name = $("career-name");
+    name.textContent = displayName || (finishedInView ? "Career complete" : (career ? scenLabel : "No active career"));
+    name.classList.toggle("is-placeholder", !careerInView && !finishedInView);
+    name.classList.toggle("long-name", /\S{13}/.test(name.textContent));
+    const planner = $("open-planner");
+    const planning = state.selectedMode === "parent_farmer" && session.parent_enabled;
+    const cm = state.selectedMode === "ace_factory" && session.cm_enabled;
+    planner.hidden = !(planning || cm) || !isSelectionUnlocked();
+    updatePlannerShortcut();
     const runnerTurn = Number(pick(runner.turn, 0));
     const turn = careerInView ? Math.max(runnerTurn, Number(career.turn || 0)) : 0;
 
-    const finishedInView = isRunnerFinishedInView(session, viewScen);
-    setFolioText("folio-kicker", careerInView ? "ACTIVE TRAINEE" : (finishedInView ? formatFinishedMeta(runner) : "STANDBY"));
-    setFolioText("folio-chara-name", displayName);
-    setFolioText("stage-echo-name", careerInView ? String(displayName || "SWEEPY").toUpperCase() : String(scenLabel || "SWEEPY").toUpperCase());
-    setFolioText("stage-vert-jp", viewScen === 3 ? "グランドライブ" : "グランドマスターズ");
-    if (careerInView) {
-        const prefix = variant ? `${variant} · ` : "";
+    if (finishedInView) {
+        setFolioText("folio-kicker", displayName ? "Career complete" : "");
+        const result = runner.result || {};
+        const summary = [];
+        if (result.rank_score != null) summary.push("Score " + fmtNum(result.rank_score));
+        if (result.rank != null) summary.push("Rank " + result.rank);
+        setFolioText("folio-chara-sub", summary.join(" · ") || variant || "");
+    } else if (careerInView) {
         const dateTag = turn > 72 ? "Finals" : (turn > 0 ? parentFullTurnLabel(turn) : "");
-        const datePrefix = dateTag ? `${dateTag} · ` : "";
+        setFolioText("folio-kicker", dateTag);
         const apt = career.aptitudes || runner.aptitudes;
         const grades = apt ? [...(apt.ground || [0, 0]), ...(apt.distance || [0, 0, 0, 0]), ...(apt.style || [])]
             .map((grade, i) => grade >= 7 ? `${["Turf", "Dirt", "Sprint", "Mile", "Med", "Long", "Front", "Pace", "Late", "End"][i]} ${APT_GRADES[grade]}` : "")
             .filter(Boolean) : [];
-        setFolioText("folio-chara-sub", `${prefix}${datePrefix}${grades.join(" · ") || scenLabel}`);
+        const sub = $("folio-chara-sub");
+        sub.replaceChildren();
+        if (variant) sub.append(make("span", "career-variant", variant));
+        for (const grade of grades) {
+            const [label, rank] = grade.split(" ");
+            const item = make("span", "career-grade", label + " ");
+            item.append(make("b", rank === "S" ? "is-s" : "", rank));
+            sub.append(item);
+        }
+        if (!sub.childNodes.length) sub.textContent = "";
     } else {
-        setFolioText("folio-chara-sub", career ? "" : scenLabel);
+        setFolioText("folio-kicker", "");
+        setFolioText("folio-chara-sub", "");
     }
 
     setFolioText("folio-trainer-val", (account && account.trainer_name) || "-");
-    setFolioText("folio-model-val", (modMeta && modMeta.label) || "Scoremaxxer");
     syncElapsedClock(runner);
     syncStandbySwitchButton(session);
 
     const img = $("career-art-img");
-    const monogram = $("career-art-monogram");
-    if (!img) {
-        return;
-    }
-
-    const resolvedSrc = entry && entry.file ? entry.file : (slug && !state.portraitManifest ? `/chara/${slug}.png` : "");
-    const bookHost = $("dashboard-book");
-    const cardId = careerInView ? Number((career && career.card_id) || (runner && runner.card_id) || 0) : 0;
-    const charaName = careerInView ? (displayName || rawSubject || "") : "";
-    const isSweep = Boolean(
-        careerInView && (
-            Number(cardId) === 104401 ||
-            Number(cardId) === 104402 ||
-            slug === "sweep_tosho" ||
-            String(charaName || "").toLowerCase().indexOf("sweep tosho") !== -1
-        )
-    );
-    const hasTrainee = Boolean(careerInView && resolvedSrc);
-    if (bookHost) {
-        bookHost.dataset.hasTrainee = hasTrainee ? "1" : "0";
-        bookHost.dataset.traineeIsSweep = isSweep ? "1" : "0";
-        bookHost.dataset.artMode = (hasTrainee && !isSweep) ? "trainee" : "hero";
-        bookHost.dataset.standby = careerInView ? "0" : "1";
-        bookHost.dataset.finished = finishedInView ? "1" : "0";
-    }
-    if (!hasTrainee || isSweep) {
-        state.portraitSlug = slug || "";
+    const book = $("dashboard-book");
+    const showResult = finishedInView && (runner.turn > 0 || completedCard > 0);
+    const src = entry?.file;
+    book.dataset.standby = careerInView || showResult ? "0" : "1";
+    book.dataset.finished = finishedInView ? "1" : "0";
+    book.dataset.hasTrainee = src && (careerInView || showResult) ? "1" : "0";
+    if (!src) {
         img.hidden = true;
         img.removeAttribute("src");
-        delete img.dataset.slug;
-        img.style.removeProperty("width");
-        img.style.removeProperty("height");
-        img.style.removeProperty("left");
-        img.style.removeProperty("top");
-        if (monogram) {
-            monogram.hidden = true;
-        }
-        fitPortraitToStage();
-        return;
-    }
-
-    if (monogram) {
-        monogram.hidden = true;
-    }
-    img.alt = displayName;
-    if (img.dataset.slug !== slug || img.getAttribute("src") !== resolvedSrc) {
-        img.dataset.slug = slug;
-        state.portraitSlug = slug;
+    } else if (img.getAttribute("src") !== src) {
         img.hidden = false;
-        img.src = resolvedSrc;
-    } else {
-        img.hidden = false;
+        img.src = src;
+    } else if (img.hidden) {
+        book.dataset.hasTrainee = "0";
     }
-    if (img.complete && img.naturalWidth > 1) {
-        fitPortraitToStage();
-    }
+    if (finishedInView && book.dataset.pane === "controls") selectCareerPage("overview");
+    fitPortraitToStage();
 }
 
 function renderGrimoireNav(session) {
@@ -3351,7 +3206,7 @@ function renderGrimoireNav(session) {
             btn.dataset.scenarioId = String(sid);
             btn.disabled = activeScenario !== null && sid !== activeScenario;
             const fullLabel = scen.label || `Scenario ${sid}`;
-            const shortLabel = sid === 5 ? "Masters" : (sid === 3 ? "Live" : fullLabel);
+            const shortLabel = sid === 5 ? "Masters" : fullLabel;
             btn.append(make("span", "chapter-title chapter-title-full", fullLabel));
             const shortSpan = make("span", "chapter-title chapter-title-short", shortLabel);
             shortSpan.setAttribute("aria-hidden", "true");
@@ -3399,8 +3254,7 @@ function renderGrimoireNav(session) {
                 btn.disabled = true;
                 btn.setAttribute("aria-disabled", "true");
                 btn.tabIndex = -1;
-                btn.title = "Coming soon";
-                const tag = make("span", "sealed-tag", "Locked");
+                const tag = make("span", "sealed-tag", "Soon");
                 tag.setAttribute("aria-hidden", "true");
                 btn.append(tag);
             } else {
@@ -3418,7 +3272,7 @@ function renderGrimoireNav(session) {
 async function persistModeSelection(scenarioId, modeId) {
     const seq = ++state.modeSeq;
     try {
-        const res = await api("/api/settings/mode", "POST", {
+        const res = await saveSetting("/api/settings/mode", {
             scenario_id: Number(scenarioId),
             mode: String(modeId),
         });
@@ -3455,7 +3309,7 @@ function applyTopViewVisibility(session) {
         } else if (isUtil) {
             document.body.dataset.view = "utilities";
         } else {
-            document.body.dataset.view = Number(state.selectedScenario) === 3 ? "gl" : "gm";
+            document.body.dataset.view = "gm";
         }
         document.body.dataset.mode = String(state.selectedMode || "scoremaxxer");
     }
@@ -3515,13 +3369,14 @@ function selectScenario(scenarioId) {
 }
 
 function selectModel(modeId) {
-    if (state.session && state.session.runner && state.session.runner.running === true) {
+    if (state.careerStarting || state.session?.runner?.running) {
         return;
     }
     const mod = getModelMeta(state.selectedScenario, modeId, state.session);
     if (!mod || mod.unlocked !== true) {
         return;
     }
+    state.userPickedScenario = true;
     state.selectedMode = mod.id;
     if (document.body) {
         document.body.dataset.mode = String(state.selectedMode || "scoremaxxer");
@@ -3542,7 +3397,7 @@ function syncStandbySwitchButton(session) {
         btn.dataset.bound = "1";
         btn.addEventListener("click", () => {
             const target = Number(btn.dataset.targetScenario || 0);
-            if (target === 5 || target === 3) {
+            if (target === 5) {
                 selectScenario(target);
             }
         });
@@ -3561,12 +3416,12 @@ function syncStandbySwitchButton(session) {
         logged &&
         !careerInView &&
         career &&
-        (activeScen === 5 || activeScen === 3) &&
+        activeScen === 5 &&
         activeScen !== viewScen &&
         isSupportedScenario(activeScen, session)
     );
     if (canSwitch) {
-        btn.textContent = activeScen === 5 ? "Switch to Grand Masters" : "Switch to Grand Live";
+        btn.textContent = "Switch to Grand Masters";
         btn.dataset.targetScenario = String(activeScen);
         btn.disabled = activeScen !== activeScenarioId(session);
         btn.hidden = false;
@@ -3601,17 +3456,19 @@ function updateCareerStatusLine(session) {
     if (activeScen !== viewScen) {
         const meta = getScenarioMeta(activeScen, session);
         const chapName = meta ? meta.label : `Scenario ${activeScen}`;
-        setStatus(`Active career is in ${chapName}. Switch to that tab to resume.`, "error");
+        setStatus(`Active career is in ${chapName}.`, "error");
         return;
     }
     if (finishedInView) {
-        setStatus(formatFinishedActiveLine(runner), "");
+        setStatus(STATUS_FINISHED_ACTIVE, "");
         return;
     }
     const statusNode = $("exec-status-line");
     const statusText = statusNode ? statusNode.textContent || "" : "";
     if (
         CAREER_STATUS_MESSAGES.includes(statusText) ||
+        statusText.startsWith("Run failed:") ||
+        statusText.startsWith("Stop failed:") ||
         statusText.startsWith("Career complete") ||
         statusText.startsWith("Career scenario ") ||
         statusText.startsWith("Active career is in ")
@@ -3648,7 +3505,7 @@ function renderKeyStatus(session) {
     if (link && brain.api_url) {
         const host = String(brain.api_url).replace(/^https?:\/\//, "");
         link.href = brain.api_url;
-        link.title = `Open ${host} to ${hasKey ? "manage" : "generate"} your API key`;
+        link.title = `${hasKey ? "Manage" : "Get"} key on ${host}`;
     }
     const showEditor = !hasKey || state.keyEditorOpen;
     const editor = $("keybar-editor") || $("key-popover");
@@ -3662,12 +3519,6 @@ function renderKeyStatus(session) {
         badge.className = `status-mark status-trigger ${hasKey && online ? "is-running" : (hasKey ? "is-offline" : "is-idle")}`;
         badge.setAttribute("aria-expanded", String(isOpen));
     }
-    const toggleBtn = $("key-toggle-btn");
-    if (toggleBtn) {
-        toggleBtn.hidden = Boolean(badge) || !hasKey;
-        toggleBtn.setAttribute("aria-expanded", String(isOpen));
-        toggleBtn.textContent = isOpen ? "Hide key" : "Key";
-    }
     const feedback = $("key-feedback");
     const staleUnreachable = Boolean(feedback && feedback.textContent.trim() === "Unreachable.");
     if (hasKey && !online) {
@@ -3680,24 +3531,6 @@ function renderKeyStatus(session) {
     if (input && (input.dataset.masked === "1" || !input.value)) {
         clearKeyMask();
         showKeyMask();
-    }
-}
-
-function renderCareer(session) {
-    const career = (session.account || {}).career || {};
-    const nameNode = $("career-name");
-    if (nameNode) {
-        const viewScen = Number(state.selectedScenario || 5);
-        const matchesView = career.active === true && Number(career.scenario_id || 0) === viewScen;
-        const finishedStandby = !matchesView && career.active !== true && isRunnerFinishedInView(session, viewScen);
-        const scenMeta = getScenarioMeta(viewScen, session);
-        const scenName = (scenMeta && scenMeta.label) || (viewScen === 3 ? "Grand Live" : "Grand Masters");
-        const fallbackName = career.scenario_label ? `${career.scenario_label} CAREER` : "ACTIVE CAREER";
-        const label = matchesView
-            ? String(career.name || fallbackName).toUpperCase()
-            : (career.active === true ? scenName.toUpperCase() : (finishedStandby ? "Career Complete" : "No Active Career"));
-        nameNode.textContent = label;
-        nameNode.classList.toggle("is-placeholder", !matchesView && !finishedStandby);
     }
 }
 
@@ -3761,23 +3594,25 @@ function renderRunner(runner) {
         const maxSpan = make("span", "turn-max", String(TOTAL_TURNS));
         turn.append(curSpan, sepSpan, maxSpan);
     }
-    const stats = runner.stats || {};
+    const currentStats = !runner.running && careerMatchesView && Number(career.turn) >= runnerTurn
+        ? career.stats : null;
+    const stats = { ...(hasData ? runner.stats : null), ...currentStats };
     const hpText = $("hud-hp-text");
     if (hpText) {
-        hpText.textContent = hasData ? `${pick(stats.hp, 0)} / ${pick(stats.max_hp, 100)}` : "- / -";
+        hpText.textContent = stats.hp != null ? `${pick(stats.hp, 0)} / ${pick(stats.max_hp, 100)}` : "- / -";
     }
     const hpFill = $("hud-hp-fill");
     if (hpFill) {
         const max = Number(pick(stats.max_hp, 100)) || 100;
         const pct = Math.max(0, Math.min(100, (Number(pick(stats.hp, 0)) / max) * 100));
-        hpFill.style.width = hasData ? `${pct}%` : "0%";
+        hpFill.style.width = stats.hp != null ? `${pct}%` : "0%";
     }
     const moodBadge = $("hud-mood-badge");
     if (moodBadge) {
         for (const cls of MOOD_CLASSES) {
             moodBadge.classList.remove(cls);
         }
-        if (hasData) {
+        if (stats.mood != null) {
             const mood = Math.max(1, Math.min(5, Number(pick(stats.mood, 3))));
             moodBadge.textContent = MOOD_LABELS[mood - 1];
             moodBadge.classList.add(MOOD_CLASSES[mood - 1]);
@@ -3789,7 +3624,9 @@ function renderRunner(runner) {
     if (lastAction) {
         const rawAct = hasData ? String(runner.last_action || "").trim() : "";
         const upperAct = rawAct.toUpperCase();
-        const redundant = !rawAct || upperAct === "IDLE" || upperAct === "WAITING" || upperAct === "RUNNING" || upperAct === "FINISHED";
+        const latest = runner.history?.[0]?.turn > runner.history?.at(-1)?.turn ? runner.history[0] : runner.history?.at(-1);
+        const repeated = latest && (rawAct === latest.action || rawAct === [latest.action, latest.detail].join(" · "));
+        const redundant = repeated || finishedInView || !rawAct || upperAct === "IDLE" || upperAct === "WAITING" || upperAct === "RUNNING" || upperAct === "FINISHED";
         lastAction.textContent = redundant ? "" : rawAct;
         lastAction.hidden = redundant;
     }
@@ -3797,8 +3634,8 @@ function renderRunner(runner) {
     for (const [key, field] of Object.entries(mapping)) {
         const node = $(`stat-val-${key}`);
         if (node) {
-            const rawVal = pick(stats[field], 0);
-            if (!hasData) {
+            const rawVal = stats[field];
+            if (rawVal == null) {
                 node.textContent = "-";
             } else if (key === "fans" || key === "sp") {
                 const num = Number(rawVal);
@@ -3809,7 +3646,7 @@ function renderRunner(runner) {
         }
         const barNode = $(`stat-bar-${key}`);
         if (barNode) {
-            const num = hasData ? Math.max(0, Number(pick(stats[field], 0)) || 0) : 0;
+            const num = Math.max(0, Number(stats[field]) || 0);
             const pct = Math.min(100, (num / 1200) * 100);
             barNode.style.setProperty("--stat-pct", `${pct.toFixed(1)}%`);
             barNode.classList.toggle("is-tier1", num >= 600 && num < 1100);
@@ -3825,22 +3662,32 @@ function renderRunner(runner) {
     }
     renderOverview(runner, state.session);
     syncScenarioArt(state.selectedScenario);
-    renderCareer(state.session || {});
     renderHistory(runnerMatchesView ? (runner.history || []) : []);
     renderResult(runnerMatchesView && !finishedInView ? runner.result : null);
     renderError(runnerMatchesView || careerMatchesView ? runner.error : null);
+    updateCareerControls();
+}
+
+function updateCareerControls() {
+    const running = Boolean(state.session?.runner?.running);
+    const busy = state.careerRefreshing || state.careerStarting || state.careerStopping || state.dailiesPending || state.dailies?.running;
+    const dailyRun = $("util-dailies-run-selected-btn");
+    if (dailyRun) dailyRun.disabled = Boolean(busy || running || !state.session?.logged_in);
+    const refreshBtn = $("refresh-career-btn");
+    refreshBtn.disabled = Boolean(busy || running || !state.session?.logged_in);
+    refreshBtn.textContent = state.careerRefreshing ? "Refreshing…" : "Refresh";
     const runBtn = $("run-career-btn");
     const stopBtn = $("stop-career-btn");
     if (runBtn) {
         runBtn.disabled =
-            runner.running === true ||
+            running || busy ||
             !state.session ||
             !state.session.logged_in ||
             !activeCareerMatchesSelection(state.session) ||
             isCmSupportBlocked(state.session);
     }
     if (stopBtn) {
-        stopBtn.disabled = runner.running !== true;
+        stopBtn.disabled = !running || state.careerStopping;
     }
 }
 
@@ -3867,6 +3714,7 @@ function spiritGoddessClass(slot) {
 
 function renderGrandMastersOverview(gmData) {
     const gm = gmData || {};
+    const activeG = Number(gm.active_goddess || 0);
     const levels = Array.isArray(gm.venus_levels) ? gm.venus_levels : [0, 0, 0];
     for (let i = 0; i < 3; i += 1) {
         const lvl = Math.max(0, Math.min(5, Number(levels[i] || 0)));
@@ -3877,10 +3725,10 @@ function renderGrandMastersOverview(gmData) {
         const lvlNode = $(`gm-lvl-${i}`);
         if (lvlNode) {
             lvlNode.textContent = `Lv ${lvl}`;
+            lvlNode.closest(".gm-point").classList.toggle("has-wisdom", activeG === 9040 + i);
         }
     }
 
-    const activeG = Number(gm.active_goddess || 0);
     const gMeta = GODDESS_META[activeG];
     const wisdomBadge = $("gm-wisdom-badge");
     if (wisdomBadge) {
@@ -3935,20 +3783,14 @@ function renderGrandMastersOverview(gmData) {
 }
 
 function renderOverview(runner, session) {
-    const viewScen = runner && runner.running === true
-        ? Number(runner.scenario_id || state.selectedScenario)
-        : Number(state.selectedScenario);
-    const glBody = $("gl-overview-body");
+    const viewScen = 5;
     const gmBody = $("gm-overview-body");
     const titleNode = $("gl-title");
-    if (glBody) {
-        glBody.hidden = viewScen !== 3;
-    }
     if (gmBody) {
-        gmBody.hidden = viewScen !== 5;
+        gmBody.hidden = false;
     }
     if (titleNode) {
-        titleNode.textContent = viewScen === 5 ? "Grand Masters" : "Grand Live";
+        titleNode.textContent = "Grand Masters";
     }
 
     const career = activeCareerInfo(session);
@@ -3958,31 +3800,14 @@ function renderOverview(runner, session) {
     const fallbackTurn = career && Number(career.scenario_id) === viewScen ? Number(career.turn || 0) : 0;
     const turn = Math.max(0, Math.min(TOTAL_TURNS, runnerTurn > 0 ? runnerTurn : fallbackTurn));
 
-    if (viewScen === 3) {
-        const tokens = runnerScen === 3 ? runner.tokens || {} : {};
-        const keys = ["da", "pa", "vo", "vi", "me"];
-        const values = keys.map((key) => Number(pick(tokens[key], 0)));
-        const scale = Math.max(1, ...values);
-        for (const [i, key] of keys.entries()) {
-            const fill = $(`tok-fill-${key}`);
-            if (!fill) {
-                continue;
-            }
-            fill.style.width = `${Math.min(100, (values[i] / scale) * 100)}%`;
-        }
-    } else {
-        const useRunnerGm = runner && Number(runner.scenario_id) === 5 && runnerTurn > 0 && runner.gm;
-        const gmData = useRunnerGm
-            ? runner.gm
-            : (career && Number(career.scenario_id) === 5 && career.gm)
-                ? career.gm
-                : null;
-        renderGrandMastersOverview(gmData);
-    }
+    const useRunnerGm = runner && Number(runner.scenario_id) === 5 && runnerTurn > 0 && runner.gm && (runner.running || !career?.gm);
+    const gmData = useRunnerGm
+        ? runner.gm
+        : (career && Number(career.scenario_id) === 5 && career.gm)
+            ? career.gm
+            : null;
+    renderGrandMastersOverview(gmData);
 
-    const songs = runnerScen === 3 && viewScen === 3 && runnerTurn ? runner.songs : null;
-    $("song-count").hidden = !songs;
-    $("song-count").textContent = songs ? `${songs.mastered} learned · ${songs.staged} staged · ${songs.concerts_done} concerts` : "";
     const turnText = $("gl-turn");
     if (turnText) {
         turnText.textContent = `${turn} / ${TOTAL_TURNS}`;
@@ -3999,11 +3824,9 @@ function renderHistory(history) {
     if (!body) {
         return;
     }
-    state.historyCount = Array.isArray(history) ? history.length : 0;
     if (wrap) {
-        wrap.classList.toggle("is-empty", state.historyCount === 0);
+        wrap.classList.toggle("is-empty", !history.length);
     }
-    fitPortraitToStage();
     const signature = history.map((entry) => `${entry.turn}|${entry.kind}|${entry.action}|${pick(entry.detail, "")}`).join("\n");
     if (signature === state.historySig) {
         return;
@@ -4014,7 +3837,7 @@ function renderHistory(history) {
     body.innerHTML = "";
     if (!history.length) {
         const row = make("tr", "log-empty-row");
-        const cell = make("td", null, "No turns recorded yet.");
+        const cell = make("td", null, "No turns recorded");
         cell.colSpan = 3;
         row.append(cell);
         body.append(row);
@@ -4032,7 +3855,7 @@ function renderHistory(history) {
         const action = String(pick(entry.action, ""));
         const detail = String(pick(entry.detail, "")).trim();
         const actionCell = make("td", "col-action", action);
-        if (detail) {
+        if (detail && detail !== "Turn " + entry.turn && detail !== "career_complete") {
             actionCell.title = detail;
             if (!action || !action.includes(detail)) {
                 actionCell.append(make("span", "log-detail", detail));
@@ -4046,16 +3869,6 @@ function renderHistory(history) {
     }
 }
 
-function updateBannerPresence() {
-    const rb = $("hud-result-banner");
-    const eb = $("hud-error-banner");
-    state.hasBanner = Boolean(
-        (rb && rb.style.display !== "none" && rb.textContent) ||
-        (eb && eb.style.display !== "none" && eb.textContent)
-    );
-    fitPortraitToStage();
-}
-
 function renderResult(result) {
     const banner = $("hud-result-banner");
     if (!banner) {
@@ -4064,7 +3877,6 @@ function renderResult(result) {
     if (!result) {
         banner.style.display = "none";
         banner.textContent = "";
-        updateBannerPresence();
         return;
     }
     banner.style.display = "flex";
@@ -4086,7 +3898,6 @@ function renderResult(result) {
         const reason = String(result.reason || "Complete").replace(/_/g, " ").trim();
         banner.textContent = reason ? `${reason[0].toUpperCase()}${reason.slice(1)}.` : "Career complete.";
     }
-    updateBannerPresence();
 }
 
 function renderError(message) {
@@ -4097,12 +3908,10 @@ function renderError(message) {
     if (!message) {
         banner.style.display = "none";
         banner.textContent = "";
-        updateBannerPresence();
         return;
     }
     banner.style.display = "block";
     banner.textContent = message;
-    updateBannerPresence();
 }
 
 async function startQr() {
@@ -4111,7 +3920,7 @@ async function startQr() {
     const box = $("qr-svg-box");
     if (box) {
         box.innerHTML = "";
-        box.append(make("div", "qr-placeholder", "Requesting code..."));
+        box.append(make("div", "qr-placeholder", "Loading QR…"));
     }
     showAuthError("");
     try {
@@ -4129,6 +3938,7 @@ async function startQr() {
         state.qrActive = false;
         state.qrRetries += 1;
         setQrHint(QR_HINT_IDLE);
+        if (box) box.replaceChildren();
         showAuthError(error.message);
         if (state.qrRetries <= 3) {
             clearTimeout(state.qrTimer);
@@ -4182,7 +3992,7 @@ function setAuthConnecting(active, label) {
         } else {
             const loginBtn = $("cred-login-btn");
             if (loginBtn) {
-                loginBtn.textContent = "CONNECTING…";
+                loginBtn.textContent = "Connecting…";
             }
         }
     } else {
@@ -4193,11 +4003,11 @@ function setAuthConnecting(active, label) {
         setGuardStatus("", { visible: false });
         const loginBtn = $("cred-login-btn");
         if (loginBtn) {
-            loginBtn.textContent = "SIGN IN";
+            loginBtn.textContent = "Sign in";
         }
         const verifyBtn = $("guard-verify-btn");
         if (verifyBtn) {
-            verifyBtn.textContent = "VERIFY";
+            verifyBtn.textContent = "Verify";
         }
     }
 }
@@ -4240,8 +4050,16 @@ async function completeSteamApproval(response) {
     }
     saveSteamToken(response.refresh_token || "");
     adoptDeviceState(response);
+    bumpSessionEpoch();
     try {
-        await refreshSession();
+        if (response && response.logged_in && response.account && response.brain) {
+            applySession(response);
+            markConnected();
+            state.lastFreshRefreshAt = Date.now();
+        } else {
+            await refreshSession();
+            state.lastFreshRefreshAt = Date.now();
+        }
     } finally {
         setAuthConnecting(false);
     }
@@ -4308,11 +4126,11 @@ function resetCredentialsUi() {
     setGuardStatus("", { visible: false });
     if (guardBtn) {
         guardBtn.disabled = false;
-        guardBtn.textContent = "VERIFY";
+        guardBtn.textContent = "Verify";
     }
     if (loginBtn) {
         loginBtn.disabled = false;
-        loginBtn.textContent = "SIGN IN";
+        loginBtn.textContent = "Sign in";
     }
     showAuthError("");
 }
@@ -4345,13 +4163,13 @@ function renderGuardChallenge(res) {
     if (types.includes("device_confirm")) {
         text = "Approve this sign-in using the Steam Mobile app.";
     } else if (types.includes("email_confirm")) {
-        text = "Click the confirmation link sent to your Steam email.";
+        text = "Open the confirmation link in your email.";
     } else if (types.includes("email_code")) {
         text = hint
-            ? `Enter the Steam Guard code sent to ${hint}.`
-            : "Enter the Steam Guard code sent to your email.";
+            ? `Enter the code sent to ${hint}.`
+            : "Enter the code sent to your email.";
     } else if (needsCode) {
-        text = "Enter your 5-character Steam Guard code.";
+        text = "Enter the code from Steam Mobile.";
     }
     if (promptNode) {
         promptNode.textContent = text;
@@ -4394,7 +4212,7 @@ async function pollCredentials() {
         }
         if (String(res.status || "").toLowerCase() === "expired") {
             resetCredentialsUi();
-            showAuthError("Sign-in session expired. Enter your credentials again.");
+            showAuthError("Session expired. Sign in again.");
             return;
         }
         if (res.had_remote_interaction === true) {
@@ -4426,13 +4244,13 @@ async function submitCredentialsLogin(event) {
     const username = userInput ? userInput.value.trim() : "";
     const password = passInput ? passInput.value : "";
     if (!username || !password) {
-        showAuthError("Enter both your Steam username and password.");
+        showAuthError("Enter username and password.");
         return;
     }
     showAuthError("");
     if (btn) {
         btn.disabled = true;
-        btn.textContent = "SIGNING IN…";
+        btn.textContent = "Signing in…";
     }
     try {
         const res = await api("/api/auth/credentials/start", "POST", { username, password, defer_login: true }, 45000);
@@ -4449,7 +4267,7 @@ async function submitCredentialsLogin(event) {
     } finally {
         if (btn && !state.authConnecting) {
             btn.disabled = false;
-            btn.textContent = "SIGN IN";
+            btn.textContent = "Sign in";
         }
     }
 }
@@ -4462,13 +4280,13 @@ async function submitGuardCode(event) {
     const btn = $("guard-verify-btn");
     const code = input ? input.value.trim() : "";
     if (!code) {
-        showAuthError("Enter your Steam Guard code.");
+        showAuthError("Enter the code.");
         return;
     }
     showAuthError("");
     if (btn) {
         btn.disabled = true;
-        btn.textContent = "VERIFYING…";
+        btn.textContent = "Verifying…";
     }
     try {
         const res = await api("/api/auth/credentials/code", "POST", { code, defer_login: true }, 45000);
@@ -4485,7 +4303,7 @@ async function submitGuardCode(event) {
     } finally {
         if (btn && !state.authConnecting) {
             btn.disabled = false;
-            btn.textContent = "VERIFY";
+            btn.textContent = "Verify";
         }
     }
 }
@@ -4549,13 +4367,17 @@ async function logout() {
         passInput.value = "";
     }
     resetCredentialsUi();
-    saveSteamToken("");
-    saveBrainKey("");
-    saveDeviceState(null);
-    state.userPickedScenario = false;
     try {
-        state.authTab = "";
         await api("/api/logout", "POST", {});
+        bumpSessionEpoch();
+        saveSteamToken("");
+        saveBrainKey("");
+        saveDeviceState(null);
+        state.lastFreshRefreshAt = 0;
+        state.retryNotBeforeAt = 0;
+        state.userPickedScenario = false;
+        state.authTab = "";
+        applySession({ logged_in: false, password_auth: state.session?.password_auth });
         const session = await refreshSession();
         if (!session.logged_in) {
             const nextTab = defaultAuthTab(session);
@@ -4571,9 +4393,10 @@ async function saveKey() {
     if (!key || key === state.keyMask) {
         return;
     }
-    setFeedback("key-feedback", "Saving...", "");
+    setFeedback("key-feedback", "Saving…", "");
     try {
         await api("/api/config/brain", "POST", { api_key: key });
+        bumpSessionEpoch();
         saveBrainKey(key);
         delete $("key-input").dataset.masked;
         $("key-input").value = "";
@@ -4585,17 +4408,40 @@ async function saveKey() {
     }
 }
 
+async function refreshCareer() {
+    if (!state.session?.logged_in || state.careerRefreshing || state.careerStarting || state.careerStopping || state.dailiesPending) return;
+    state.careerRefreshing = true;
+    updateCareerControls();
+    try {
+        const session = await refreshSession(true);
+        if (!session?.logged_in || session.runner?.running || session.dailies?.running) return false;
+        if (session.account_refreshed === false) {
+            setStatus(session.refresh_error ? String(session.refresh_error) : STATUS_REFRESH_FAILED, "error");
+        }
+        return session.account_refreshed !== false;
+    } catch (error) {
+        setStatus(STATUS_REFRESH_FAILED, "error");
+        return false;
+    } finally {
+        state.careerRefreshing = false;
+        updateCareerControls();
+    }
+}
+
 async function startCareer() {
-    if (!state.session) {
+    if (state.careerStarting || state.careerStopping || state.careerRefreshing || state.dailiesPending || state.dailies?.running ||
+        state.session?.runner?.running || !activeCareerMatchesSelection(state.session)) {
         return;
     }
-    if (!activeCareerMatchesSelection(state.session)) {
-        return;
-    }
+    state.careerStarting = true;
+    updateCareerControls();
     if (window.SweepyArt && typeof window.SweepyArt.triggerFlare === "function") {
         window.SweepyArt.triggerFlare(0.24, 0.34);
     }
     try {
+        if (state.settingWrites.size) await Promise.all(state.settingWrites.values());
+        if (!state.session?.logged_in || state.session.runner?.running || state.dailies?.running ||
+            !activeCareerMatchesSelection(state.session) || isCmSupportBlocked(state.session)) return;
         const payload = {
             scenario_id: Number(state.selectedScenario),
             mode: String(state.selectedMode),
@@ -4608,24 +4454,43 @@ async function startCareer() {
             payload.parent_config = getParentConfig(state.session);
         }
         const response = await api("/api/career/run", "POST", payload);
-        if (state.session) {
-            applySession({ ...state.session, runner: response.runner });
+        if (!state.session?.logged_in) return;
+        bumpSessionEpoch();
+        applySession({ ...state.session, account: response.account || state.session.account, runner: response.runner });
+        if (response.runner.running) {
+            startRunnerPolling();
+        } else {
+            state.careerStarting = false;
+            await refreshCareer();
         }
-        startRunnerPolling();
     } catch (error) {
+        bumpSessionEpoch();
+        await refreshSession(false).catch(() => markDisconnected());
         setStatus(`Run failed: ${error.message}`, "error");
-        refreshSession().catch(() => markDisconnected());
+    } finally {
+        state.careerStarting = false;
+        updateCareerControls();
     }
 }
 
 async function stopCareer() {
+    if (!state.session?.runner?.running || state.careerStopping) return;
+    state.careerStopping = true;
+    updateCareerControls();
     try {
         const response = await api("/api/career/runner/stop", "POST", {});
-        if (state.session) {
-            applySession({ ...state.session, runner: response.runner });
+        if (!state.session?.logged_in) return;
+        bumpSessionEpoch();
+        applySession({ ...state.session, account: response.account || state.session.account, runner: response.runner });
+        if (!response.runner.running) {
+            state.careerStopping = false;
+            await refreshCareer();
         }
     } catch (error) {
         setStatus(`Stop failed: ${error.message}`, "error");
+    } finally {
+        state.careerStopping = false;
+        updateCareerControls();
     }
 }
 
@@ -4642,28 +4507,21 @@ function paintDelay(delay) {
     max.disabled = Boolean(config.disabled);
 }
 
-async function setTurnDelay() {
-    const current = (state.session && state.session.turn_delay) || {};
-    if (current.disabled) {
+function setTurnDelay() {
+    const delay = state.session?.turn_delay || {};
+    if (delay.disabled) return;
+    const min = $("turn-delay-min").valueAsNumber;
+    const max = $("turn-delay-max").valueAsNumber;
+    if (![min, max].every(value => Number.isFinite(value) && value >= 0 && value <= 60)) {
+        paintDelay(delay);
         return;
     }
-    const min = Number($("turn-delay-min").value);
-    const max = Number($("turn-delay-max").value);
-    try {
-        const saved = await api("/api/settings/turn-delay", "POST", { min, max, disabled: false });
-        if (state.session) {
-            state.session.turn_delay = saved.turn_delay || saved;
-        }
-        paintDelay(state.session && state.session.turn_delay);
-    } catch (error) {
-        setStatus(`Delay update failed: ${error.message}`, "error");
-    }
+    return saveTurnDelay({ min, max: Math.max(min, max), disabled: false });
 }
 
 function paintTemptFate(on) {
     $("tempt-fate-btn").dataset.enabled = String(on);
     setToggle("tempt-fate-btn", on);
-    $("instant-warning").hidden = !on;
 }
 
 function paintBurnClocks(on) {
@@ -4675,36 +4533,29 @@ async function toggleTemptFate(event) {
     if (event && event.detail > 0 && typeof button.blur === "function") {
         button.blur();
     }
-    const next = button.dataset.enabled !== "true";
-    const delay = (state.session && state.session.turn_delay) || {};
-    const body = next
-        ? { min: 0, max: 0, disabled: true }
-        : {
-            min: Number(pick(delay.restore_min, 1.6)),
-            max: Number(pick(delay.restore_max, 3.7)),
-            disabled: false,
-        };
+    return saveTurnDelay({ disabled: button.dataset.enabled !== "true" });
+}
+
+async function saveTurnDelay(body) {
     const seq = ++state.temptSeq;
-    state.pendingTempt = next;
-    paintTemptFate(next);
+    state.pendingTempt = body.disabled;
+    paintTemptFate(body.disabled);
     try {
-        const saved = await api("/api/settings/turn-delay", "POST", body);
-        if (seq !== state.temptSeq) {
-            return;
-        }
-        state.pendingTempt = null;
-        const delayCfg = saved.turn_delay || saved;
-        if (state.session) {
-            state.session.turn_delay = delayCfg;
-        }
-        paintTemptFate(Boolean(delayCfg.disabled));
-        paintDelay(delayCfg);
+        const saved = await saveSetting("/api/settings/turn-delay", body);
+        if (seq !== state.temptSeq) return;
+        const delay = saved.turn_delay || saved;
+        if (state.session) state.session.turn_delay = delay;
+        paintTemptFate(Boolean(delay.disabled));
+        paintDelay(delay);
     } catch (error) {
         if (seq === state.temptSeq) {
-            state.pendingTempt = null;
-            paintTemptFate(!next);
-            setStatus(`Tempt fate: ${error.message}`, "error");
+            const delay = state.session?.turn_delay || {};
+            paintTemptFate(Boolean(delay.disabled));
+            paintDelay(delay);
+            setStatus(`Delay update failed: ${error.message}`, "error");
         }
+    } finally {
+        if (seq === state.temptSeq) state.pendingTempt = null;
     }
 }
 
@@ -4722,7 +4573,7 @@ async function toggleBurnClocks(event) {
     state.pendingBurn = next;
     paintBurnClocks(next);
     try {
-        const response = await api("/api/career/runner/burn_clocks", "POST", { burn_clocks: next });
+        const response = await saveSetting("/api/career/runner/burn_clocks", { burn_clocks: next });
         if (seq === state.burnSeq) {
             state.pendingBurn = null;
             state.session.burn_clocks = Boolean(response.burn_clocks);
@@ -4733,14 +4584,26 @@ async function toggleBurnClocks(event) {
             state.pendingBurn = null;
             state.session.burn_clocks = !next;
             paintBurnClocks(!next);
-            setStatus(`Burn clocks failed: ${error.message}`, "error");
+            setStatus(`Clock setting failed: ${error.message}`, "error");
         }
     }
 }
 
 
 function applySession(session) {
+    const oldCareer = activeCareerInfo(state.session);
+    const newCareer = activeCareerInfo(session);
+    if (!session.logged_in || oldCareer?.single_mode_chara_id !== newCareer?.single_mode_chara_id) {
+        selectCareerPage("overview");
+        state.parentAptOverride = null;
+        state.parentAptOverrideCard = "";
+        state.parentAutoNote = "";
+        state.parentEvRenderSig = "";
+        closeParentTurnModal();
+    }
     state.session = session;
+    const retryAfterSec = Number(session.retry_after_seconds || 0);
+    state.retryNotBeforeAt = retryAfterSec > 0 ? Date.now() + retryAfterSec * 1000 : 0;
     state.cmCatalog = session.cm_catalog || state.cmCatalog;
     state.parentCatalog = session.parent_catalog || state.parentCatalog;
     state.veterans = Array.isArray(session.veterans) ? session.veterans : [];
@@ -4756,12 +4619,11 @@ function applySession(session) {
     if (state.pendingBurn !== null) {
         session.burn_clocks = state.pendingBurn;
     }
-    if (session.dailies_config) {
+    if (session.dailies_config && !state.dailiesSave) {
         state.dailiesConfig = session.dailies_config;
     }
-    if (session.dailies) {
-        state.dailies = session.dailies;
-    }
+    state.dailies = session.dailies || null;
+    if (!state.dailies?.running) stopDailiesPolling();
     const keySeed = (session.brain || {}).api_key_seed || "";
     const keyRotated = Boolean((session.brain || {}).api_key_rotated);
     if (keySeed && (!readBrainKey() || keyRotated)) {
@@ -4771,11 +4633,12 @@ function applySession(session) {
     const logged = Boolean(session.logged_in);
     document.body.classList.toggle("pre-login", !logged);
     if (!logged) {
+        veteranDesk.clear();
         document.body.dataset.view = "login";
     } else if (state.selectedTab === "utilities") {
         document.body.dataset.view = "utilities";
     } else {
-        document.body.dataset.view = Number(state.selectedScenario) === 3 ? "gl" : "gm";
+        document.body.dataset.view = "gm";
     }
     const loginView = $("login-view");
     const dashView = $("dashboard-view");
@@ -4811,7 +4674,6 @@ function applySession(session) {
         renderGrimoireNav(session);
         applyTopViewVisibility(session);
         renderAccountStrip(session);
-        renderCareer(session);
         renderCmPanel(session);
         renderParentPanel(session);
         renderUtilitiesPanel(session);
@@ -4822,6 +4684,7 @@ function applySession(session) {
         }
     } else {
         document.body.dataset.running = "0";
+        syncElapsedClock(null);
         stopDailiesPolling();
         state.selectedTab = "scenario";
         syncStandbySwitchButton(session);
@@ -4833,16 +4696,47 @@ function applySession(session) {
 }
 
 async function refreshSession(fresh) {
-    let session;
-    try {
-        session = await api(fresh ? "/api/session?fresh=1" : "/api/session");
-    } catch (error) {
-        markDisconnected();
-        throw error;
+    const wantFresh = Boolean(fresh);
+    const epoch = state.sessionEpoch;
+    const existing = state.sessionInFlight;
+    if (existing && existing.epoch === epoch && (!wantFresh || existing.fresh)) {
+        return existing.promise;
     }
-    applySession(session);
-    markConnected();
-    return session;
+    const seq = ++state.sessionReqSeq;
+    const previous = state.session;
+    const dailiesRunning = Boolean(previous?.dailies?.running);
+    const promise = (async () => {
+        let session;
+        try {
+            session = await api(wantFresh ? "/api/session?fresh=1" : "/api/session");
+        } catch (error) {
+            if (epoch === state.sessionEpoch && seq === state.sessionReqSeq) {
+                markDisconnected();
+            }
+            throw error;
+        }
+        if (epoch !== state.sessionEpoch || seq !== state.sessionReqSeq) {
+            return state.session;
+        }
+        if (previous !== state.session || dailiesRunning !== Boolean(state.dailies?.running)) {
+            return state.session;
+        }
+        applySession(session);
+        markConnected();
+        if (wantFresh && session && session.account_refreshed !== false) {
+            state.lastFreshRefreshAt = Date.now();
+        }
+        return session;
+    })();
+    const entry = { epoch, fresh: wantFresh, promise };
+    state.sessionInFlight = entry;
+    try {
+        return await promise;
+    } finally {
+        if (state.sessionInFlight === entry) {
+            state.sessionInFlight = null;
+        }
+    }
 }
 
 function startRunnerPolling() {
@@ -4850,7 +4744,7 @@ function startRunnerPolling() {
         return;
     }
     state.runnerTimer = setInterval(async () => {
-        if (state.runnerPollInFlight) {
+        if (state.runnerPollInFlight || state.careerStopping) {
             return;
         }
         const runner = state.session && state.session.runner;
@@ -4861,18 +4755,24 @@ function startRunnerPolling() {
         try {
             const response = await api("/api/career/runner");
             markConnected();
-            if (!state.session?.logged_in || state.session.runner !== runner || !response.runner) return;
+            if (state.careerStopping || !state.session?.logged_in || state.session.runner !== runner || !response.runner) return;
             state.session.runner = response.runner;
             state.session.account = response.account || state.session.account;
             const activeScenario = activeScenarioId(state.session);
             if (!response.runner.running || (activeScenario !== null && activeScenario !== state.selectedScenario)) {
+                bumpSessionEpoch();
                 applySession(state.session);
-                if (!response.runner.running) await refreshSession(true);
+                if (!response.runner.running) {
+                    if (response.runner.status === "error") {
+                        await refreshSession(false).catch(() => markDisconnected());
+                    } else {
+                        await refreshCareer();
+                    }
+                }
                 return;
             }
             renderRunner(response.runner);
             renderAccountStrip(state.session);
-            renderCareer(state.session);
             if (state.selectedMode === "parent_farmer" &&
                 (runner.turn !== response.runner.turn ||
                  runner.race_history?.length !== response.runner.race_history?.length ||
@@ -4887,13 +4787,56 @@ function startRunnerPolling() {
     }, 1200);
 }
 
+function selectCareerPage(page) {
+    $("dashboard-book").dataset.pane = page;
+    for (const btn of document.querySelectorAll(".career-pages button")) {
+        btn.setAttribute("aria-pressed", String(btn.dataset.page === page));
+    }
+}
+
+function dismissSweepyPanel() {
+    const picker = $("daily-picker");
+    if (picker.open) {
+        picker.close();
+    } else if (state.parentModalTurn) {
+        closeParentTurnModal();
+    } else if (state.keyEditorOpen) {
+        state.keyEditorOpen = false;
+        renderKeyStatus(state.session);
+        $("key-status-badge").focus({preventScroll:true});
+    } else {
+        return false;
+    }
+    return true;
+}
+
+function updatePlannerShortcut() {
+    const button = $("open-planner");
+    button.textContent = button.hasAttribute("data-back") ? "↑ Career"
+        : state.selectedMode === "parent_farmer" ? "Planner ↓" : "Setup ↓";
+}
+
 function bindStatic() {
-    const pages = document.querySelectorAll(".career-pages button");
-    for (const page of pages) {
-        page.addEventListener("click", () => {
-            $("dashboard-book").dataset.pane = page.dataset.page;
-            for (const other of pages) other.setAttribute("aria-pressed", String(other === page));
-        });
+    for (const page of document.querySelectorAll(".career-pages button")) {
+        page.addEventListener("click", () => selectCareerPage(page.dataset.page));
+    }
+    const planner = $("open-planner");
+    const backToCareer = () => {
+        window.scrollTo(0, 0);
+        planner.focus({preventScroll: true});
+    };
+    new IntersectionObserver(([entry]) => {
+        planner.toggleAttribute("data-back", !entry.isIntersecting);
+        updatePlannerShortcut();
+    }, {rootMargin: "-128px 0px 0px"}).observe($("dashboard-book"));
+    planner.addEventListener("click", () => {
+        if (planner.hasAttribute("data-back")) return backToCareer();
+        const key = state.selectedMode === "parent_farmer" ? "parent" : "cm";
+        $(key + "-panel").scrollIntoView();
+        $(key + "-title").focus({preventScroll: true});
+    });
+    for (const back of document.querySelectorAll(".back-career")) {
+        back.addEventListener("click", backToCareer);
     }
     $("logout-btn").addEventListener("click", logout);
     $("qr-refresh-btn").addEventListener("click", startQr);
@@ -4914,16 +4857,11 @@ function bindStatic() {
             saveKey();
         }
     });
+    $("refresh-career-btn").addEventListener("click", refreshCareer);
     $("run-career-btn").addEventListener("click", startCareer);
     $("stop-career-btn").addEventListener("click", stopCareer);
-    $("turn-delay-min").addEventListener("change", () => {
-        clearTimeout(state.delayTimer);
-        state.delayTimer = setTimeout(setTurnDelay, 400);
-    });
-    $("turn-delay-max").addEventListener("change", () => {
-        clearTimeout(state.delayTimer);
-        state.delayTimer = setTimeout(setTurnDelay, 400);
-    });
+    $("turn-delay-min").addEventListener("change", setTurnDelay);
+    $("turn-delay-max").addEventListener("change", setTurnDelay);
     const suppressPointerFocus = (event) => {
         if (!event || event.button === 0) {
             const active = document.activeElement;
@@ -4945,10 +4883,6 @@ function bindStatic() {
             if (inp) inp.focus();
         }
     };
-    const keyToggleBtn = $("key-toggle-btn");
-    if (keyToggleBtn) {
-        keyToggleBtn.addEventListener("click", toggleKeyPopover);
-    }
     const keyStatusBadge = $("key-status-badge");
     if (keyStatusBadge) {
         if (!keyStatusBadge.hasAttribute("aria-expanded")) {
@@ -4973,10 +4907,7 @@ function bindStatic() {
         }
     });
     document.addEventListener("keydown", (event) => {
-        if (event.key === "Escape" && state.keyEditorOpen) {
-            state.keyEditorOpen = false;
-            renderKeyStatus(state.session);
-        }
+        if (event.key === "Escape" && !event.defaultPrevented && dismissSweepyPanel()) event.preventDefault();
     });
 
     $("cm-preset-select").addEventListener("change", (event) => {
@@ -5187,32 +5118,17 @@ function bindStatic() {
             renderParentTurnModal(state.session);
         });
     }
-    document.addEventListener("keydown", (event) => {
-        if (event.key === "Escape" && state.parentModalTurn) {
-            closeParentTurnModal();
-        }
-    });
+
 
     const img = $("career-art-img");
     if (img) {
         img.addEventListener("load", fitPortraitToStage);
         img.addEventListener("error", () => {
             img.hidden = true;
-            const bookHost = $("dashboard-book");
-            if (bookHost) {
-                bookHost.dataset.hasTrainee = "0";
-                bookHost.dataset.traineeIsSweep = "0";
-                bookHost.dataset.artMode = "hero";
-            }
-            const mono = $("career-art-monogram");
-            const title = $("folio-chara-name");
-            if (mono) {
-                mono.textContent = monogramForName(title ? title.textContent : "");
-                mono.hidden = false;
-            }
+            $("dashboard-book").dataset.hasTrainee = "0";
         });
     }
-    const artVp = $("trainee-art-viewport");
+    const artVp = $("folio-showcase");
     if (artVp && typeof ResizeObserver === "function") {
         const ro = new ResizeObserver(() => fitPortraitToStage());
         ro.observe(artVp);
@@ -5247,6 +5163,7 @@ async function loadPortraitManifest() {
             state.portraitManifest = data.portraits;
             if (state.session && state.session.logged_in) {
                 syncScenarioArt(state.selectedScenario);
+                if (state.selectedMode === "ace_factory") renderCmPanel(state.session);
             }
         }
     } catch (_e) {
@@ -5255,6 +5172,12 @@ async function loadPortraitManifest() {
 
 async function init() {
     const startedAt = Date.now();
+    const statusNode = document.querySelector(".loading-status");
+    let phase = "Initializing";
+    const loadingClock = setInterval(() => {
+        const seconds = Math.floor((Date.now() - startedAt) / 1000);
+        if (seconds >= 4) statusNode.textContent = phase + " · " + seconds + "s";
+    }, 1000);
     try {
         bindStatic();
         bindUtilitiesEvents();
@@ -5264,10 +5187,8 @@ async function init() {
         let restoreError = "";
         if (!session.logged_in) {
             const savedToken = readSteamToken();
-            const statusNode = document.querySelector(".loading-status");
-            if (savedToken && statusNode) {
-                statusNode.textContent = "Restoring session";
-            }
+            phase = savedToken ? "Restoring Steam session" : "Checking Steam session";
+            statusNode.textContent = phase;
             try {
                 const restored = await api("/api/auth/restore", "POST", {
                     refresh_token: savedToken,
@@ -5277,9 +5198,14 @@ async function init() {
                 adoptDeviceState(restored);
                 if (restored && restored.logged_in) {
                     session = restored;
+                    bumpSessionEpoch();
                     applySession(session);
                     markConnected();
+                    state.lastFreshRefreshAt = Date.now();
                 } else {
+                    if (restored && restored.reason && restored.reason !== "no_saved_token") {
+                        restoreError = String(restored.reason);
+                    }
                     session = await refreshSession();
                 }
             } catch (error) {
@@ -5287,6 +5213,8 @@ async function init() {
                 session = await refreshSession();
             }
         }
+        phase = session.logged_in ? "Loading account" : "Opening sign-in";
+        statusNode.textContent = phase;
         session = await pushBrainKey(session);
         if (!session.logged_in) {
             const nextTab = defaultAuthTab(session);
@@ -5295,13 +5223,14 @@ async function init() {
         }
         startRunnerPolling();
         if (alreadySignedIn && !session.runner?.running && !session.dailies?.running) {
-            refreshSession(true).catch(() => markDisconnected());
+            refreshCareer();
         }
     } catch (error) {
         markDisconnected();
         showAuthError(`Session load failed: ${error.message}`);
     } finally {
-        const remaining = 350 - (Date.now() - startedAt);
+        clearInterval(loadingClock);
+        const remaining = 2000 - (Date.now() - startedAt);
         if (remaining > 0) {
             await new Promise((resolve) => setTimeout(resolve, remaining));
         }
@@ -5326,13 +5255,18 @@ document.addEventListener("visibilitychange", () => {
         return;
     }
     if (state.session && state.session.logged_in) {
-        refreshSession().catch(() => markDisconnected());
+        const busy = Boolean(state.session.runner?.running || state.dailies?.running);
+        const cooldown = Date.now() < state.retryNotBeforeAt;
+        if (!busy && !cooldown && (Date.now() - state.lastFreshRefreshAt) >= 60000) {
+            refreshCareer();
+        }
     }
 });
 
 const UTILITIES_FOLIOS = [
-    { id: "ledger", label: "Ledger" },
-    { id: "dailies", label: "Auto-Dailies" },
+    { id: "ledger", label: "Account" },
+    { id: "veterans", label: "Veterans" },
+    { id: "dailies", label: "Dailies" },
 ];
 
 const DAILY_TASK_LABELS = {
@@ -5371,17 +5305,18 @@ function renderUtilitiesPanel(session) {
         return;
     }
     const running = session?.runner?.running === true;
-    if (running) state.utilitiesFolio = "ledger";
+    if (running && state.utilitiesFolio === "dailies") state.utilitiesFolio = "ledger";
+    const isVeterans = state.utilitiesFolio === "veterans";
     const isDailies = state.utilitiesFolio === "dailies";
     const utilBook = $("utilities-book");
     if (utilBook) {
-        utilBook.dataset.utilFolio = isDailies ? "dailies" : "ledger";
+        utilBook.dataset.utilFolio = state.utilitiesFolio;
     }
     const tabsHost = $("utilities-folio-tabs");
     if (tabsHost) {
         tabsHost.innerHTML = "";
         for (const f of UTILITIES_FOLIOS) {
-            const active = (isDailies ? "dailies" : "ledger") === f.id;
+            const active = state.utilitiesFolio === f.id;
             const btn = make("button", `sub-tab${active ? " is-active" : ""}`);
             btn.type = "button";
             btn.setAttribute("role", "tab");
@@ -5404,7 +5339,10 @@ function renderUtilitiesPanel(session) {
     const ledgerView = $("utilities-left-ledger");
     const dailiesView = $("utilities-left-dailies");
     if (ledgerView) {
-        ledgerView.hidden = isDailies;
+        ledgerView.hidden = isDailies || isVeterans;
+        $("veterans").hidden = !isVeterans;
+        $("util-account-hero").hidden = isVeterans;
+        if (isVeterans && state.selectedTab === "utilities") veteranDesk.load();
     }
     if (dailiesView) {
         dailiesView.hidden = !isDailies;
@@ -5444,6 +5382,8 @@ function addUtilLedgerRow(dl, label, value, dtNote, isGold) {
 
 function renderUtilitiesAccount(session) {
     const heroHost = $("util-account-hero");
+    const raceDl = $("util-race-stock");
+    raceDl.replaceChildren();
     const leftDl = $("util-ledger-left");
     const shoesHost = $("util-shoes-grid");
     if (!heroHost || !leftDl || !shoesHost) {
@@ -5455,7 +5395,7 @@ function renderUtilitiesAccount(session) {
     const acc = (session && session.account) || {};
     const s = (session && session.account_summary) || acc.summary || null;
     if (!s) {
-        addUtilHeroCell(heroHost, "ACCOUNT", "OFFLINE", "Sign in to load balances", false);
+        addUtilHeroCell(heroHost, "ACCOUNT", "OFFLINE", "Refresh to load", false);
         return;
     }
     const tp = s.tp || { current: 0, max: 100 };
@@ -5469,32 +5409,32 @@ function renderUtilitiesAccount(session) {
     addUtilHeroCell(heroHost, "SUPPORT PTS", fmtNum(s.support_points), "", false);
     addUtilHeroCell(heroHost, "VETERANS", vetStr, `${fmtNum(counts.trainees)} trainees · ${fmtNum(counts.supports)} cards`, false);
 
-    addUtilLedgerRow(leftDl, "Friend Pts", fmtNum(s.friend_points), "", false);
-    addUtilLedgerRow(leftDl, "Club Pts", fmtNum(s.club_points), counts.club_name ? String(counts.club_name) : (counts.club_id > 0 ? `Club ${counts.club_id}` : "No club"), false);
+    addUtilLedgerRow(leftDl, "Friend points", fmtNum(s.friend_points), "", false);
+    addUtilLedgerRow(leftDl, "Club points", fmtNum(s.club_points), counts.club_name ? String(counts.club_name) : (counts.club_id > 0 ? `Club ${counts.club_id}` : "No club"), false);
     addUtilLedgerRow(leftDl, "Goddess Statues", fmtNum(s.goddess_statues), "", false);
     addUtilLedgerRow(leftDl, "Alarm Clocks", fmtNum(s.clocks), "", false);
     addUtilLedgerRow(leftDl, "Toughness 30", fmtNum(s.toughness_30), "", false);
     addUtilLedgerRow(leftDl, "Carrot Jelly", fmtNum(s.carrot_jelly), `Mini ${fmtNum(s.carrot_jelly_mini)}`, false);
     addUtilLedgerRow(leftDl, "Parfaits", fmtNum(s.parfaits), "", false);
-    addUtilLedgerRow(leftDl, "TP", `${fmtNum(tp.current)} / ${fmtNum(tp.max)}`, "", Number(tp.current || 0) >= Number(tp.max || 100));
-    addUtilLedgerRow(leftDl, "RP", `${fmtNum(rp.current)} / ${fmtNum(rp.max)}`, "", false);
-    addUtilLedgerRow(leftDl, "Daily Race Tix", fmtNum(s.daily_race_tickets), "", false);
-    addUtilLedgerRow(leftDl, "Daily Legend Tix", fmtNum(s.daily_legend_tickets), Number(s.legend_race_tickets || 0) > 0 ? `Event ${fmtNum(s.legend_race_tickets)}` : "", false);
-    addUtilLedgerRow(leftDl, "Scout Tix", `${fmtNum(s.trainee_tickets)} / ${fmtNum(s.support_tickets)}`, "Trainee / Support", false);
+    addUtilLedgerRow(raceDl, "TP", `${fmtNum(tp.current)} / ${fmtNum(tp.max)}`, "", Number(tp.current || 0) >= Number(tp.max || 100));
+    addUtilLedgerRow(raceDl, "RP", `${fmtNum(rp.current)} / ${fmtNum(rp.max)}`, "", false);
+    addUtilLedgerRow(raceDl, "Daily Races", fmtNum(s.daily_race_tickets), "", false);
+    addUtilLedgerRow(raceDl, "Legend Race", fmtNum(s.daily_legend_tickets), Number(s.legend_race_tickets || 0) > 0 ? `Event ${fmtNum(s.legend_race_tickets)}` : "", false);
+    addUtilLedgerRow(raceDl, "Scout tickets", `${fmtNum(s.trainee_tickets)} / ${fmtNum(s.support_tickets)}`, "Trainee / Support", false);
     if (counts.team_class > 0) {
-        addUtilLedgerRow(leftDl, "Team Trials", `Class ${counts.team_class}`, `Best ${fmtNum(counts.team_best_point)}`, true);
+        addUtilLedgerRow(raceDl, "Team Trials", `Class ${counts.team_class}`, `Best ${fmtNum(counts.team_best_point)}`, true);
     }
     if (s.unread_presents !== null && s.unread_presents !== undefined) {
-        addUtilLedgerRow(leftDl, "Presents", fmtNum(s.unread_presents), Number(s.unread_presents) > 0 ? "Unclaimed" : "", Number(s.unread_presents) > 0);
+        addUtilLedgerRow(raceDl, "Presents", fmtNum(s.unread_presents), Number(s.unread_presents) > 0 ? "Unclaimed" : "", Number(s.unread_presents) > 0);
     }
 
     const shoes = s.shoes || {};
     for (const [label, key] of [
-        ["SPR", "sprint"],
-        ["MIL", "mile"],
-        ["MED", "medium"],
-        ["LNG", "long"],
-        ["DRT", "dirt"],
+        ["Sprint", "sprint"],
+        ["Mile", "mile"],
+        ["Medium", "medium"],
+        ["Long", "long"],
+        ["Dirt", "dirt"],
     ]) {
         const item = make("div", "util-shoe-item");
         item.append(make("span", "util-shoe-label", label));
@@ -5578,7 +5518,7 @@ function renderDailyProgress(d) {
     const action = DAILY_STEPS[step] || (step ? "Preparing" : d.last_action);
     const remaining = Math.ceil(d.delay_sec - d.step_sec);
     const waiting = Math.max(0, Math.floor(d.step_sec - d.delay_sec));
-    const phase = remaining > 0 ? `Scheduled pause · ${remaining}s` :
+    const phase = remaining > 0 ? `Pause · ${remaining}s` :
         waiting >= 15 ? `Waiting ${waiting}s for game` : waiting > 0 ? `${waiting}s` : "";
     host.classList.toggle("is-waiting", waiting >= 15);
     host.replaceChildren(make("strong", "", [label, detail].filter(Boolean).join(" · ") || "Starting"),
@@ -5586,6 +5526,7 @@ function renderDailyProgress(d) {
 }
 
 function renderUtilitiesDailies(session) {
+    updateCareerControls();
     const d = state.dailies || (session && session.dailies) || {};
     const cfg = state.dailiesConfig || d.config || (session && session.dailies_config) || {};
     const dailiesRunning = Boolean(d.running);
@@ -5596,11 +5537,12 @@ function renderUtilitiesDailies(session) {
         const st = String(d.status || "idle").toLowerCase();
         const isFinished = !dailiesRunning && (st === "finished" || d.finished === true);
         const failed = Object.values(d.results || {}).some(result => result.ok === false);
-        badge.textContent = dailiesRunning ? "RUNNING" : (isFinished ? (failed ? "WITH ERRORS" : "FINISHED") : st.toUpperCase());
+        badge.textContent = dailiesRunning ? "RUNNING" : (isFinished ? (failed ? "ERRORS" : "FINISHED") : st.toUpperCase());
         badge.className = "status-mark " + (dailiesRunning ? "is-running" : (isFinished && failed ? "is-error" : isFinished ? "is-finished" : (st === "error" ? "is-error" : "is-idle")));
     }
 
     paintDailiesHumanize(cfg.humanize_timings !== false);
+    $("util-dailies-humanize-btn").disabled = dailiesRunning || careerRunning || state.dailiesPending;
     const ridSel = $("util-daily-race-select");
     if (ridSel && document.activeElement !== ridSel) {
         ridSel.value = String(cfg.daily_race_id || 4);
@@ -5616,11 +5558,12 @@ function renderUtilitiesDailies(session) {
     const legend = $("util-legend-select");
     const tasks = session?.daily_tasks;
     for (const input of document.querySelectorAll("[data-daily-task]")) {
-        input.disabled = Boolean(tasks && !tasks.includes(input.dataset.dailyTask));
-        input.closest(".daily-task").hidden = input.disabled;
+        const unavailable = Boolean(tasks && !tasks.includes(input.dataset.dailyTask));
+        input.disabled = unavailable || dailiesRunning || careerRunning || state.dailiesPending;
+        input.closest(".daily-task").hidden = unavailable;
     }
     const races = session?.daily_legends || [];
-    if (legend.options.length !== races.length) {
+    if (legend.options.length !== races.length || races.some((r, i) => legend.options[i].value !== String(r.id) || legend.options[i].text !== r.name)) {
         legend.length = 0;
         for (const race of races) {
             legend.add(new Option(race.name, String(race.id)));
@@ -5638,17 +5581,31 @@ function renderUtilitiesDailies(session) {
         }
         trigger.title = value;
         trigger.setAttribute("aria-label", select.getAttribute("aria-label") + ", " + value);
-        trigger.disabled = !select.options.length || dailiesRunning || careerRunning;
+        trigger.disabled = !select.options.length || dailiesRunning || careerRunning || state.dailiesPending;
     }
-    if (careerRunning || dailiesRunning) $("daily-picker").close();
+    if ((careerRunning || dailiesRunning) && state.utilitiesFolio === "dailies") $("daily-picker").close();
 
-    const runSelBtn = $("util-dailies-run-selected-btn");
-    const stopBtn = $("util-dailies-stop-btn");
-    if (runSelBtn) {
-        runSelBtn.disabled = dailiesRunning || careerRunning;
+    const balances = session?.account_summary;
+    for (const [key, amount] of [["daily_races", balances?.daily_race_tickets], ["daily_legend_race", balances?.daily_legend_tickets], ["team_stadium", balances?.rp?.current]]) {
+        const label = document.querySelector(`[data-daily-task="${key}"]`)?.closest("label");
+        if (!label) continue;
+        let quantity = label.querySelector(".daily-balance");
+        if (amount == null) {
+            quantity?.remove();
+            continue;
+        }
+        if (!quantity) {
+            quantity = make("small", "daily-balance");
+            label.append(quantity);
+        }
+        quantity.textContent = amount + (key === "team_stadium" ? " RP" : " left");
+        quantity.title = key === "team_stadium" ? "RP left" : "Tickets left";
     }
+    const stopBtn = $("util-dailies-stop-btn");
     if (stopBtn) {
-        stopBtn.disabled = !dailiesRunning;
+        stopBtn.hidden = !dailiesRunning;
+        $("util-dailies-run-selected-btn").hidden = dailiesRunning;
+        stopBtn.disabled = !dailiesRunning || state.dailiesPending;
     }
     renderDailyProgress(d);
     const summaryMeta = $("util-dailies-summary-meta");
@@ -5658,10 +5615,10 @@ function renderUtilitiesDailies(session) {
             const seconds = Math.floor(d.elapsed_sec || 0);
             summaryMeta.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
         } else if (resCount > 0) {
-            const cWord = resCount === 1 ? "chore" : "chores";
+            const cWord = resCount === 1 ? "task" : "tasks";
             summaryMeta.textContent = d.elapsed_sec ? `${resCount} ${cWord} · ${Math.round(d.elapsed_sec)}s` : `${resCount} ${cWord}`;
         } else {
-            summaryMeta.textContent = "Ready";
+            summaryMeta.textContent = "";
         }
     }
     setBanner("util-dailies-error", d.error ? String(d.error) : "", "error");
@@ -5670,43 +5627,40 @@ function renderUtilitiesDailies(session) {
     const resultEntries = Object.entries(d.results || {}).filter(([task]) => DAILY_TASK_LABELS[task]);
     if (resultsHost) {
         resultsHost.innerHTML = "";
-        if (!resultEntries.length && !dailiesRunning) {
-            const empty = make("div", "util-result-empty", "No tasks run yet.");
-            resultsHost.append(empty);
-        } else {
-            for (const [task, info] of resultEntries) {
-                const row = make("div", `util-result-row${info && info.ok === false ? " is-err" : ""}`);
-                row.append(make("span", "util-result-name", DAILY_TASK_LABELS[task] || task));
-                row.append(make("span", "util-result-summary", String((info && info.summary) || "")));
-                resultsHost.append(row);
-            }
+        resultsHost.closest(".util-pane-log").hidden = !resultEntries.length && !dailiesRunning;
+        for (const [task, info] of resultEntries) {
+            const row = make("div", `util-result-row${info && info.ok === false ? " is-err" : ""}`);
+            row.append(make("span", "util-result-name", DAILY_TASK_LABELS[task] || task));
+            row.append(make("span", "util-result-summary", String((info && info.summary) || "")));
+            resultsHost.append(row);
+        }
+    }
+}
+
+function applyDailies(snapshot, started = false) {
+    if (!state.session?.logged_in || !snapshot) return;
+    const wasRunning = state.dailies?.running;
+    state.session.dailies = state.dailies = snapshot;
+    renderUtilitiesDailies(state.session);
+    if (snapshot.running) {
+        ensureDailiesPolling();
+    } else {
+        stopDailiesPolling();
+        if (wasRunning || started) {
+            bumpSessionEpoch();
+            if (snapshot.status === "stopped") refreshCareer();
+            else refreshSession().catch(() => markDisconnected());
         }
     }
 }
 
 async function fetchUtilitiesDailiesStatus() {
-    if (!state.session || !state.session.logged_in || state.dailiesPollInFlight) {
-        return;
-    }
+    if (!state.session?.logged_in || state.dailiesPollInFlight || state.dailiesPending) return;
+    const previous = state.dailies;
     state.dailiesPollInFlight = true;
     try {
         const res = await api("/api/utilities/dailies", "GET", null, 6000);
-        if (res && res.dailies) {
-            const wasRunning = Boolean(state.dailies && state.dailies.running);
-            state.dailies = res.dailies;
-            if (res.dailies.config) {
-                state.dailiesConfig = res.dailies.config;
-            }
-            renderUtilitiesDailies(state.session);
-            if (res.dailies.running) {
-                ensureDailiesPolling();
-            } else {
-                stopDailiesPolling();
-                if (wasRunning) {
-                    refreshSession().catch(() => {});
-                }
-            }
-        }
+        if (previous === state.dailies && !state.dailiesPending) applyDailies(res.dailies);
     } catch (_e) {
         if (state.dailies?.running) {
             $("utilities-status-badge").textContent = "RECONNECTING";
@@ -5738,15 +5692,23 @@ async function saveDailiesConfigPatch(patch) {
     const cfg = Object.assign(readDailiesConfigForm(), patch || {});
     state.dailiesConfig = cfg;
     renderUtilitiesDailies(state.session);
-    try {
-        const res = await api("/api/utilities/dailies/config", "POST", { config: cfg });
-        if (res && res.dailies_config) {
-            state.dailiesConfig = res.dailies_config;
-            renderUtilitiesDailies(state.session);
+    const save = (state.dailiesSave || Promise.resolve()).then(async () => {
+        if (cfg !== state.dailiesConfig) return;
+        try {
+            const res = await api("/api/utilities/dailies/config", "POST", { config: cfg });
+            if (cfg === state.dailiesConfig && res.dailies_config) {
+                state.dailiesConfig = res.dailies_config;
+                renderUtilitiesDailies(state.session);
+            }
+        } catch (error) {
+            if (cfg === state.dailiesConfig) {
+                setBanner("util-dailies-error", `Config save failed: ${error.message}`, "error");
+            }
         }
-    } catch (error) {
-        setBanner("util-dailies-error", `Config save failed: ${error.message}`, "error");
-    }
+    });
+    state.dailiesSave = save;
+    await save;
+    if (state.dailiesSave === save) state.dailiesSave = null;
 }
 
 function selectedDailyTasksFromUi() {
@@ -5761,25 +5723,36 @@ function selectedDailyTasksFromUi() {
 }
 
 async function triggerDailiesRun() {
+    if (state.dailiesPending || state.dailies?.running || state.careerStarting || state.careerStopping || state.careerRefreshing ||
+        !state.session?.logged_in || state.session.runner?.running) return;
     const tasks = selectedDailyTasksFromUi();
     if (tasks.length === 0) {
-        setBanner("util-dailies-error", "Select at least one daily task.", "error");
+        setBanner("util-dailies-error", "Select a task.", "error");
         return;
     }
     const cfg = readDailiesConfigForm();
-    state.dailiesConfig = cfg;
     setBanner("util-dailies-error", "", "");
+    await sendDailiesCommand("run", { tasks, config: cfg });
+}
+
+async function sendDailiesCommand(command, payload) {
+    if (state.dailiesPending) return;
+    state.dailiesPending = true;
+    renderUtilitiesDailies(state.session);
     try {
-        const res = await api("/api/utilities/dailies/run", "POST", { tasks, config: cfg });
-        if (res && res.dailies) {
-            state.dailies = res.dailies;
-            renderUtilitiesDailies(state.session);
-            if (res.dailies.running) {
-                ensureDailiesPolling();
-            }
+        if (command === "run" && state.dailiesSave) await state.dailiesSave;
+        if (!state.session?.logged_in) {
+            state.dailiesPending = false;
+            return;
         }
+        const res = await api(`/api/utilities/dailies/${command}`, "POST", payload);
+        state.dailiesPending = false;
+        applyDailies(res.dailies, command === "run");
     } catch (error) {
+        state.dailiesPending = false;
+        renderUtilitiesDailies(state.session);
         setBanner("util-dailies-error", error.message, "error");
+        fetchUtilitiesDailiesStatus();
     }
 }
 
@@ -5791,7 +5764,7 @@ function addLegendIcon(button, name) {
     button.prepend(icon);
 }
 
-function bindDailyPicker() {
+function bindUtilitiesPicker() {
     const dialog = $("daily-picker");
     const search = $("daily-search");
     const list = $("daily-options");
@@ -5806,7 +5779,7 @@ function bindDailyPicker() {
         const below = bottom - rect.bottom;
         const above = rect.top - top;
         const up = below < 240 && above > below;
-        dialog.style.width = Math.max(search.hidden ? 180 : 196, rect.width) + "px";
+        dialog.style.width = Math.max(search.hidden ? 168 : 226, rect.width) + "px";
         dialog.style.left = Math.max(8, Math.min(rect.left, innerWidth - dialog.offsetWidth - 8)) + "px";
         dialog.style.maxHeight = Math.max(0, (up ? above : below) - 10) + "px";
         dialog.style.top = (up ? rect.top - dialog.offsetHeight : rect.bottom) + "px";
@@ -5853,8 +5826,9 @@ function bindDailyPicker() {
             else rows[(next + rows.length) % rows.length]?.focus();
         }
     };
-    for (const select of document.querySelectorAll(".daily-task select")) {
+    for (const select of document.querySelectorAll(".daily-task select, #veterans select")) {
         const trigger = make("button", "line-select");
+        const label = select.getAttribute("aria-label") || select.closest("label").firstChild.textContent;
         trigger.type = "button";
         trigger.setAttribute("aria-haspopup", "dialog");
         trigger.setAttribute("aria-controls", dialog.id);
@@ -5869,8 +5843,11 @@ function bindDailyPicker() {
             anchor?.setAttribute("aria-expanded", "false");
             anchor = trigger;
             trigger.setAttribute("aria-expanded", "true");
-            dialog.setAttribute("aria-label", select.getAttribute("aria-label"));
-            search.hidden = select.id !== "util-legend-select";
+            dialog.setAttribute("aria-label", label);
+            search.hidden = !["util-legend-select", "vet-target", "vet-spark"].includes(select.id);
+            const kind = select.id === "vet-spark" ? "spark" : select.id === "vet-target" ? "trainee" : "opponent";
+            search.setAttribute("aria-label","Find " + kind);
+            empty.textContent = "No matching " + kind + "s";
             search.value = "";
             empty.hidden = true;
             list.replaceChildren();
@@ -5881,9 +5858,11 @@ function bindDailyPicker() {
                 row.setAttribute("aria-pressed", String(option.selected));
                 row.append(make("span", "", name));
                 if (select.id === "util-legend-select") addLegendIcon(row, name);
+                if (select.id === "vet-target" && option.value) veteranDesk.addIcon(row, option.value);
                 if (detail) row.append(make("small", "", detail));
                 row.onclick = () => {
                     dialog.close();
+                    trigger.focus({preventScroll:true});
                     if (option.selected) return;
                     select.value = option.value;
                     select.dispatchEvent(new Event("change"));
@@ -5901,24 +5880,26 @@ function bindDailyPicker() {
 }
 
 function bindUtilitiesEvents() {
-    bindDailyPicker();
+    bindUtilitiesPicker();
+    veteranDesk.bind();
     const refreshBtn = $("util-account-refresh-btn");
     if (refreshBtn) {
         refreshBtn.addEventListener("click", async () => {
             const oldLabel = refreshBtn.textContent;
             refreshBtn.disabled = true;
-            refreshBtn.textContent = "Refreshing...";
+            refreshBtn.textContent = "Refreshing…";
             setBanner("util-account-feedback", "", "");
             try {
-                const res = await api("/api/account/summary?fresh=1");
-                if (res && res.account && state.session) {
-                    state.session.account = res.account;
+                if (state.utilitiesFolio === "veterans") {
+                    await veteranDesk.load(true);
+                    return;
                 }
-                if (res && res.summary && state.session) {
-                    state.session.account_summary = res.summary;
+                if (await refreshCareer()) {
+                    setBanner("util-account-feedback", "Refreshed.", "ok");
+                } else {
+                    const errMsg = (state.session && state.session.refresh_error) ? String(state.session.refresh_error) : "Couldn’t refresh account.";
+                    setBanner("util-account-feedback", errMsg, "error");
                 }
-                if (state.session) applySession(state.session);
-                setBanner("util-account-feedback", "Account state refreshed.", "ok");
             } catch (error) {
                 setBanner("util-account-feedback", `Refresh failed: ${error.message}`, "error");
             } finally {
@@ -5952,17 +5933,6 @@ function bindUtilitiesEvents() {
     }
     const stopBtn = $("util-dailies-stop-btn");
     if (stopBtn) {
-        stopBtn.addEventListener("click", async () => {
-            stopBtn.disabled = true;
-            try {
-                const res = await api("/api/utilities/dailies/stop", "POST", {});
-                if (res && res.dailies) {
-                    state.dailies = res.dailies;
-                    renderUtilitiesDailies(state.session);
-                }
-            } catch (error) {
-                setBanner("util-dailies-error", error.message, "error");
-            }
-        });
+        stopBtn.addEventListener("click", () => sendDailiesCommand("stop", {}));
     }
 }

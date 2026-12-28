@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import threading
 import time
 from typing import Any, Callable
 import zlib
@@ -26,12 +27,17 @@ VALID_BRAIN_OPS = frozenset({
 })
 
 CLIENT_CONTRACT_VERSION = "1"
+_REAL_TIME_SLEEP = time.sleep
 
 TERMINAL_OPS = frozenset({"terminal_skills", "terminal_finish"})
 
 
 def _scenario_api_segment(scenario_id: int) -> str:
-    return "gm" if int(scenario_id) == 5 else "gl"
+    if int(scenario_id) != 5:
+        raise ContractMismatch(
+            f"Scenario {scenario_id} is not supported (only Grand Masters is supported)"
+        )
+    return "gm"
 
 
 class BrainAPIError(RuntimeError):
@@ -45,7 +51,7 @@ class ContractMismatch(BrainAPIError):
     pass
 
 
-def verify_contract(meta: dict[str, Any], *, scenario_id: int = 3) -> list[str]:
+def verify_contract(meta: dict[str, Any], *, scenario_id: int = 5) -> list[str]:
     if not isinstance(meta, dict):
         raise ContractMismatch("meta is not an object")
     version = str(meta.get("contract_version") or "")
@@ -178,11 +184,46 @@ class BrainClient:
         self.api_key = str(api_key or "").strip()
         self.timeout = float(timeout)
         self.on_key_refresh = on_key_refresh
+        self._state_lock = threading.Lock()
+        self._close_event = threading.Event()
+        self._closed = False
+        self._active_requests = 0
         self.session = requests.Session(
             trust_env=False,
             allow_redirects=False,
             max_redirects=0,
         )
+
+    def _sleep_interruptible(self, wait_s: float) -> None:
+        if wait_s <= 0.0:
+            return
+        if time.sleep is not _REAL_TIME_SLEEP:
+            if self._closed:
+                raise BrainAPIError("Brain client closed", code="cancelled")
+            time.sleep(wait_s)
+            if self._closed:
+                raise BrainAPIError("Brain client closed", code="cancelled")
+            return
+        if self._close_event.wait(wait_s) or self._closed:
+            raise BrainAPIError("Brain client closed", code="cancelled")
+
+    def _request(self, method: str, url: str, **kwargs: Any) -> Any:
+        with self._state_lock:
+            if self._closed or self.session is None:
+                raise BrainAPIError("Brain client closed", code="cancelled")
+            sess = self.session
+            self._active_requests += 1
+        try:
+            return getattr(sess, method)(url, **kwargs)
+        finally:
+            to_close = None
+            with self._state_lock:
+                self._active_requests = max(0, self._active_requests - 1)
+                if self._closed and self._active_requests == 0 and self.session is sess:
+                    self.session = None
+                    to_close = sess
+            if to_close is not None:
+                to_close.close()
 
     def _auth_headers(self) -> dict[str, str]:
         headers = {
@@ -197,10 +238,13 @@ class BrainClient:
     def meta(self) -> dict[str, Any]:
         url = f"{self.api_url}/v1/meta"
         try:
-            resp = self.session.get(
+            resp = self._request(
+                "get",
                 url, headers=self._auth_headers(), timeout=self.timeout,
                 allow_redirects=False, max_redirects=0,
             )
+        except BrainAPIError:
+            raise
         except Exception as exc:
             raise BrainAPIError(f"meta request failed ({url}): {exc}") from exc
         if resp.status_code != 200:
@@ -218,13 +262,16 @@ class BrainClient:
     def health(self) -> dict[str, Any]:
         url = f"{self.api_url}/v1/health"
         try:
-            resp = self.session.get(
+            resp = self._request(
+                "get",
                 url,
                 headers=self._auth_headers(),
                 timeout=self.timeout,
                 allow_redirects=False,
                 max_redirects=0,
             )
+        except BrainAPIError:
+            raise
         except Exception as exc:
             raise BrainAPIError(f"health request failed ({url}): {exc}") from exc
         if resp.status_code != 200:
@@ -243,7 +290,9 @@ class BrainClient:
         headers = self._auth_headers()
         headers.pop("Authorization", None)
         try:
-            resp = self.session.post(url, headers=headers, timeout=self.timeout)
+            resp = self._request("post", url, headers=headers, timeout=self.timeout)
+        except BrainAPIError:
+            raise
         except Exception as exc:
             raise BrainAPIError(f"key request failed ({url}): {exc}") from exc
         if resp.status_code != 200:
@@ -268,7 +317,7 @@ class BrainClient:
         delta: dict[str, Any],
         options: dict[str, Any],
         *,
-        scenario_id: int = 3,
+        scenario_id: int = 5,
         on_wait: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         if not self.api_key:
@@ -301,7 +350,8 @@ class BrainClient:
 
         for attempt in (0, 1):
             try:
-                resp = self.session.post(
+                resp = self._request(
+                    "post",
                     url,
                     data=compressed,
                     headers=headers,
@@ -309,7 +359,11 @@ class BrainClient:
                     allow_redirects=False,
                     max_redirects=0,
                 )
+            except BrainAPIError:
+                raise
             except Exception as exc:
+                if self._closed:
+                    raise BrainAPIError("Brain client closed", code="cancelled") from exc
                 raise BrainAPIError(f"decide request failed ({url}): {exc}") from exc
             if (
                 attempt == 0
@@ -336,7 +390,7 @@ class BrainClient:
             err_code = _error_code_from_body(resp.content)
             if seg == "gm" and (resp.status_code == 404 or (resp.status_code == 503 and err_code == "gm_disabled")):
                 raise BrainAPIError(
-                    "Grand Masters brain endpoint (/v1/gm/decide) is not live on this server yet",
+                    "Grand Masters is unavailable on this server",
                     status_code=resp.status_code,
                     code="scenario_unavailable",
                 )
@@ -369,7 +423,7 @@ class BrainClient:
         poll_idx = 0
         while True:
             if time.monotonic() >= deadline:
-                raise BrainAPIError("GM decision timed out waiting in queue", status_code=504, code="job_timeout")
+                raise BrainAPIError("Brain decision timed out", status_code=504, code="job_timeout")
             if poll_idx < 3:
                 wait_s = min(GM_JOB_POLL_INTERVAL, 0.20)
             elif poll_idx < 8:
@@ -377,28 +431,34 @@ class BrainClient:
             else:
                 wait_s = GM_JOB_POLL_INTERVAL
             poll_idx += 1
-            time.sleep(wait_s)
+            self._sleep_interruptible(wait_s)
             try:
-                resp = self.session.get(
+                resp = self._request(
+                    "get",
                     poll_url,
                     headers=self._auth_headers(),
                     timeout=max(self.timeout, 15.0),
                     allow_redirects=False,
                     max_redirects=0,
                 )
-                transient_errors = 0
+            except BrainAPIError:
+                raise
             except Exception as exc:
+                if self._closed:
+                    raise BrainAPIError("Brain client closed", code="cancelled") from exc
                 transient_errors += 1
                 if transient_errors >= 5:
                     raise BrainAPIError(f"job poll failed ({poll_url}): {exc}") from exc
-                time.sleep(min(4.0, 0.8 * transient_errors))
+                self._sleep_interruptible(min(4.0, 0.8 * transient_errors))
                 continue
             if resp.status_code == 202:
+                transient_errors = 0
                 info = _decode_response_bytes(resp.content)
                 if callable(on_wait):
                     on_wait(info)
                 continue
             if resp.status_code == 200:
+                transient_errors = 0
                 parsed = _decode_response_bytes(resp.content)
                 op = parsed.get("op")
                 params = parsed.get("params")
@@ -409,7 +469,7 @@ class BrainClient:
             if resp.status_code in (502, 503, 504) and err_code not in ("gm_disabled", "scenario_unavailable"):
                 transient_errors += 1
                 if transient_errors < 5:
-                    time.sleep(min(4.5, 0.9 * transient_errors))
+                    self._sleep_interruptible(min(4.5, 0.9 * transient_errors))
                     continue
             detail = _error_detail_from_body(resp.content)
             raise BrainAPIError(
@@ -418,7 +478,7 @@ class BrainClient:
                 code=err_code,
             )
 
-    def close_career(self, viewer_id_hash: str, *, scenario_id: int = 3) -> dict[str, Any]:
+    def close_career(self, viewer_id_hash: str, *, scenario_id: int = 5) -> dict[str, Any]:
         if not self.api_key:
             raise BrainAPIError("no api key")
         if not isinstance(viewer_id_hash, str) or not viewer_id_hash.strip():
@@ -431,7 +491,8 @@ class BrainClient:
         seg = _scenario_api_segment(scenario_id)
         url = f"{self.api_url}/v1/{seg}/close"
         try:
-            resp = self.session.post(
+            resp = self._request(
+                "post",
                 url,
                 data=gzip.compress(raw_json, compresslevel=6),
                 headers=headers,
@@ -439,6 +500,8 @@ class BrainClient:
                 allow_redirects=False,
                 max_redirects=0,
             )
+        except BrainAPIError:
+            raise
         except Exception as exc:
             raise BrainAPIError(f"close request failed ({url}): {exc}") from exc
         if resp.status_code != 200:
@@ -454,4 +517,12 @@ class BrainClient:
         return parsed
 
     def close(self) -> None:
-        self.session.close()
+        with self._state_lock:
+            self._closed = True
+            self._close_event.set()
+            sess = None
+            if self._active_requests == 0 and self.session is not None:
+                sess = self.session
+                self.session = None
+        if sess is not None:
+            sess.close()

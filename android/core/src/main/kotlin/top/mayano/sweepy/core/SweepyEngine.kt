@@ -6,15 +6,20 @@ import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.EOFException
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
 import java.net.URLDecoder
 import java.nio.file.Files
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+import kotlin.math.round
 
 class SweepyEngine(
     val store: RuntimeStore,
@@ -27,8 +32,20 @@ class SweepyEngine(
     var onRunnerStateChanged: ((Boolean) -> Unit)? = null,
 ) : Closeable {
     val catalog = Catalog(assets)
-    internal val dailyRaces = DailyRaces(assets)
-    val runner = CareerRunner(
+    @Volatile internal var dailyRaces = newDailies()
+        private set
+    @Volatile var runner = newRunner()
+        private set
+
+    val automationRunning: Boolean get() = runner.running || dailyRaces.running
+
+    fun activeDailyStatus(): Map<String, Any?>? = dailyRaces.takeIf { it.running }?.snapshot()
+
+    fun stopDailyRaces() = dailyRaces.stop()
+
+    private fun newDailies() = DailyRaces(assets) { active -> onRunnerStateChanged?.invoke(active) }
+
+    private fun newRunner() = CareerRunner(
         accountSalt = store.accountSalt(),
         runtimeDir = store.runtimeDir,
         catalog = catalog,
@@ -42,7 +59,12 @@ class SweepyEngine(
 
     private var provider: SteamTicketProvider? = null
     private var client: UmaClient? = null
+    private var activeBrain: BrainClient? = null
+    private var rosterSession = java.util.UUID.randomUUID().toString()
     private var rawAccountData: LinkedHashMap<String, Any?>? = null
+    private var rawAccountLoadedAtMs: Long = 0L
+    private var rawAccountUtcDay: String = ""
+    private var lastRefreshError: String = ""
     private var dashboard: LinkedHashMap<String, Any?>? = null
     private var deviceState: DeviceStateRecord? = readDiskDeviceState()
     private var brainOnline: Boolean = false
@@ -51,15 +73,22 @@ class SweepyEngine(
     private var syncedFinishedMarker: Int? = null
     private var lastQrUrl: String = ""
 
+    private fun utcDayNow(): String = UTC_DAY_FMT.format(Instant.now())
+
     private fun readDiskDeviceState(): DeviceStateRecord? =
         runCatching { DeviceIdentity.readDeviceState(store.deviceFile) }.getOrNull()
 
-    private fun getProvider(token: String? = null): SteamTicketProvider = synchronized(stateLock) {
-        if (!token.isNullOrBlank() && provider != null) {
-            provider?.close()
-            provider = null
+    private fun getProvider(token: String? = null): SteamTicketProvider {
+        var oldProv: SteamTicketProvider? = null
+        val next = synchronized(stateLock) {
+            if (!token.isNullOrBlank() && provider != null) {
+                oldProv = provider
+                provider = null
+            }
+            provider ?: SteamTicketProvider(store, http, token = token).also { provider = it }
         }
-        provider ?: SteamTicketProvider(store, http, token = token).also { provider = it }
+        oldProv?.close()
+        return next
     }
 
     private fun applyTurnDelay(c: UmaClient, delay: TurnDelayConfig) {
@@ -80,21 +109,27 @@ class SweepyEngine(
                 put("logged_in", true)
             }
         }
+        val currentDev = synchronized(stateLock) { deviceState }
         val (umaClient, bootRes) = UmaClient.bootstrapHeadlessAuth(
             store = store,
             http = http,
             provider = prov,
-            deviceState = deviceState,
+            deviceState = currentDev,
             persistDevice = true,
         )
         try {
+            umaClient.onDeviceStateUpdated = { rec ->
+                synchronized(stateLock) {
+                    if (client === umaClient) deviceState = rec
+                }
+            }
             val settings = store.loadSettings()
             applyTurnDelay(umaClient, settings.turnDelay)
             val bootInner = StateStripper.unwrapData(bootRes)
             val rawData = if (listOf("user_info", "card_list", "tp_info").any { it in bootInner }) {
                 LinkedHashMap(bootInner)
             } else {
-                LinkedHashMap(StateStripper.unwrapData(umaClient.login(readInfo = true)))
+                LinkedHashMap(StateStripper.unwrapData(umaClient.login(readInfo = false)))
             }
             if (rawData.isEmpty()) throw IllegalStateException("Login returned no account data")
 
@@ -111,52 +146,120 @@ class SweepyEngine(
             synchronized(stateLock) {
                 oldClient = client
                 client = umaClient
+                rosterSession = java.util.UUID.randomUUID().toString()
                 rawAccountData = rawData
+                rawAccountLoadedAtMs = System.nanoTime() / 1_000_000L
+                rawAccountUtcDay = utcDayNow()
+                lastRefreshError = ""
                 dashboard = dash
                 if (devRec != null) deviceState = devRec
             }
             if (oldClient != null && oldClient !== umaClient) {
+                if (oldClient.provider === prov) oldClient.provider = null
                 oldClient.close()
             }
         } catch (t: Throwable) {
+            umaClient.provider = null
             umaClient.close()
             throw t
         }
+        val devSnapshot = synchronized(stateLock) { deviceState?.toMap() }
         sessionPayload().apply {
             put("status", "approved")
-            deviceState?.let { put("device_state", it.toMap()) }
+            devSnapshot?.let { put("device_state", it) }
         }
     }
 
     private fun syncRunnerSettlement() {
-        val (latest0, marker) = runner.latestAccountSnapshot()
-        if (latest0 == null) return
+        val current = runner
+        val (latest, marker) = current.latestAccountSnapshot()
+        if (latest == null) return
         synchronized(stateLock) {
-            if (syncedFinishedMarker == marker) return
+            if (current !== runner || syncedFinishedMarker == marker) return
             syncedFinishedMarker = marker
-            val latest = LinkedHashMap(latest0)
-            val existingVets = rawAccountData?.get("trained_chara_array")
-            if (existingVets != null && latest["trained_chara_array"] == null) {
-                latest["trained_chara_array"] = existingVets
-            }
-            val prevDash = dashboard
-            rawAccountData = latest
-            val nextDash = catalog.formatAccountStatus(latest)
-            val prevCar = JsonCodec.asMap(prevDash?.get("career"))
-            val nextCar = JsonCodec.asMutableMap(nextDash["career"])
-            if (
-                prevCar != null &&
-                nextCar != null &&
-                (prevCar["card_id"] ?: "").toString() == (nextCar["card_id"] ?: "").toString()
-            ) {
-                for (keepK in listOf("aptitudes", "mandatory_turns", "race_history", "support_card_ids", "gm")) {
-                    if (prevCar[keepK] != null && nextCar[keepK] == null) {
-                        nextCar[keepK] = JsonCodec.deepCopy(prevCar[keepK])
-                    }
+            applyAccountSnapshot(latest)
+        }
+    }
+
+    private fun applyAccountSnapshot(data: Map<String, Any?>, careerData: Map<String, Any?>? = null) {
+        val latest = LinkedHashMap(data)
+        if ("trained_chara_array" !in latest && "trained_chara" !in latest) {
+            val roster = rawAccountData?.get("trained_chara_array") ?: rawAccountData?.get("trained_chara")
+            if (roster is List<*>) latest["trained_chara_array"] = roster
+            for (pkey in ROSTER_PROTECTION_KEYS) {
+                if (pkey !in latest && rawAccountData?.get(pkey) is List<*>) {
+                    latest[pkey] = rawAccountData?.get(pkey)
                 }
             }
-            dashboard = nextDash
         }
+        val nextDash = catalog.formatAccountStatus(latest, careerData)
+        val prevCar = JsonCodec.asMap(dashboard?.get("career"))
+        val nextCar = JsonCodec.asMutableMap(nextDash["career"])
+        if (prevCar != null && nextCar != null &&
+            JsonCodec.asLong(prevCar["single_mode_chara_id"]) > 0 &&
+            prevCar["single_mode_chara_id"] == nextCar["single_mode_chara_id"]
+        ) {
+            val keys = mutableListOf("aptitudes", "mandatory_turns", "race_history", "support_card_ids")
+            if (prevCar["turn"] == nextCar["turn"]) {
+                keys.add("gm")
+                JsonCodec.asMap(prevCar["stats"])?.let { stats ->
+                    nextCar["stats"] = stats + JsonCodec.asMap(nextCar["stats"]).orEmpty()
+                }
+            }
+            for (key in keys) {
+                if (key !in nextCar && key in prevCar) nextCar[key] = prevCar[key]
+            }
+        }
+        rawAccountData = latest
+        dashboard = nextDash
+    }
+
+    private fun mergeRefreshedAccount(rawData: Map<String, Any?>, source: UmaClient? = null): LinkedHashMap<String, Any?> {
+        val latest = StateStripper.unwrapData(rawData)
+        if (latest.isEmpty()) throw IllegalStateException("Account refresh returned no data")
+        return synchronized(stateLock) {
+            if (source != null && source !== client) throw IllegalStateException("Account changed during refresh")
+            val prev = LinkedHashMap(rawAccountData.orEmpty())
+            val merged: LinkedHashMap<String, Any?>
+            if ("user_info" in latest) {
+                merged = LinkedHashMap(latest)
+                if ("trained_chara_array" !in merged && "trained_chara" !in merged) {
+                    val roster = prev["trained_chara_array"] ?: prev["trained_chara"]
+                    if (roster is List<*>) merged["trained_chara_array"] = roster
+                    for (pkey in ROSTER_PROTECTION_KEYS) {
+                        if (pkey !in merged && prev[pkey] is List<*>) merged[pkey] = prev[pkey]
+                    }
+                }
+                rawAccountLoadedAtMs = System.nanoTime() / 1_000_000L
+                rawAccountUtcDay = utcDayNow()
+            } else {
+                merged = prev
+                merged.remove("single_mode_chara_light")
+                merged.remove("single_mode_chara")
+                if ("trained_chara_array" in latest || "trained_chara" in latest) {
+                    merged.remove("trained_chara_array")
+                    merged.remove("trained_chara")
+                }
+                merged.putAll(latest)
+            }
+            applyAccountSnapshot(merged)
+            merged
+        }
+    }
+
+    private fun dashboardRunner(): LinkedHashMap<String, Any?> {
+        val snap = runner.snapshot()
+        val career = synchronized(stateLock) { JsonCodec.asMap(dashboard?.get("career")) }
+        if (snap["running"] == true) return snap
+        val outdated = career != null && (
+            JsonCodec.asLong(career["single_mode_chara_id"]) <= 0 ||
+            career["single_mode_chara_id"] != snap["single_mode_chara_id"] ||
+            JsonCodec.asInt(snap["turn"]) in 1 until JsonCodec.asInt(career["turn"])
+        )
+        if (outdated || (career == null && snap["stopped"] == true)) {
+            return linkedMapOf("running" to false, "finished" to false, "status" to "idle", "turn" to 0, "history" to emptyList<Any>())
+        }
+        return snap
     }
 
     private fun accountView(runnerSnap: Map<String, Any?>): LinkedHashMap<String, Any?>? {
@@ -168,15 +271,18 @@ class SweepyEngine(
         val career = JsonCodec.asMutableMap(dash["career"])
         if (career != null) {
             val liveTurn = JsonCodec.asInt(runnerSnap["turn"], 0)
+            val newer = runnerSnap["running"] == true || liveTurn > JsonCodec.asInt(career["turn"])
             if (liveTurn > JsonCodec.asInt(career["turn"], 0)) {
                 career["turn"] = liveTurn
+                career.remove("stats")
+                career.remove("gm")
             }
             val liveApts = JsonCodec.asMap(runnerSnap["aptitudes"])
-            if (liveApts != null) {
+            if (liveApts != null && (newer || "aptitudes" !in career)) {
                 career["aptitudes"] = LinkedHashMap(liveApts)
             }
             val liveRh = JsonCodec.asList(runnerSnap["race_history"])
-            if (!liveRh.isNullOrEmpty()) {
+            if (liveTurn > 0 && liveRh != null && (newer || "race_history" !in career)) {
                 career["race_history"] = liveRh.mapNotNull { JsonCodec.asMap(it)?.let { m -> LinkedHashMap(m) } }
             }
             val liveSups = JsonCodec.asList(runnerSnap["support_card_ids"])
@@ -221,19 +327,27 @@ class SweepyEngine(
         }
     }
 
-    private fun refreshAccount(force: Boolean) {
-        if (!force) return
-        val skip = synchronized(stateLock) { client == null || dashboard == null || runner.running }
-        if (skip) return
-        if (!authLock.tryLock()) return
+    private fun refreshAccount(force: Boolean): Boolean {
+        if (!force) return false
+        val skip = synchronized(stateLock) {
+            lastRefreshError = ""
+            client == null || dashboard == null || runner.running || dailyRaces.running
+        }
+        if (skip) return false
+        if (!authLock.tryLock()) return false
         try {
             val c = synchronized(stateLock) {
-                if (runner.running || dailyRaces.running) return
-                client ?: return
+                if (runner.running || dailyRaces.running) return false
+                client ?: return false
             }
-            val raw = runCatching { c.login(readInfo = true) }.getOrNull() ?: return
+            val raw = try {
+                c.refreshAccount()
+            } catch (exc: Exception) {
+                synchronized(stateLock) { lastRefreshError = exc.message ?: "Refresh failed" }
+                return false
+            }
             val data = StateStripper.unwrapData(raw)
-            if (data.isEmpty()) return
+            if (data.isEmpty()) return false
             val light = JsonCodec.asMap(data["single_mode_chara_light"] ?: data["single_mode_chara"])
             val activeScen = JsonCodec.asInt(light?.get("scenario_id"), 0)
             val careerRes = if (activeScen in supportedScenarioIds()) {
@@ -241,30 +355,201 @@ class SweepyEngine(
             } else {
                 null
             }
-            val dash = catalog.formatAccountStatus(data, careerData = careerRes)
             synchronized(stateLock) {
-                rawAccountData = LinkedHashMap(data)
-                dashboard = dash
+                lastRefreshError = ""
+                rawAccountLoadedAtMs = System.nanoTime() / 1_000_000L
+                rawAccountUtcDay = utcDayNow()
+                applyAccountSnapshot(data, careerRes)
             }
+            return true
         } finally {
             authLock.unlock()
         }
     }
 
+    fun accountSummary(refresh: Boolean = false): LinkedHashMap<String, Any?> {
+        val acquired = refresh && authLock.tryLock()
+        try {
+            var (uma, raw) = synchronized(stateLock) {
+                client to rawAccountData?.let { LinkedHashMap(it) }
+            }
+            check(uma != null) { "Not logged in" }
+            if (acquired && !runner.running && !dailyRaces.running) {
+                raw = mergeRefreshedAccount(uma.refreshAccount(), source = uma)
+            }
+            val acc = raw ?: throw IllegalStateException("No account data loaded")
+            val dash = accountView(dashboardRunner()) ?: catalog.formatAccountStatus(acc)
+            return linkedMapOf(
+                "ok" to true,
+                "account" to dash,
+                "summary" to catalog.formatAccountSummary(acc),
+                "veterans" to catalog.formatVeterans(acc),
+            )
+        } finally {
+            if (acquired) authLock.unlock()
+        }
+    }
+
+    private fun buildRosterPayload(raw: Map<String, Any?>, rsession: String): Map<String, Any?> {
+        val protected = mutableMapOf<Long, String>()
+        for ((key, reason) in listOf("team_data_array" to "Team", "trained_chara_favorite_array" to "Favorite")) {
+            JsonCodec.asList(raw[key]).orEmpty().mapNotNull(JsonCodec::asMap).forEach {
+                val tid = JsonCodec.asLongOrNull(it["trained_chara_id"]) ?: 0L
+                if (tid > 0L) protected[tid] = reason
+            }
+        }
+        JsonCodec.asList(raw["room_match_entry_chara_id_array"]).orEmpty().forEach {
+            val tid = JsonCodec.asLongOrNull(it) ?: 0L
+            if (tid > 0L) protected[tid] = "Room match"
+        }
+        val fields = setOf("card_id", "factor_id_array", "factor_info_array", "win_saddle_id_array", "position_id")
+        val own = fields + setOf(
+            "trained_chara_id", "rank_score", "scenario_id", "is_locked", "create_time",
+            "rank", "wins", "rarity", "fans", "support_card_list",
+        )
+        val vets = JsonCodec.asList(raw["trained_chara_array"] ?: raw["trained_chara"]).orEmpty().mapNotNull(JsonCodec::asMap)
+        val rows = vets.mapNotNull { vet ->
+            val tid = JsonCodec.asLongOrNull(vet["trained_chara_id"]) ?: 0L
+            if (tid <= 0L) return@mapNotNull null
+            val parents = JsonCodec.asList(vet["succession_chara_array"]).orEmpty().mapNotNull(JsonCodec::asMap)
+                .filter { JsonCodec.asInt(it["position_id"]) in listOf(10, 20) }
+                .map { it.filterKeys(fields::contains) }
+            val reason = when {
+                JsonCodec.asInt(vet["is_locked"], -1) != 0 -> "Locked"
+                JsonCodec.asInt(vet["use_type"], -1) != 0 || JsonCodec.asInt(vet["is_saved"]) != 1 -> "Unavailable"
+                else -> protected[tid]
+            }
+            vet.filterKeys(own::contains) + mapOf("parents" to parents, "protected" to reason)
+        }
+        return mapOf("ok" to true, "veterans" to rows, "roster_session" to rsession)
+    }
+
+    fun veteranRoster(refresh: Boolean): Map<String, Any?> {
+        if (!refresh) {
+            val (uma, account, rsession) = synchronized(stateLock) {
+                Triple(client, rawAccountData?.let { LinkedHashMap(it) }, rosterSession)
+            }
+            check(uma != null && account != null) { "Not logged in" }
+            return buildRosterPayload(account, rsession)
+        }
+        return authLock.withLock {
+            val (uma, account, initialSession) = synchronized(stateLock) {
+                Triple(client, rawAccountData?.let { LinkedHashMap(it) }, rosterSession)
+            }
+            check(uma != null && account != null) { "Not logged in" }
+            val raw = LinkedHashMap(account)
+            var currentSession = initialSession
+            if (!runner.running && !dailyRaces.running) {
+                val data = StateStripper.unwrapData(uma.loadTrainedCharas())
+                val updated = data["trained_chara_array"] ?: data["trained_chara"]
+                check(updated is List<*>) { "Could not verify roster" }
+                val ids = updated.map { JsonCodec.asLongOrNull(JsonCodec.asMap(it)?.get("trained_chara_id")) }
+                check(ids.all { it != null && it > 0L } && ids.distinct().size == updated.size) { "Could not verify roster" }
+                raw["trained_chara_array"] = updated
+                if ("trained_chara" in raw) raw["trained_chara"] = updated
+                for (key in ROSTER_PROTECTION_KEYS) {
+                    if (data[key] is List<*>) raw[key] = data[key]
+                }
+                synchronized(stateLock) {
+                    if (client !== uma) throw IllegalStateException("Account changed during refresh")
+                    val merged = LinkedHashMap(rawAccountData ?: account)
+                    merged["trained_chara_array"] = updated
+                    if ("trained_chara" in merged) merged["trained_chara"] = updated
+                    for (key in ROSTER_PROTECTION_KEYS) {
+                        if (data[key] is List<*>) merged[key] = data[key]
+                    }
+                    rawAccountData = merged
+                    currentSession = rosterSession
+                }
+            }
+            buildRosterPayload(raw, currentSession)
+        }
+    }
+
+    fun transferVeterans(body: Map<String, Any?>): Map<String, Any?> = authLock.withLock {
+        val (uma, currentSession) = synchronized(stateLock) { client to rosterSession }
+        check(uma != null) { "Not logged in" }
+        check(body["roster_session"] == currentSession) { "Account changed. Refresh your roster." }
+        check(!runner.running && !dailyRaces.running) { "Wait for the active run to finish" }
+        val requested = JsonCodec.asList(body["veterans"]).orEmpty()
+        require(body["confirmed"] == true && requested.isNotEmpty()) { "Select and confirm veterans first" }
+        fun rows(snapshot: Map<String, Any?>): Map<Long, Map<String, Any?>> = JsonCodec.asList(snapshot["veterans"]).orEmpty()
+            .mapNotNull(JsonCodec::asMap)
+            .mapNotNull { row ->
+                val tid = JsonCodec.asLongOrNull(row["trained_chara_id"]) ?: 0L
+                if (tid > 0L) tid to row else null
+            }
+            .toMap()
+        val before = rows(veteranRoster(true))
+        val ids = mutableListOf<Long>()
+        for (entry in requested) {
+            val item = JsonCodec.asMap(entry) ?: error("Invalid selection")
+            val id = JsonCodec.asLongOrNull(item["trained_chara_id"]) ?: error("Invalid veteran")
+            val v = before[id]
+            check(id > 0L && id !in ids && v != null) { "Selection changed. Refresh your roster." }
+            check(v["protected"] == null && listOf("card_id", "rank_score", "create_time").all {
+                v[it]?.toString() == item[it]?.toString()
+            }) { "A selected veteran is protected or changed. Refresh your roster." }
+            ids.add(id)
+        }
+        val failure: Throwable? = try {
+            uma.call(
+                "trained_chara/remove",
+                mapOf("trained_chara_id_array" to ids),
+                retry208 = 0,
+                retry205 = 0,
+                transportRetries = 0,
+                ticketRefreshBudget = 0,
+                appVersionRetryBudget = 0,
+                resourceVersionRetryBudget = 0,
+                transientRcBudget = 0,
+            )
+            null
+        } catch (exc: StateRecoveryException) {
+            val nonAmbiguous = !exc.ambiguous && (
+                exc.code in setOf(429, 101, 201, 203, 205, 501) || exc.recovery == "abort"
+            )
+            if (nonAmbiguous) throw exc
+            exc
+        } catch (exc: Exception) {
+            exc
+        }
+        val after = try {
+            veteranRoster(true)
+        } catch (exc: Exception) {
+            if (failure is StateRecoveryException && !failure.ambiguous) throw failure
+            throw IllegalStateException("Transfer status unknown. Refresh your roster before trying again.", exc)
+        }
+        val remaining = rows(after)
+        check((before.keys - ids.toSet()).all(remaining::containsKey)) {
+            "Transfer status unknown. Refresh your roster before trying again."
+        }
+        val removed = ids.filterNot(remaining::containsKey)
+        check(removed.isNotEmpty() || failure == null) { "Transfer failed. All selected veterans are still on your roster." }
+        after + ("transferred" to removed)
+    }
+
     fun sessionPayload(refresh: Boolean = false): LinkedHashMap<String, Any?> {
         syncRunnerSettlement()
-        refreshAccount(force = refresh)
+        val refreshed = refreshAccount(force = refresh)
         val settings = store.loadSettings()
         refreshBrainStatus(settings)
-        val runnerSnap = runner.snapshot()
-        val (logged, bOnline, bHealth, rawAcc) = synchronized(stateLock) {
+        val runnerSnap = dashboardRunner()
+        val snapState = synchronized(stateLock) {
             SessionSnapshotState(
                 loggedIn = client != null && dashboard != null,
                 brainOnline = brainOnline,
                 brainHealth = brainHealth?.let { LinkedHashMap(it) },
                 rawAccount = rawAccountData?.let { LinkedHashMap(it) },
+                deviceStateMap = deviceState?.toMap(),
+                refreshError = if (refresh && !refreshed) lastRefreshError else "",
+                retryAfterSec = client?.retryAfterSeconds()?.let { round(it * 10.0) / 10.0 } ?: 0.0,
             )
         }
+        val logged = snapState.loggedIn
+        val bOnline = snapState.brainOnline
+        val bHealth = snapState.brainHealth
+        val rawAcc = snapState.rawAccount
         val cmEnabled = anyAceFactoryUnlocked()
         val cmCfg = LinkedHashMap(settings.cmConfig)
         if (!cmEnabled) cmCfg["cm_mode"] = false
@@ -279,9 +564,13 @@ class SweepyEngine(
         if (!isModelUnlocked(selScen, selMode)) {
             selMode = DEFAULT_MODEL_MODE
         }
+        val (keySeed, keyRotated) = store.consumeApiKeySeedInfo()
 
         return linkedMapOf(
             "ok" to true,
+            "account_refreshed" to refreshed,
+            "refresh_error" to snapState.refreshError,
+            "retry_after_seconds" to snapState.retryAfterSec,
             "logged_in" to logged,
             "password_auth" to true,
             "brain" to linkedMapOf(
@@ -290,7 +579,8 @@ class SweepyEngine(
                 "api_key_masked" to maskApiKey(settings.apiKey),
                 "online" to bOnline,
                 "health" to bHealth,
-                "api_key_seed" to "",
+                "api_key_seed" to keySeed,
+                "api_key_rotated" to keyRotated,
             ),
             "api_url" to settings.apiUrl,
             "has_api_key" to settings.apiKey.isNotEmpty(),
@@ -308,13 +598,15 @@ class SweepyEngine(
             "parent_enabled" to parentEnabled,
             "parent_config" to parentCfg,
             "parent_catalog" to if (parentEnabled) catalog.parentMetadata() else null,
+            "uql_enabled" to AppConstants.UQL_ENABLED,
             "veterans" to if (cmEnabled && logged && rawAcc != null) catalog.formatVeterans(rawAcc) else emptyList<Any>(),
-            "device_state" to deviceState?.toMap(),
+            "device_state" to snapState.deviceStateMap,
             "daily_legends" to dailyRaces.legends,
             "daily_tasks" to dailyRaces.tasks,
-            "dailies_config" to settings.dailyConfig,
+            "dailies_config" to normalizeDailyConfig(settings.dailyConfig),
             "dailies" to dailyRaces.snapshot(),
             "runner" to runnerSnap,
+            "account_summary" to if (logged && rawAcc != null) catalog.formatAccountSummary(rawAcc) else null,
             "account" to accountView(runnerSnap),
         )
     }
@@ -352,8 +644,17 @@ class SweepyEngine(
         } catch (exc: SteamTicketException) {
             return steamErrorPayload(exc)
         }
-        val already = synchronized(stateLock) { client != null }
-        if (!already) forgetDeviceState()
+        val (already, savedDev) = synchronized(stateLock) { (client != null) to deviceState }
+        if (!already) {
+            val sid = prov.steamId.trim()
+            val keepSame = sid.isNotEmpty() && savedDev != null &&
+                runCatching { DeviceIdentity.computeSteamIdHash(sid) == savedDev.steamIdHash }.getOrDefault(false)
+            if (keepSame) {
+                Files.deleteIfExists(store.deviceFile)
+            } else {
+                forgetDeviceState()
+            }
+        }
         val payload = completeUmaLogin(prov)
         prov.persistRefreshToken()
         runCatching { prov.currentToken() }.getOrNull()?.takeIf { it.isNotEmpty() }?.let {
@@ -367,7 +668,7 @@ class SweepyEngine(
     private fun requireLoggedOutForAuth(actionLabel: String) {
         if (runner.running) throw IllegalStateException("Stop the run before $actionLabel")
         synchronized(stateLock) {
-            if (client != null) throw IllegalStateException("Log out before signing into a new account")
+            if (client != null) throw IllegalStateException("Log out before switching accounts")
         }
     }
 
@@ -491,16 +792,23 @@ class SweepyEngine(
 
     fun restoreSession(body: Map<String, Any?> = emptyMap()): LinkedHashMap<String, Any?> {
         val bodyKey = (body["api_key"] ?: "").toString().trim()
-        if (bodyKey.isNotEmpty()) store.setApiKey(bodyKey)
-        JsonCodec.asMap(body["device"])?.let { rawDev ->
-            runCatching { DeviceIdentity.recordFromMap(rawDev) }.getOrNull()?.let { rec ->
-                synchronized(stateLock) { deviceState = rec }
-            }
-        }
+        val rawDev = JsonCodec.asMap(body["device"])
         val bodyToken = (body["refresh_token"] ?: "").toString().trim()
         return authLock.withLock {
             val logged = synchronized(stateLock) { client != null && dashboard != null }
             if (logged) return sessionPayload()
+            if (rawDev != null) {
+                runCatching { DeviceIdentity.recordFromMap(rawDev) }.getOrNull()?.let { rec ->
+                    synchronized(stateLock) {
+                        if (deviceState == null || deviceState?.steamIdHash != rec.steamIdHash) {
+                            deviceState = rec
+                        }
+                    }
+                }
+            }
+            if (bodyKey.isNotEmpty() && store.loadSettings().apiKey.isEmpty()) {
+                store.setApiKey(bodyKey)
+            }
             val token = bodyToken.ifEmpty { store.readRefreshToken() ?: "" }
             if (token.isEmpty()) {
                 return linkedMapOf("ok" to true, "restored" to false, "reason" to "no_saved_token")
@@ -511,6 +819,14 @@ class SweepyEngine(
                 payload["restored"] = true
                 payload
             } catch (exc: Exception) {
+                var toClose: SteamTicketProvider? = null
+                synchronized(stateLock) {
+                    if (provider === prov && client == null) {
+                        provider = null
+                        toClose = prov
+                    }
+                }
+                toClose?.close()
                 linkedMapOf("ok" to true, "restored" to false, "reason" to (exc.message ?: "restore failed"))
             }
         }
@@ -526,23 +842,36 @@ class SweepyEngine(
         runner.stop()
         val oldC: UmaClient?
         val oldP: SteamTicketProvider?
+        val oldB: BrainClient?
         synchronized(stateLock) {
             oldC = client
             oldP = provider
+            oldB = activeBrain
             client = null
             provider = null
+            activeBrain = null
             rawAccountData = null
+            rawAccountLoadedAtMs = 0L
+            rawAccountUtcDay = ""
+            lastRefreshError = ""
             dashboard = null
+            syncedFinishedMarker = null
+            if (forgetCredentials) {
+                runner = newRunner()
+                dailyRaces = newDailies()
+            }
             lastQrUrl = ""
         }
+        oldB?.close()
+        if (oldC != null && oldC.provider === oldP) oldC.provider = null
         oldC?.close()
         oldP?.close()
         if (forgetCredentials) {
             store.clearCredentials(forgetApiKey = true)
             synchronized(stateLock) { deviceState = null }
+        } else {
+            runner.clearAccountData()
         }
-        runner.clearAccountData()
-        syncedFinishedMarker = null
     }
 
     fun logout(): LinkedHashMap<String, Any?> {
@@ -584,7 +913,7 @@ class SweepyEngine(
 
     fun setParentConfig(body: Map<String, Any?>): LinkedHashMap<String, Any?> {
         if (!anyParentFarmerUnlocked()) {
-            throw ModeSealedException("Parent Farmer is sealed")
+            throw ModeSealedException("Parent Farmer is not available")
         }
         if (body.containsKey("scenario_id") && body["scenario_id"] != null) {
             val sid = normalizeScenarioId(body["scenario_id"], -1)
@@ -592,7 +921,7 @@ class SweepyEngine(
                 throw IllegalArgumentException("Unsupported scenario: ${body["scenario_id"]}")
             }
             if (!isModelUnlocked(sid, "parent_farmer")) {
-                throw ModeSealedException("Parent Farmer is sealed for ${scenarioLabel(sid)}")
+                throw ModeSealedException("Parent Farmer is not available for ${scenarioLabel(sid)}")
             }
         }
         val patch = JsonCodec.asMap(body["parent_config"]) ?: body
@@ -637,7 +966,7 @@ class SweepyEngine(
 
     fun setCmConfig(body: Map<String, Any?>): LinkedHashMap<String, Any?> {
         if (!anyAceFactoryUnlocked()) {
-            throw ModeSealedException("Ace Factory is sealed")
+            throw ModeSealedException("Ace Factory is not available")
         }
         val patch = JsonCodec.asMap(body["cm_config"]) ?: body
         val rawAccount = synchronized(stateLock) { rawAccountData?.let { LinkedHashMap(it) } }
@@ -655,28 +984,59 @@ class SweepyEngine(
     }
 
     private fun probeActiveCareer(umaClient: UmaClient): Pair<LinkedHashMap<String, Any?>, Int> {
-        val probeData = LinkedHashMap(StateStripper.unwrapData(umaClient.login(readInfo = false)))
+        val probeData = LinkedHashMap(StateStripper.unwrapData(umaClient.refreshAccount()))
         if (probeData.isEmpty()) throw IllegalStateException("Account probe returned no data")
         val light = JsonCodec.asMap(probeData["single_mode_chara_light"] ?: probeData["single_mode_chara"])
         val charaId = JsonCodec.asLong(light?.get("single_mode_chara_id"), 0L)
         if (light == null || charaId <= 0L) throw IllegalStateException("no active career (start one in-game)")
-        val activeScen = JsonCodec.asInt(light["scenario_id"], 3)
+        val activeScen = JsonCodec.asInt(light["scenario_id"], 0)
         if (!isScenarioSupported(activeScen)) {
-            throw IllegalStateException("Career scenario $activeScen is not supported.")
+            throw IllegalStateException("Scenario $activeScen is not supported (only Grand Masters is supported)")
         }
         return probeData to activeScen
     }
 
-    fun startDailyRaces(body: Map<String, Any?>) = authLock.withLock {
-        check(!runner.running) { "Career running" }
-        val (uma, account) = synchronized(stateLock) { client to rawAccountData }
+    fun dailiesStatus(): LinkedHashMap<String, Any?> {
+        val snap = LinkedHashMap(dailyRaces.snapshot())
+        snap["config"] = normalizeDailyConfig(store.loadSettings().dailyConfig)
+        return linkedMapOf("ok" to true, "dailies" to snap)
+    }
+
+    fun startDailyRaces(body: Map<String, Any?>): LinkedHashMap<String, Any?> = authLock.withLock {
+        val (uma, account, loadedAtMs, loadedDay) = synchronized(stateLock) {
+            DailiesStartState(client, rawAccountData, rawAccountLoadedAtMs, rawAccountUtcDay)
+        }
         check(uma != null && account != null) { "Not logged in" }
-        dailyRaces.start(uma, account, store.setDailyConfig(body), body["tasks"])
-        mapOf("ok" to true, "dailies" to dailyRaces.snapshot())
+        check(!runner.running) { "Stop the career before running Dailies" }
+        if (dailyRaces.running) {
+            return linkedMapOf("ok" to true, "already_running" to true, "dailies" to dailyRaces.snapshot())
+        }
+        val rawTasks = if (body.containsKey("tasks") && body["tasks"] != null) body["tasks"] else "all"
+        require(dailyRaces.normalizeTasks(rawTasks).isNotEmpty()) { "Select a task" }
+        val cfgPatch = JsonCodec.asMap(body["config"])
+        val cfg = if (cfgPatch != null) {
+            store.setDailyConfig(mapOf("config" to cfgPatch))
+        } else {
+            normalizeDailyConfig(store.loadSettings().dailyConfig)
+        }
+        val nowMs = System.nanoTime() / 1_000_000L
+        val todayUtc = utcDayNow()
+        val stale = account.isEmpty() ||
+            (loadedAtMs > 0L && (nowMs - loadedAtMs) > 300_000L) ||
+            (loadedDay.isNotEmpty() && loadedDay != todayUtc)
+        dailyRaces.start(
+            client = uma,
+            account = account,
+            cfg = cfg,
+            requested = rawTasks,
+            onAccountRefresh = { fresh -> mergeRefreshedAccount(fresh, source = uma) },
+            accountStale = stale,
+        )
+        linkedMapOf("ok" to true, "dailies" to dailyRaces.snapshot(), "dailies_config" to cfg)
     }
 
     fun startCareerRun(body: Map<String, Any?>): LinkedHashMap<String, Any?> = authLock.withLock {
-        check(!dailyRaces.running) { "Daily races running" }
+        check(!dailyRaces.running) { "Stop Dailies before starting a career" }
         val (umaClient, cachedAcc) = synchronized(stateLock) {
             client to rawAccountData?.let { LinkedHashMap(it) }
         }
@@ -711,25 +1071,26 @@ class SweepyEngine(
         }
 
         if (reqScen != null && !isModelUnlocked(reqScen, reqMode)) {
-            throw ModeSealedException("${modelLabel(reqMode)} is sealed for ${scenarioLabel(reqScen)}")
+            throw ModeSealedException("${modelLabel(reqMode)} is not available for ${scenarioLabel(reqScen)}")
         }
         if (reqScen == null && reqMode != DEFAULT_MODEL_MODE) {
             if (supportedScenarioIds().none { isModelUnlocked(it, reqMode) }) {
-                throw ModeSealedException("${modelLabel(reqMode)} is sealed")
+                throw ModeSealedException("${modelLabel(reqMode)} is not available")
             }
         }
 
         val (probeData, activeScen) = probeActiveCareer(umaClient)
         if (reqScen != null && activeScen != reqScen) {
             throw IllegalArgumentException(
-                "Active in-game career is ${scenarioLabel(activeScen)}. Switch to that chapter to resume."
+                "Active career is ${scenarioLabel(activeScen)}. Switch to that scenario to resume."
             )
         }
         if (!isModelUnlocked(activeScen, reqMode)) {
-            throw ModeSealedException("${modelLabel(reqMode)} is sealed for ${scenarioLabel(activeScen)}")
+            throw ModeSealedException("${modelLabel(reqMode)} is not available for ${scenarioLabel(activeScen)}")
         }
-        if (cachedAcc?.get("trained_chara_array") != null && probeData["trained_chara_array"] == null) {
-            probeData["trained_chara_array"] = cachedAcc["trained_chara_array"]
+        if ("trained_chara_array" !in probeData && "trained_chara" !in probeData) {
+            val roster = cachedAcc?.get("trained_chara_array") ?: cachedAcc?.get("trained_chara")
+            if (roster is List<*>) probeData["trained_chara_array"] = roster
         }
 
         val burn = JsonCodec.asBool(body["burn_clocks"], settings.burnClocks)
@@ -739,14 +1100,14 @@ class SweepyEngine(
             if (resolved != null && JsonCodec.asInt(resolved["cm_role"], 0) in listOf(2, 3)) {
                 val cmMates = JsonCodec.asList(resolved["cm_mates"]) ?: emptyList()
                 if (cmMates.size < 2) {
-                    throw IllegalArgumentException("Selected CM mode/target requires selecting 2 veteran teammates before starting")
+                    throw IllegalArgumentException("Select 2 veteran teammates for this CM role")
                 }
                 if (JsonCodec.asList(rawCm["cm_mates"]).isNullOrEmpty()) {
                     val selectedIds = (JsonCodec.asList(rawCm["mate_ids"]) ?: emptyList())
                         .mapNotNull { JsonCodec.asLongOrNull(it) }
                         .toSet()
                     if (selectedIds.size < 2) {
-                        throw IllegalArgumentException("Selected CM mode/target requires selecting 2 distinct veteran teammates")
+                        throw IllegalArgumentException("Select 2 different veteran teammates for this CM role")
                     }
                 }
             }
@@ -769,30 +1130,47 @@ class SweepyEngine(
         }
         val brain = BrainClient(settings.apiUrl, settings.apiKey, http)
         brain.onKeyRefresh = { rotatedKey ->
-            runCatching { store.setApiKey(rotatedKey) }
+            runCatching { store.setRotatedApiKey(rotatedKey) }
         }
         applyTurnDelay(umaClient, settings.turnDelay)
-        runner.start(
-            umaClient,
-            brain,
-            burnClocks = burn,
-            cmOptions = cmOptions,
-            parentOptions = parentOptions,
-            scenarioId = activeScen,
-            mode = reqMode,
-            accountData = probeData,
-        )
-        linkedMapOf("ok" to true, "runner" to runner.snapshot())
+        val prevBrain: BrainClient?
+        synchronized(stateLock) {
+            prevBrain = activeBrain
+            activeBrain = brain
+            rawAccountLoadedAtMs = System.nanoTime() / 1_000_000L
+            rawAccountUtcDay = utcDayNow()
+            applyAccountSnapshot(probeData)
+        }
+        if (prevBrain != null && prevBrain !== brain) prevBrain.close()
+        try {
+            runner.start(
+                umaClient,
+                brain,
+                burnClocks = burn,
+                cmOptions = cmOptions,
+                parentOptions = parentOptions,
+                scenarioId = activeScen,
+                mode = reqMode,
+                accountData = probeData,
+            )
+        } catch (t: Throwable) {
+            synchronized(stateLock) {
+                if (activeBrain === brain) activeBrain = null
+            }
+            brain.close()
+            throw t
+        }
+        runnerStatus()
     }
 
     fun stopRunner(): LinkedHashMap<String, Any?> {
         runner.stop()
-        return linkedMapOf("ok" to true, "runner" to runner.snapshot())
+        return runnerStatus()
     }
 
     fun runnerStatus(): LinkedHashMap<String, Any?> {
         syncRunnerSettlement()
-        val snap = runner.snapshot()
+        val snap = dashboardRunner()
         return linkedMapOf("ok" to true, "runner" to snap, "account" to accountView(snap))
     }
 
@@ -815,9 +1193,25 @@ class SweepyEngine(
         val brainOnline: Boolean,
         val brainHealth: LinkedHashMap<String, Any?>?,
         val rawAccount: LinkedHashMap<String, Any?>?,
+        val deviceStateMap: LinkedHashMap<String, Any?>?,
+        val refreshError: String,
+        val retryAfterSec: Double,
+    )
+
+    private data class DailiesStartState(
+        val client: UmaClient?,
+        val rawAccount: LinkedHashMap<String, Any?>?,
+        val loadedAtMs: Long,
+        val loadedDay: String,
     )
 
     companion object {
+        private val UTC_DAY_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(ZoneOffset.UTC)
+        private val ROSTER_PROTECTION_KEYS = listOf(
+            "team_data_array",
+            "trained_chara_favorite_array",
+            "room_match_entry_chara_id_array",
+        )
         private fun maskApiKey(apiKey: String): String {
             if (apiKey.isEmpty()) return ""
             if (apiKey.length <= 8) return "•".repeat(apiKey.length)
@@ -837,7 +1231,7 @@ class SweepyEngine(
             return linkedMapOf(
                 "ok" to false,
                 "error" to "steam_unavailable",
-                "detail" to (exc.message ?: "steam_unavailable"),
+                "detail" to (exc.message ?: "Steam unavailable"),
                 "state" to "steam_unavailable",
                 "result_code" to exc.resultCode,
                 "retryable" to exc.transport,
@@ -850,7 +1244,15 @@ class LocalHttpServer(
     private val engine: SweepyEngine,
     requestedPort: Int = 0,
 ) : Closeable {
-    private val serverSocket = ServerSocket(requestedPort, 64, InetAddress.getByName("127.0.0.1"))
+    private val serverSocket: ServerSocket = ServerSocket().also { sock ->
+        try {
+            sock.reuseAddress = true
+            sock.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), requestedPort), 64)
+        } catch (t: Throwable) {
+            runCatching { sock.close() }
+            throw t
+        }
+    }
     val port: Int = serverSocket.localPort
     val url: String = "http://127.0.0.1:$port"
 
@@ -875,15 +1277,27 @@ class LocalHttpServer(
         start()
     }
 
+    private class HeaderTooLargeException(message: String) : RuntimeException(message)
+    private class BadRequestException(message: String) : RuntimeException(message)
+
     private fun handleConnection(sock: Socket) {
-        sock.use { s ->
-            s.soTimeout = 15_000
-            val input = BufferedInputStream(s.getInputStream())
-            val out = s.getOutputStream()
-            val req = readHttpRequest(input) ?: return
-            val resp = dispatch(req)
-            out.write(resp)
-            out.flush()
+        try {
+            sock.use { s ->
+                s.soTimeout = 15_000
+                val input = BufferedInputStream(s.getInputStream())
+                val out = s.getOutputStream()
+                val resp = try {
+                    val req = readHttpRequest(input) ?: return
+                    dispatch(req)
+                } catch (exc: HeaderTooLargeException) {
+                    jsonResponse(431, mapOf("ok" to false, "error" to (exc.message ?: "Request headers too large")))
+                } catch (exc: BadRequestException) {
+                    jsonResponse(400, mapOf("ok" to false, "error" to (exc.message ?: "Bad request")))
+                }
+                out.write(resp)
+                out.flush()
+            }
+        } catch (_: Throwable) {
         }
     }
 
@@ -897,18 +1311,23 @@ class LocalHttpServer(
     private fun readHttpRequest(input: BufferedInputStream): HttpRequest? {
         val headerBuf = ByteArrayOutputStream()
         var state = 0
+        var headerComplete = false
         while (headerBuf.size() < 32 * 1024) {
             val b = input.read()
-            if (b < 0) return if (headerBuf.size() == 0) null else throw EOFException("Truncated HTTP headers")
+            if (b < 0) return if (headerBuf.size() == 0) null else throw BadRequestException("Truncated HTTP headers")
             headerBuf.write(b)
             state = when (state) {
                 0 -> if (b == '\r'.code) 1 else 0
                 1 -> if (b == '\n'.code) 2 else if (b == '\r'.code) 1 else 0
                 2 -> if (b == '\r'.code) 3 else 0
-                3 -> if (b == '\n'.code) break else 0
+                3 -> if (b == '\n'.code) {
+                    headerComplete = true
+                    break
+                } else if (b == '\r'.code) 1 else 0
                 else -> 0
             }
         }
+        if (!headerComplete) throw HeaderTooLargeException("Request headers exceed 32 KiB limit")
         val lines = headerBuf.toByteArray().toString(Charsets.ISO_8859_1).split("\r\n")
         if (lines.isEmpty()) return null
         val first = lines[0].split(' ')
@@ -926,18 +1345,23 @@ class LocalHttpServer(
         if (hdrs.containsKey("transfer-encoding")) {
             return HttpRequest(method, target, hdrs, ByteArray(0))
         }
-        val contentLength = hdrs["content-length"]?.toIntOrNull() ?: 0
-        if (contentLength < 0 || contentLength > MAX_BODY_BYTES) {
-            return HttpRequest(method, target, hdrs, ByteArray(0))
+        val rawLen = hdrs["content-length"]
+        val contentLength = if (rawLen != null) {
+            val parsed = rawLen.toIntOrNull() ?: throw BadRequestException("bad Content-Length")
+            if (parsed < 0) throw BadRequestException("bad Content-Length")
+            if (parsed > MAX_BODY_BYTES) throw BadRequestException("Request body exceeds 2 MiB limit")
+            parsed
+        } else {
+            0
         }
         val body = ByteArray(contentLength)
         var read = 0
         while (read < contentLength) {
             val n = input.read(body, read, contentLength - read)
-            if (n < 0) break
+            if (n < 0) throw BadRequestException("Truncated request body")
             read += n
         }
-        return HttpRequest(method, target, hdrs, body.copyOf(read))
+        return HttpRequest(method, target, hdrs, body)
     }
 
     private fun validateLocalRequest(req: HttpRequest, isPost: Boolean): String? {
@@ -970,12 +1394,26 @@ class LocalHttpServer(
         }
         val qIdx = req.target.indexOf('?')
         val path = if (qIdx >= 0) req.target.substring(0, qIdx) else req.target
-        val query = if (qIdx >= 0) parseQuery(req.target.substring(qIdx + 1)) else emptyMap()
+        val query = if (qIdx >= 0) {
+            try {
+                parseQuery(req.target.substring(qIdx + 1))
+            } catch (_: IllegalArgumentException) {
+                return jsonResponse(400, mapOf("ok" to false, "error" to "Malformed query string"))
+            }
+        } else {
+            emptyMap()
+        }
 
         if (req.method == "GET") {
+            if (!AppConstants.UQL_ENABLED && (path == "/uql.js" || path == "/api/uql" || path.startsWith("/api/uql/"))) {
+                return jsonResponse(403, mapOf("ok" to false, "error" to "uql_sealed", "detail" to "UQL is not available"))
+            }
             val staticFile: Pair<String, String>? = when {
                 path == "/" || path == "/index.html" -> "index.html" to "text/html; charset=utf-8"
                 path == "/styles.css" -> "styles.css" to "text/css; charset=utf-8"
+                path == "/veterans.js" -> "veterans.js" to "application/javascript; charset=utf-8"
+                path == "/uql.js" && AppConstants.UQL_ENABLED -> "uql.js" to "application/javascript; charset=utf-8"
+                path == "/data/lineage.json" -> "data/lineage.json" to "application/json; charset=utf-8"
                 path == "/app.js" -> "app.js" to "application/javascript; charset=utf-8"
                 path == "/grimoire-shader.js" -> "grimoire-shader.js" to "application/javascript; charset=utf-8"
                 path == "/sweepy3.webp" -> "sweepy3.webp" to "image/webp"
@@ -988,35 +1426,35 @@ class LocalHttpServer(
                 path.startsWith("/assets/parent/races/") -> {
                     val fname = path.substring(21)
                     if (!SAFE_ASSET_NAME_RE.matches(fname) || ".." in fname || !fname.endsWith(".webp")) {
-                        return jsonResponse(404, mapOf("ok" to false, "error" to "Not found", "detail" to "Not found"))
+                        return jsonResponse(404, mapOf("ok" to false, "error" to "Not found"))
                     }
                     "assets/parent/races/$fname" to "image/webp"
                 }
                 path.startsWith("/assets/parent/icons/") -> {
                     val fname = path.substring(21)
                     if (!SAFE_ASSET_NAME_RE.matches(fname) || ".." in fname || !fname.endsWith(".webp")) {
-                        return jsonResponse(404, mapOf("ok" to false, "error" to "Not found", "detail" to "Not found"))
+                        return jsonResponse(404, mapOf("ok" to false, "error" to "Not found"))
                     }
                     "assets/parent/icons/$fname" to "image/webp"
                 }
                 path.startsWith("/assets/sweepy_art/") -> {
                     val fname = path.substring(19)
                     if (!SAFE_ASSET_NAME_RE.matches(fname) || ".." in fname || !fname.endsWith(".webp")) {
-                        return jsonResponse(404, mapOf("ok" to false, "error" to "Not found", "detail" to "Not found"))
+                        return jsonResponse(404, mapOf("ok" to false, "error" to "Not found"))
                     }
                     "assets/sweepy_art/$fname" to "image/webp"
                 }
                 path.startsWith("/fonts/") -> {
                     val fname = path.substring(7)
                     if (!SAFE_ASSET_NAME_RE.matches(fname) || ".." in fname || !fname.endsWith(".woff2")) {
-                        return jsonResponse(404, mapOf("ok" to false, "error" to "Not found", "detail" to "Not found"))
+                        return jsonResponse(404, mapOf("ok" to false, "error" to "Not found"))
                     }
                     "fonts/$fname" to "font/woff2"
                 }
                 path.startsWith("/chara/") -> {
                     val fname = path.substring(7)
                     if (!SAFE_ASSET_NAME_RE.matches(fname) || ".." in fname || !fname.endsWith(".png")) {
-                        return jsonResponse(404, mapOf("ok" to false, "error" to "Not found", "detail" to "Not found"))
+                        return jsonResponse(404, mapOf("ok" to false, "error" to "Not found"))
                     }
                     "chara/$fname" to "image/png"
                 }
@@ -1024,7 +1462,7 @@ class LocalHttpServer(
             }
             if (staticFile != null) {
                 val data = engine.assets.readBytes(staticFile.first)
-                    ?: return jsonResponse(404, mapOf("ok" to false, "error" to "Not found", "detail" to "Not found"))
+                    ?: return jsonResponse(404, mapOf("ok" to false, "error" to "Not found"))
                 val cache = if (
                     staticFile.first.endsWith(".png") ||
                     staticFile.first.endsWith(".webp") ||
@@ -1038,8 +1476,16 @@ class LocalHttpServer(
             }
             return try {
                 when (path) {
+                    "/api/account/summary" -> jsonResponse(200, engine.accountSummary(refresh = query["fresh"] == "1"))
+                    "/api/utilities/veterans" -> {
+                        if (!AppConstants.UQL_ENABLED && (query["uql"]?.isNotBlank() == true || query["query"]?.isNotBlank() == true)) {
+                            jsonResponse(403, mapOf("ok" to false, "error" to "uql_sealed", "detail" to "UQL is not available"))
+                        } else {
+                            jsonResponse(200, engine.veteranRoster(query["fresh"] == "1"))
+                        }
+                    }
                     "/api/session" -> jsonResponse(200, engine.sessionPayload(refresh = query["fresh"] == "1"))
-                    "/api/utilities/dailies" -> jsonResponse(200, mapOf("ok" to true, "dailies" to engine.dailyRaces.snapshot()))
+                    "/api/utilities/dailies" -> jsonResponse(200, engine.dailiesStatus())
                     "/api/career/runner" -> jsonResponse(200, engine.runnerStatus())
                     "/api/career/final-turn-export" -> {
                         val exp = engine.finalTurnExport()
@@ -1056,6 +1502,9 @@ class LocalHttpServer(
                     }
                     else -> jsonResponse(404, mapOf("ok" to false, "error" to "Unknown route: $path"))
                 }
+            } catch (exc: StateRecoveryException) {
+                val status = if (exc.code == 429) 429 else 400
+                jsonResponse(status, mapOf("ok" to false, "error" to (exc.message ?: "Request failed")))
             } catch (exc: BrainApiException) {
                 jsonResponse(502, mapOf("ok" to false, "error" to (exc.message ?: "Brain error")))
             } catch (exc: Exception) {
@@ -1064,6 +1513,9 @@ class LocalHttpServer(
         }
 
         if (isPost) {
+            if (!AppConstants.UQL_ENABLED && (path == "/api/uql" || path.startsWith("/api/uql/"))) {
+                return jsonResponse(403, mapOf("ok" to false, "error" to "uql_sealed", "detail" to "UQL is not available"))
+            }
             return try {
                 if (req.headers.containsKey("transfer-encoding")) throw IllegalArgumentException("chunked bodies unsupported")
                 val lenHeader = req.headers["content-length"]
@@ -1093,10 +1545,18 @@ class LocalHttpServer(
                     "/api/settings/cm" -> jsonResponse(200, engine.setCmConfig(body))
                     "/api/settings/parent" -> jsonResponse(200, engine.setParentConfig(body))
                     "/api/career/runner/burn_clocks" -> jsonResponse(200, engine.setBurnClocks(body))
+                    "/api/utilities/veterans/transfer" -> {
+                        val hasUql = listOf("uql", "query").any { (body[it]?.toString() ?: "").isNotBlank() }
+                        if (!AppConstants.UQL_ENABLED && hasUql) {
+                            jsonResponse(403, mapOf("ok" to false, "error" to "uql_sealed", "detail" to "UQL is not available"))
+                        } else {
+                            jsonResponse(200, engine.transferVeterans(body))
+                        }
+                    }
                     "/api/utilities/dailies/config" -> jsonResponse(200, mapOf("ok" to true, "dailies_config" to engine.store.setDailyConfig(body)))
                     "/api/utilities/dailies/run" -> jsonResponse(200, engine.startDailyRaces(body))
                     "/api/utilities/dailies/stop" -> {
-                        engine.dailyRaces.stop()
+                        engine.stopDailyRaces()
                         jsonResponse(200, mapOf("ok" to true, "dailies" to engine.dailyRaces.snapshot()))
                     }
                     "/api/career/run" -> jsonResponse(200, engine.startCareerRun(body))
@@ -1104,7 +1564,10 @@ class LocalHttpServer(
                     else -> jsonResponse(404, mapOf("ok" to false, "error" to "Unknown route: $path"))
                 }
             } catch (exc: ModeSealedException) {
-                jsonResponse(403, mapOf("ok" to false, "error" to "mode_sealed", "detail" to (exc.message ?: "Mode is sealed")))
+                jsonResponse(403, mapOf("ok" to false, "error" to "mode_sealed", "detail" to (exc.message ?: "Mode is not available")))
+            } catch (exc: StateRecoveryException) {
+                val status = if (exc.code == 429) 429 else 400
+                jsonResponse(status, mapOf("ok" to false, "error" to (exc.message ?: "Request failed")))
             } catch (exc: BrainApiException) {
                 jsonResponse(502, mapOf("ok" to false, "online" to false, "error" to (exc.message ?: "Brain error")))
             } catch (exc: Exception) {
@@ -1130,6 +1593,8 @@ class LocalHttpServer(
             400 -> "Bad Request"
             403 -> "Forbidden"
             404 -> "Not Found"
+            429 -> "Too Many Requests"
+            431 -> "Request Header Fields Too Large"
             502 -> "Bad Gateway"
             503 -> "Service Unavailable"
             else -> "Error"
@@ -1197,8 +1662,8 @@ class LocalHttpServer(
             for (part in qs.split('&')) {
                 if (part.isEmpty()) continue
                 val eq = part.indexOf('=')
-                val k = URLDecoder.decode(if (eq >= 0) part.substring(0, eq) else part, Charsets.UTF_8)
-                val v = if (eq >= 0) URLDecoder.decode(part.substring(eq + 1), Charsets.UTF_8) else ""
+                val k = URLDecoder.decode(if (eq >= 0) part.substring(0, eq) else part, "UTF-8")
+                val v = if (eq >= 0) URLDecoder.decode(part.substring(eq + 1), "UTF-8") else ""
                 out[k] = v
             }
             return out

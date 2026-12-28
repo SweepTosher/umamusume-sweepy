@@ -151,7 +151,11 @@ object UmaCrypto {
         if (msgLen < 0 || 4 + msgLen > plain.size) {
             throw StateRecoveryException("UMA payload length exceeds frame")
         }
-        val decoded = unpackMsgPack(plain, 4, msgLen)
+        val decoded = try {
+            unpackMsgPack(plain, 4, msgLen)
+        } catch (exc: Exception) {
+            throw StateRecoveryException("UMA payload msgpack decode failed", cause = exc)
+        }
         return UnpackedEnvelope(decoded, protocolHeader)
     }
 

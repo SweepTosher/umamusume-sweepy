@@ -20,11 +20,12 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
-import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 import java.util.zip.CRC32
 import javax.crypto.Cipher
+import kotlin.concurrent.withLock
 
 class SteamTicketException(
     message: String,
@@ -39,7 +40,8 @@ private class CmWebSocketSession(
     http: OkHttpClient,
     wsUrl: String,
 ) : Closeable {
-    val gcTokens = LinkedBlockingDeque<ByteArray>()
+    private val tokenLock = Object()
+    private val gcTokenQueue = ArrayDeque<ByteArray>()
     @Volatile var steamId64: Long = 0L
     @Volatile var clientSessionId: Int = 0
     @Volatile var loggedOn: Boolean = false
@@ -73,6 +75,10 @@ private class CmWebSocketSession(
                     failAll(SteamTicketException("Steam CM closing ($code)", stage = "connect", transport = true))
                 }
 
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    failAll(SteamTicketException("Steam CM closed ($code)", stage = "connect", transport = true))
+                }
+
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     openFuture.completeExceptionally(t)
                     failAll(t)
@@ -82,20 +88,24 @@ private class CmWebSocketSession(
         try {
             openFuture.get(6, TimeUnit.SECONDS)
         } catch (exc: Exception) {
-            close()
+            if (exc is InterruptedException) Thread.currentThread().interrupt()
+            close(graceful = false)
             throw exc
         }
     }
 
     val alive: Boolean get() = !closed && readerError == null
 
+    val tokenCount: Int get() = synchronized(tokenLock) { gcTokenQueue.size }
+
     private fun failAll(err: Throwable) {
-        readerError = err
+        if (readerError == null) readerError = err
         val sentinel = ProtoWire.SteamPacket(-1, ProtoWire.ProtoBufHeader(eresult = 0), ByteArray(0))
         for ((_, fut) in jobWaiters) fut.complete(sentinel)
         for ((_, list) in emsgWaiters) {
             for (fut in list) fut.complete(sentinel)
         }
+        synchronized(tokenLock) { tokenLock.notifyAll() }
     }
 
     private fun dispatch(rawPacket: ByteArray) {
@@ -115,8 +125,14 @@ private class CmWebSocketSession(
             pkt.header.steamid?.let { if (it != 0L) steamId64 = it }
         }
         if (pkt.emsg == ProtoWire.EMSG_CLIENT_GAME_CONNECT_TOKENS) {
-            for (tok in ProtoWire.decodeGameConnectTokens(pkt.body)) {
-                if (tok.isNotEmpty()) gcTokens.add(tok)
+            val decoded = ProtoWire.decodeGameConnectTokens(pkt.body)
+            if (decoded.isNotEmpty()) {
+                synchronized(tokenLock) {
+                    for (tok in decoded) {
+                        if (tok.isNotEmpty()) gcTokenQueue.addLast(tok)
+                    }
+                    tokenLock.notifyAll()
+                }
             }
         }
         pkt.header.jobidTarget?.let { target ->
@@ -178,6 +194,14 @@ private class CmWebSocketSession(
             sendProto(sendEmsg, body, header = header, authenticated = authenticated)
             val got = try {
                 fut.get(timeoutSec, TimeUnit.SECONDS)
+            } catch (exc: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw SteamTicketException(
+                    "Interrupted waiting for Steam EMsg $expectEmsg",
+                    stage = stage,
+                    transport = true,
+                    cause = exc,
+                )
             } catch (exc: Exception) {
                 throw SteamTicketException(
                     "Timed out waiting for Steam EMsg $expectEmsg",
@@ -220,6 +244,9 @@ private class CmWebSocketSession(
             sendProto(ProtoWire.EMSG_SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED, body, header = hdr, authenticated = false)
             val got = try {
                 fut.get(timeoutSec, TimeUnit.SECONDS)
+            } catch (exc: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw SteamTicketException("Steam service call interrupted ($methodName)", stage = stage, transport = true, cause = exc)
             } catch (exc: Exception) {
                 throw SteamTicketException("Steam service call timed out ($methodName)", stage = stage, safeReason = "timeout", cause = exc)
             }
@@ -246,22 +273,54 @@ private class CmWebSocketSession(
     }
 
     fun waitForGcToken(timeoutSec: Long = 20L): ByteArray {
-        val tok = gcTokens.poll(timeoutSec, TimeUnit.SECONDS)
-            ?: if (!alive) {
-                throw SteamTicketException("CM closed before game-connect token", stage = "connect_token", cause = readerError)
-            } else {
-                throw SteamTicketException("timeout waiting for ClientGameConnectTokens", stage = "connect_token", safeReason = "timeout")
+        val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSec)
+        synchronized(tokenLock) {
+            while (gcTokenQueue.isEmpty()) {
+                if (!alive) {
+                    throw SteamTicketException(
+                        "CM closed before game-connect token",
+                        stage = "connect_token",
+                        transport = true,
+                        cause = readerError,
+                    )
+                }
+                val remMs = (deadlineNs - System.nanoTime() + 999_999L) / 1_000_000L
+                if (remMs <= 0L) {
+                    throw SteamTicketException(
+                        "timeout waiting for ClientGameConnectTokens",
+                        stage = "connect_token",
+                        safeReason = "timeout",
+                    )
+                }
+                try {
+                    tokenLock.wait(remMs)
+                } catch (exc: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw SteamTicketException(
+                        "Interrupted waiting for game-connect token",
+                        stage = "connect_token",
+                        transport = true,
+                        cause = exc,
+                    )
+                }
             }
-        return tok
+            return gcTokenQueue.removeFirst()
+        }
     }
 
-    override fun close() {
+    fun close(graceful: Boolean) {
         closed = true
-        failAll(SteamTicketException("Steam CM session closed", stage = "connect"))
+        failAll(SteamTicketException("Steam CM session closed", stage = "connect", transport = true))
         runCatching { hbFuture?.cancel(true) }
         runCatching { scheduler.shutdownNow() }
-        runCatching { ws.close(1000, "bye") }
+        if (graceful) {
+            runCatching { ws.close(1000, "bye") }
+        } else {
+            runCatching { ws.cancel() }
+        }
     }
+
+    override fun close() = close(graceful = true)
 }
 
 class SteamTicketProvider(
@@ -270,10 +329,16 @@ class SteamTicketProvider(
     token: String? = null,
     private val f2pRetryDelayMs: Long = 1500L,
 ) : Closeable {
-    private val lock = Any()
+    private val lock = ReentrantLock()
+    private val discoveryHttp: OkHttpClient = http.newBuilder()
+        .callTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .build()
+    @Volatile private var closed: Boolean = false
     private var memoryToken: String = ""
-    private var authCm: CmWebSocketSession? = null
-    private var liveSession: CmWebSocketSession? = null
+    @Volatile private var authCm: CmWebSocketSession? = null
+    @Volatile private var liveSession: CmWebSocketSession? = null
+    @Volatile private var connectingCm: CmWebSocketSession? = null
 
     private var qrClientId: Long = 0L
     private var qrRequestId: ByteArray = ByteArray(0)
@@ -307,14 +372,14 @@ class SteamTicketProvider(
         }
     }
 
-    fun hasRefreshToken(): Boolean = synchronized(lock) {
+    fun hasRefreshToken(): Boolean = lock.withLock {
         memoryToken.isNotEmpty() || store.readRefreshToken()?.let {
             decodeSteamRefreshJwt(it)
             true
         } ?: false
     }
 
-    fun currentToken(): String = synchronized(lock) {
+    fun currentToken(): String = lock.withLock {
         if (memoryToken.isNotEmpty()) return memoryToken
         store.readRefreshToken() ?: throw SteamTicketException("No Steam refresh token", stage = "token")
     }
@@ -334,7 +399,7 @@ class SteamTicketProvider(
         return sid
     }
 
-    fun persistRefreshToken() = synchronized(lock) {
+    fun persistRefreshToken() = lock.withLock {
         val tok = memoryToken.trim()
         if (tok.isNotEmpty()) {
             runCatching { store.saveRefreshToken(tok) }
@@ -348,7 +413,7 @@ class SteamTicketProvider(
         }
         val req = Request.Builder().url(CM_DISCOVERY_URL).get().build()
         val bodyText = try {
-            http.newCall(req).execute().use { resp ->
+            discoveryHttp.newCall(req).execute().use { resp ->
                 if (resp.code != 200) throw SteamTicketException("CM directory HTTP ${resp.code}", stage = "connect", transport = true)
                 resp.body.string()
             }
@@ -389,43 +454,67 @@ class SteamTicketProvider(
     }
 
     private fun connectCmHello(stage: String, startOffset: Int = 0): CmWebSocketSession {
+        if (closed) throw SteamTicketException("SteamTicketProvider closed", stage = stage)
         val urls = discoverCmUrls()
         val shift = ((startOffset % urls.size) + urls.size) % urls.size
         val ordered = if (shift == 0) urls else urls.drop(shift) + urls.take(shift)
         var lastErr: Throwable? = null
         for (wsUrl in ordered.take(6)) {
+            if (closed) throw SteamTicketException("SteamTicketProvider closed", stage = stage)
             var sess: CmWebSocketSession? = null
             try {
                 sess = CmWebSocketSession(http, wsUrl)
+                connectingCm = sess
+                if (closed) {
+                    sess.close(graceful = false)
+                    throw SteamTicketException("SteamTicketProvider closed", stage = stage)
+                }
                 sess.sendProto(ProtoWire.EMSG_CLIENT_HELLO, ProtoWire.encodeClientHello(), authenticated = false)
+                if (closed) {
+                    sess.close(graceful = false)
+                    throw SteamTicketException("SteamTicketProvider closed", stage = stage)
+                }
                 return sess
             } catch (exc: Throwable) {
                 lastErr = exc
-                sess?.close()
+                sess?.close(graceful = false)
+                if (closed) throw SteamTicketException("SteamTicketProvider closed", stage = stage, cause = exc)
+            } finally {
+                if (connectingCm === sess) connectingCm = null
             }
         }
         throw SteamTicketException("Unable to connect to any Steam CM (${lastErr?.message})", stage = stage, transport = true, cause = lastErr)
     }
 
     private fun closeAuthCm() {
-        authCm?.close()
+        authCm?.close(graceful = false)
         authCm = null
     }
 
     private fun ensureAuthCm(stage: String, attempt: Int = 0): CmWebSocketSession {
+        if (closed) throw SteamTicketException("SteamTicketProvider closed", stage = stage)
         authCm?.takeIf { it.alive }?.let { return it }
         closeAuthCm()
-        return connectCmHello(stage, startOffset = cmOffset + attempt).also { authCm = it }
+        val cm = connectCmHello(stage, startOffset = cmOffset + attempt)
+        if (closed) {
+            cm.close(graceful = false)
+            throw SteamTicketException("SteamTicketProvider closed", stage = stage)
+        }
+        authCm = cm
+        return cm
     }
 
     private fun callNonAuthedRetry(method: String, body: ByteArray, stage: String): ProtoWire.SteamPacket {
         var lastExc: SteamTicketException? = null
         for (attempt in 0..2) {
+            if (closed) throw SteamTicketException("SteamTicketProvider closed", stage = stage)
             val cm = ensureAuthCm(stage, attempt)
             try {
                 return cm.callServiceNonAuthed(method, body, stage = stage)
             } catch (exc: SteamTicketException) {
                 lastExc = exc
+                closeAuthCm()
+                if (closed) throw SteamTicketException("SteamTicketProvider closed", stage = stage, cause = exc)
                 val msg = (exc.message ?: "").lowercase()
                 val retryable = exc.resultCode == ERESULT_TRY_ANOTHER_CM ||
                     exc.safeReason == "timeout" ||
@@ -433,7 +522,6 @@ class SteamTicketProvider(
                     "session is closed" in msg ||
                     "connection closed" in msg ||
                     "disconnected" in msg
-                closeAuthCm()
                 cmOffset += 1
                 if (!retryable || attempt >= 2) throw exc
             }
@@ -441,7 +529,7 @@ class SteamTicketProvider(
         throw lastExc!!
     }
 
-    fun startQrSession(): Map<String, Any?> = synchronized(lock) {
+    fun startQrSession(): Map<String, Any?> = lock.withLock {
         hasQrState = false
         credSteamId = 0L
         credAllowedConfirmations = emptyList()
@@ -465,7 +553,7 @@ class SteamTicketProvider(
         )
     }
 
-    fun startCredentialsSession(username: String, password: String): Map<String, Any?> = synchronized(lock) {
+    fun startCredentialsSession(username: String, password: String): Map<String, Any?> = lock.withLock {
         val cleanUser = username.trim()
         require(cleanUser.isNotEmpty() && password.isNotEmpty()) { "Enter both Steam username and password" }
 
@@ -533,7 +621,7 @@ class SteamTicketProvider(
         )
     }
 
-    fun submitSteamGuardCode(code: String, codeTypeOverride: Int? = null): Map<String, Any?> = synchronized(lock) {
+    fun submitSteamGuardCode(code: String, codeTypeOverride: Int? = null): Map<String, Any?> = lock.withLock {
         if (!hasQrState || credSteamId == 0L) {
             throw SteamTicketException("Steam login session expired. Sign in again", stage = "credentials_guard", resultCode = ERESULT_EXPIRED)
         }
@@ -554,7 +642,7 @@ class SteamTicketProvider(
         pollQrSession()
     }
 
-    fun pollQrSession(): Map<String, Any?> = synchronized(lock) {
+    fun pollQrSession(): Map<String, Any?> = lock.withLock {
         if (!hasQrState) {
             return linkedMapOf("status" to "expired", "challenge_url" to null, "steam_id" to null, "interval" to null)
         }
@@ -606,8 +694,11 @@ class SteamTicketProvider(
         val parsedSid = java.lang.Long.parseUnsignedLong(expectedSteamId)
         var lastExc: Throwable? = null
         for (attempt in 0..2) {
+            if (closed) throw SteamTicketException("SteamTicketProvider closed", stage = "logon")
             val cm = connectCmHello("connect", startOffset = cmOffset + attempt)
+            connectingCm = cm
             try {
+                if (closed) throw SteamTicketException("SteamTicketProvider closed", stage = "logon")
                 val hdr = ProtoWire.ProtoBufHeader(
                     steamid = parsedSid,
                     clientSessionid = 0,
@@ -648,11 +739,13 @@ class SteamTicketProvider(
                 lastServerSeq = 0
                 ticketSeq = 0
                 appOwnershipTicket = fetchOwnershipTicket(cm)
+                if (closed) throw SteamTicketException("SteamTicketProvider closed", stage = "logon")
                 return cm
             } catch (t: Throwable) {
-                cm.close()
+                cm.close(graceful = false)
                 cmOffset += 1
                 lastExc = t
+                if (closed) throw SteamTicketException("SteamTicketProvider closed", stage = "logon", cause = t)
                 val ste = t as? SteamTicketException
                 val retryable = ste != null && (
                     ste.resultCode == ERESULT_TRY_ANOTHER_CM ||
@@ -660,6 +753,8 @@ class SteamTicketProvider(
                         ste.transport
                     )
                 if (!retryable || attempt >= 2) throw t
+            } finally {
+                if (connectingCm === cm) connectingCm = null
             }
         }
         throw lastExc!!
@@ -706,6 +801,7 @@ class SteamTicketProvider(
     }
 
     private fun ensureLiveCm(expectedHash: String? = null): CmWebSocketSession {
+        if (closed) throw SteamTicketException("SteamTicketProvider closed", stage = "lease")
         val (tok, sid) = resolveToken()
         val actualHash = DeviceIdentity.computeSteamIdHash(sid)
         if (expectedHash != null && actualHash != expectedHash.trim().lowercase()) {
@@ -719,6 +815,10 @@ class SteamTicketProvider(
         liveSession?.close()
         liveSession = null
         val cm = openAuthenticatedCm(tok, sid)
+        if (closed) {
+            cm.close(graceful = false)
+            throw SteamTicketException("SteamTicketProvider closed", stage = "lease")
+        }
         liveSession = cm
         steamId = sid
         boundSteamIdHash = actualHash
@@ -726,12 +826,14 @@ class SteamTicketProvider(
     }
 
     private fun mintFromLiveCm(cm0: CmWebSocketSession): String {
+        if (closed) throw SteamTicketException("SteamTicketProvider closed", stage = "lease")
         var cm = cm0
         val gcToken = try {
             cm.waitForGcToken(10L)
-        } catch (_: SteamTicketException) {
-            cm.close()
+        } catch (exc: SteamTicketException) {
+            cm.close(graceful = false)
             liveSession = null
+            if (closed) throw SteamTicketException("SteamTicketProvider closed", stage = "lease", cause = exc)
             cmOffset += 1
             cm = ensureLiveCm(boundSteamIdHash)
             cm.waitForGcToken(10L)
@@ -746,7 +848,7 @@ class SteamTicketProvider(
         val ackBytes = cm.sendAndWaitEmsg(
             ProtoWire.EMSG_CLIENT_AUTH_LIST,
             ProtoWire.encodeAuthList(
-                tokensLeft = cm.gcTokens.size,
+                tokensLeft = cm.tokenCount,
                 lastReqSeq = maxOf(0, authListSeq - 1),
                 lastServerSeq = lastServerSeq,
                 ticketCrc = crc,
@@ -780,30 +882,78 @@ class SteamTicketProvider(
         return steamSessionTicket
     }
 
-    fun ensureLease(expectedSteamIdHash: String? = null): String = synchronized(lock) {
+    fun ensureLease(expectedSteamIdHash: String? = null): String = lock.withLock {
+        if (closed) throw SteamTicketException("SteamTicketProvider closed", stage = "lease")
         val cm = ensureLiveCm(expectedSteamIdHash)
         if (steamSessionTicket.isNotEmpty() && cm.alive && cm.loggedOn) return steamSessionTicket
         return try {
             mintFromLiveCm(cm)
         } catch (exc: SteamTicketException) {
-            if (!exc.transport && exc.safeReason != "timeout") throw exc
-            liveSession?.close()
+            if (closed || (!exc.transport && exc.safeReason != "timeout")) throw exc
+            liveSession?.close(graceful = false)
             liveSession = null
             cmOffset += 1
             mintFromLiveCm(ensureLiveCm(expectedSteamIdHash))
         }
     }
 
-    fun refresh(): String = synchronized(lock) {
+    fun refresh(): String = lock.withLock {
+        if (closed) throw SteamTicketException("SteamTicketProvider closed", stage = "lease")
         val cm = ensureLiveCm(boundSteamIdHash)
         mintFromLiveCm(cm)
     }
 
-    override fun close() = synchronized(lock) {
-        closeAuthCm()
-        liveSession?.close()
-        liveSession = null
+    private fun clearSessionState() {
+        hasQrState = false
+        qrClientId = 0L
+        qrRequestId = ByteArray(0)
+        qrChallengeUrl = ""
+        credSteamId = 0L
+        credAllowedConfirmations = emptyList()
+        appOwnershipTicket = ByteArray(0)
         steamSessionTicket = ""
+    }
+
+    override fun close() {
+        closed = true
+        connectingCm?.close(graceful = false)
+        if (lock.tryLock()) {
+            try {
+                connectingCm?.close(graceful = false)
+                connectingCm = null
+                closeAuthCm()
+                val cm = liveSession
+                if (cm != null && cm.alive && cm.loggedOn && authListSeq > 0) {
+                    runCatching {
+                        authListSeq += 1
+                        cm.sendAndWaitEmsg(
+                            ProtoWire.EMSG_CLIENT_AUTH_LIST,
+                            ProtoWire.encodeEmptyAuthList(
+                                tokensLeft = cm.tokenCount,
+                                lastReqSeq = maxOf(0, authListSeq - 1),
+                                lastServerSeq = lastServerSeq,
+                                appId = APP_ID,
+                                msgSeq = authListSeq,
+                            ),
+                            ProtoWire.EMSG_CLIENT_AUTH_LIST_ACK,
+                            authenticated = true,
+                            timeoutSec = 2L,
+                            stage = "close",
+                        )
+                    }
+                }
+                cm?.close(graceful = true)
+                liveSession = null
+                clearSessionState()
+            } finally {
+                lock.unlock()
+            }
+        } else {
+            authCm?.close(graceful = false)
+            liveSession?.close(graceful = false)
+            connectingCm?.close(graceful = false)
+            steamSessionTicket = ""
+        }
     }
 
     companion object {

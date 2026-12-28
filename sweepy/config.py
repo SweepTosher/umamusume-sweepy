@@ -15,33 +15,22 @@ from urllib.parse import urlsplit
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 CM_ENABLED = False
+UQL_ENABLED = False
 
 DEFAULT_SCENARIO_ID = 5
 DEFAULT_MODEL_MODE = "scoremaxxer"
 MODEL_MODES: tuple[str, ...] = ("scoremaxxer", "parent_farmer", "ace_factory")
 
 MODEL_METADATA: dict[str, dict[str, str]] = {
-    "scoremaxxer": {"code": "01", "label": "Scoremaxxer", "description": "Highest final rank score"},
-    "parent_farmer": {"code": "02", "label": "Parent Farmer", "description": "Sparks, affinity & white factors"},
-    "ace_factory": {"code": "03", "label": "Ace Factory", "description": "Champions Meeting specialist"},
+    "scoremaxxer": {"label": "Scoremaxxer"},
+    "parent_farmer": {"label": "Parent Farmer"},
+    "ace_factory": {"label": "Ace Factory"},
 }
 
 SCENARIO_REGISTRY: dict[int, dict[str, Any]] = {
-    3: {
-        "id": 3,
-        "slug": "grand_live",
-        "roman": "I",
-        "label": "Grand Live",
-        "models": {
-            "scoremaxxer": True,
-            "parent_farmer": False,
-            "ace_factory": False,
-        },
-    },
     5: {
         "id": 5,
         "slug": "grand_masters",
-        "roman": "II",
         "label": "Grand Masters",
         "models": {
             "scoremaxxer": True,
@@ -52,11 +41,6 @@ SCENARIO_REGISTRY: dict[int, dict[str, Any]] = {
 }
 
 _SCENARIO_ALIASES: dict[str, int] = {
-    "3": 3,
-    "gl": 3,
-    "grand_live": 3,
-    "grand-live": 3,
-    "grandlive": 3,
     "5": 5,
     "gm": 5,
     "venus": 5,
@@ -168,15 +152,11 @@ def scenario_capabilities() -> list[dict[str, Any]]:
             "id": int(entry["id"]),
             "scenario_id": int(entry["id"]),
             "slug": str(entry["slug"]),
-            "roman": str(entry["roman"]),
             "label": str(entry["label"]),
             "models": [
                 {
                     "id": mode_id,
-                    "code": MODEL_METADATA[mode_id]["code"],
-                    "index": MODEL_METADATA[mode_id]["code"],
                     "label": MODEL_METADATA[mode_id]["label"],
-                    "description": MODEL_METADATA[mode_id]["description"],
                     "unlocked": is_model_unlocked(sid, mode_id),
                 }
                 for mode_id in MODEL_MODES
@@ -656,7 +636,7 @@ def validate_brain_url(api_url: str) -> str:
     if parsed.query or parsed.fragment:
         raise ValueError("api_url has a query or fragment")
     if parsed.scheme == "http" and parsed.hostname.casefold() not in _LOOPBACK_HOSTS:
-        raise ValueError("http api_url is only allowed for loopback brains; use https otherwise")
+        raise ValueError("Use https for non-local api_url")
     return cleaned
 
 
@@ -781,6 +761,7 @@ class RuntimeConfig:
             "selected_mode": DEFAULT_MODEL_MODE,
             "cm_config": _normalize_cm_config(DEFAULT_CM_CONFIG),
             "parent_config": normalize_parent_config(DEFAULT_PARENT_CONFIG),
+            "dailies_config": normalize_dailies_config(None),
         }
 
     def _ensure_defaults(self) -> None:
@@ -1008,7 +989,7 @@ class RuntimeConfig:
             if norm_mode not in MODEL_MODES:
                 raise ValueError(f"Unsupported model mode: {mode}")
             if not is_model_unlocked(sid, norm_mode):
-                raise ModeSealedError(f"{model_label(norm_mode)} is sealed for {scenario_label(sid)}")
+                raise ModeSealedError(f"{model_label(norm_mode)} is not available for {scenario_label(sid)}")
             saved = self.update_settings(selected_scenario=sid, selected_mode=norm_mode)
             return {
                 "scenario_id": int(saved["selected_scenario"]),

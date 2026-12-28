@@ -1,4 +1,5 @@
 import java.io.File
+import java.io.IOException
 
 plugins {
     id("com.android.application")
@@ -80,3 +81,22 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.10.1")
     implementation("com.squareup.okhttp3:okhttp:5.3.2")
 }
+
+val syncOfficialPortraits = tasks.register("syncOfficialPortraits") {
+    val script = rootDir.resolve("../scripts/prepare_portraits.py")
+    val offline = gradle.startParameter.isOffline
+    onlyIf { !offline }
+    doLast {
+        val python = if (File.separatorChar == '\\') "python" else "python3"
+        try {
+            val sync = ProcessBuilder(python, script.absolutePath, "--official")
+                .redirectErrorStream(true).start()
+            sync.inputStream.bufferedReader().useLines { lines -> lines.forEach { logger.lifecycle(it) } }
+            if (sync.waitFor() != 0) logger.warn("Portrait sync incomplete. Using available portraits.")
+        } catch (e: IOException) {
+            logger.warn("Using bundled portraits. Could not run portrait sync: ${e.message}")
+        }
+    }
+}
+
+tasks.named("preBuild") { dependsOn(syncOfficialPortraits) }

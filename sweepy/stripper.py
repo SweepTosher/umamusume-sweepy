@@ -25,7 +25,7 @@ _GM_EXTRA_TOP_KEYS = frozenset({
 })
 
 
-def allowed_top_keys_for_scenario(scenario_id: int = 3) -> frozenset[str]:
+def allowed_top_keys_for_scenario(scenario_id: int = 5) -> frozenset[str]:
     if int(scenario_id) == 5:
         return (_ALLOWED_TOP_KEYS - {"live_data_set"}) | _GM_EXTRA_TOP_KEYS
     return _ALLOWED_TOP_KEYS
@@ -97,7 +97,7 @@ def strip_career_state(raw_data: dict[str, Any], *, scenario_id: int | None = No
     if scenario_id is None:
         chara = source.get("chara_info")
         detected = int(chara.get("scenario_id") or 0) if isinstance(chara, dict) else 0
-        eff_scenario = detected if detected > 0 else (5 if "venus_data_set" in source else 3)
+        eff_scenario = detected if detected > 0 else 5
     else:
         eff_scenario = int(scenario_id)
     allowed_keys = allowed_top_keys_for_scenario(eff_scenario)

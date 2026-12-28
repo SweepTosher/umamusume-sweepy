@@ -4,6 +4,7 @@ import json
 import random
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -20,8 +21,8 @@ ALL_DAILY_TASKS: tuple[str, ...] = (
 
 TASK_LABELS: dict[str, str] = {
     "daily_races": "Daily Races",
-    "daily_legend_race": "Daily Legend Race",
-    "club": "Club (Check / Shoes)",
+    "daily_legend_race": "Legend Race",
+    "club": "Club",
     "team_stadium": "Team Trials",
 }
 
@@ -33,8 +34,121 @@ SHOE_NAMES: dict[int, str] = {
     13: "Dirt",
 }
 
-_TERMINAL_DAILY_CODES = frozenset({101, 104, 203, 212, 215})
-_RELOGIN_DAILY_CODES = frozenset({201, 202, 217, 709, 1503})
+_TERMINAL_DAILY_CODES = frozenset(
+    {
+        101,
+        104,
+        203,
+        206,
+        209,
+        210,
+        211,
+        212,
+        215,
+        216,
+        338,
+        703,
+        704,
+        705,
+        706,
+        708,
+        709,
+        917,
+        1203,
+        1204,
+        1205,
+        1206,
+        1207,
+        2004,
+        2505,
+        2512,
+        7001,
+        8001,
+        90001,
+        90002,
+        99999,
+    }
+)
+_RELOGIN_DAILY_CODES = frozenset({201, 202, 217, 1503})
+_TASK_LOCAL_ABORT_CODES = frozenset({500} | (set(range(900, 968)) - {917}))
+_EMPTY_TEAM_STADIUM_OPPONENT: dict[str, Any] = {
+    "strength": 0,
+    "opponent_viewer_id": 0,
+    "evaluation_point": 0,
+    "user_info": None,
+    "team_data_array": None,
+    "trained_chara_array": None,
+    "winning_reward_guarantee_status": 0,
+}
+
+
+def _server_utc_str(client: Any) -> str:
+    fn = getattr(client, "server_time_now", None)
+    ts = float(fn()) if callable(fn) else time.time()
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(ts))
+
+
+def _resolve_running_style(cfg: dict[str, Any], vet: dict[str, Any] | None) -> int:
+    style = _as_int(cfg.get("running_style")) or _as_int((vet or {}).get("running_style"), 2)
+    if style == 5:
+        return 1
+    return style if 1 <= style <= 4 else 2
+
+
+def _find_ticket_balance(fresh: dict[str, Any], item_id: int) -> int:
+    for key in ("user_item", "user_item_array", "item_list"):
+        items = fresh.get(key)
+        if isinstance(items, dict):
+            if _as_int(items.get("item_id")) == item_id:
+                raw_num = items.get("number")
+                return -1 if raw_num is None else max(0, _as_int(raw_num, -1))
+        elif isinstance(items, list):
+            for entry in items:
+                if isinstance(entry, dict) and _as_int(entry.get("item_id")) == item_id:
+                    raw_num = entry.get("number")
+                    return -1 if raw_num is None else max(0, _as_int(raw_num, -1))
+            if key == "item_list" or items:
+                return 0
+    return -1
+
+
+def _pending_legend_stage(pending: dict[str, Any], default: int = -1) -> int:
+    if pending.get("state") is not None:
+        return _as_int(pending.get("state"), default)
+    nested = pending.get("daily_legend_race_playing_info")
+    if isinstance(nested, dict) and nested.get("state") is not None:
+        return _as_int(nested.get("state"), default)
+    return default
+
+
+def _extract_circle_cooldown(
+    my_id: int,
+    *sources: dict[str, Any],
+) -> str:
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        users = src.get("circle_user_array")
+        if isinstance(users, list):
+            for entry in users:
+                if isinstance(entry, dict) and _as_int(entry.get("viewer_id")) == my_id:
+                    val = str(entry.get("item_request_end_time") or "").strip()
+                    if val:
+                        return val
+        cuser = src.get("circle_user")
+        if isinstance(cuser, dict):
+            val = str(cuser.get("item_request_end_time") or "").strip()
+            if val:
+                return val
+        cdata = src.get("circle_data")
+        if isinstance(cdata, dict) and isinstance(cdata.get("circle_user"), dict):
+            val = str(cdata["circle_user"].get("item_request_end_time") or "").strip()
+            if val:
+                return val
+        direct = str(src.get("item_request_end_time") or "").strip()
+        if direct:
+            return direct
+    return ""
 
 
 class _StopDailies(Exception):
@@ -52,6 +166,13 @@ def _as_int(raw: Any, default: int = 0) -> int:
         return default
 
 
+def read_current_account(client: Any, *, relogin: bool = False) -> dict[str, Any]:
+    refresh = getattr(client, "refresh_account", None)
+    if not callable(refresh):
+        return client.login(read_info=False)
+    return client.login(max_retries=0, read_info=False) if relogin else refresh()
+
+
 def _item_amount(client: Any, raw_account: dict[str, Any] | None, item_id: int) -> int:
     imap = getattr(client, "item_map", None)
     if isinstance(imap, dict) and item_id in imap:
@@ -64,8 +185,19 @@ def _item_amount(client: Any, raw_account: dict[str, Any] | None, item_id: int) 
 def _sync_shoes_from_account(client: Any, fresh_account: dict[str, Any], stock: dict[int, int]) -> None:
     data = unwrap_data(fresh_account)
     imap = getattr(client, "item_map", None)
+    if isinstance(data.get("item_list"), list):
+        for iid in SHOE_NAMES:
+            stock[iid] = 0
     for key in ("user_item", "user_item_array", "item_list", "item_info_array", "update_item_array", "current_item_data_array"):
         items = data.get(key)
+        if isinstance(items, dict):
+            iid = _as_int(items.get("item_id"))
+            if iid in SHOE_NAMES and items.get("number") is not None:
+                val = max(0, _as_int(items.get("number")))
+                stock[iid] = val
+                if isinstance(imap, dict):
+                    imap[iid] = val
+            continue
         if not isinstance(items, list):
             continue
         for entry in items:
@@ -127,6 +259,26 @@ def normalize_tasks(raw_tasks: Any) -> list[str]:
     return [t for t in ALL_DAILY_TASKS if t in wanted]
 
 
+@dataclass
+class _TrialProgress:
+    played: int = 0
+    wins: int = 0
+    pending: bool = False
+    snapshot: dict[str, Any] | None = None
+
+    def settle(self, result):
+        if self.pending:
+            self.played += 1
+            if _as_int(result.get("final_win_type")) == 1:
+                self.wins += 1
+            self.pending = False
+
+    def result(self):
+        wins = "win" if self.wins == 1 else "wins"
+        return {"ok": True, "matches": self.played, "wins": self.wins,
+                "summary": f"Played {self.played} · {self.wins} {wins}"}
+
+
 class DailyChoreRunner:
     def __init__(self, *, fast_sleep: bool = False) -> None:
         self._lock = threading.RLock()
@@ -136,7 +288,7 @@ class DailyChoreRunner:
         self._running = False
         self._status = "idle"
         self._error: str | None = None
-        self._last_action = "IDLE"
+        self._last_action = ""
         self._step = ""
         self._step_started = time.monotonic()
         self._delay = 0.0
@@ -282,10 +434,11 @@ class DailyChoreRunner:
         config: dict[str, Any] | None = None,
         raw_account: dict[str, Any] | None = None,
         on_account_refresh: Callable[[dict[str, Any]], None] | None = None,
+        account_stale: bool = False,
     ) -> dict[str, Any]:
         selected = normalize_tasks(tasks)
         if not selected:
-            raise ValueError("Select at least one daily task")
+            raise ValueError("Select a task")
         norm_cfg = normalize_dailies_config(config)
         with self._lock:
             if self._running:
@@ -294,7 +447,7 @@ class DailyChoreRunner:
             self._running = True
             self._status = "running"
             self._error = None
-            self._last_action = "STARTING"
+            self._last_action = "Starting"
             self._step = self._match = ""
             self._started_at = time.monotonic()
             self._ended_at = None
@@ -303,7 +456,7 @@ class DailyChoreRunner:
             self._config = norm_cfg
             th = threading.Thread(
                 target=self._run_worker,
-                args=(client, selected, norm_cfg, raw_account, on_account_refresh),
+                args=(client, selected, norm_cfg, raw_account, on_account_refresh, bool(account_stale)),
                 name="sweepy-dailies",
                 daemon=True,
             )
@@ -319,24 +472,25 @@ class DailyChoreRunner:
         config: dict[str, Any] | None = None,
         raw_account: dict[str, Any] | None = None,
         on_account_refresh: Callable[[dict[str, Any]], None] | None = None,
+        account_stale: bool = False,
     ) -> dict[str, Any]:
         selected = normalize_tasks(tasks)
         if not selected:
-            raise ValueError("Select at least one daily task")
+            raise ValueError("Select a task")
         norm_cfg = normalize_dailies_config(config)
         with self._lock:
             self._stop_event.clear()
             self._running = True
             self._status = "running"
             self._error = None
-            self._last_action = "STARTING"
+            self._last_action = "Starting"
             self._step = self._match = ""
             self._started_at = time.monotonic()
             self._ended_at = None
             self._results = {}
             self._history = []
             self._config = norm_cfg
-        self._run_worker(client, selected, norm_cfg, raw_account, on_account_refresh)
+        self._run_worker(client, selected, norm_cfg, raw_account, on_account_refresh, bool(account_stale))
         return self.snapshot()
 
     def _order_tasks(self, client: Any, selected: list[str], humanize: bool) -> list[str]:
@@ -360,6 +514,7 @@ class DailyChoreRunner:
         cfg: dict[str, Any],
         raw_account: dict[str, Any] | None,
         on_account_refresh: Callable[[dict[str, Any]], None] | None,
+        account_stale: bool = False,
     ) -> None:
         humanize = bool(cfg.get("humanize_timings", True))
         timing = getattr(client, "timing", None)
@@ -368,15 +523,27 @@ class DailyChoreRunner:
         ordered = self._order_tasks(client, selected, humanize)
         try:
             account_snapshot = dict(raw_account) if isinstance(raw_account, dict) else {}
-            if not unwrap_data(account_snapshot):
+            if account_stale or not unwrap_data(account_snapshot):
                 ms = self._human_wait(client, "load/index", humanize)
-                loaded = client.login(read_info=False)
+                loaded = read_current_account(client)
                 if isinstance(loaded, dict):
                     account_snapshot = loaded
-                    self._record("account", "Synced account state", "", ms)
+                    if on_account_refresh is not None:
+                        on_account_refresh(loaded)
+                    self._record("account", "Refreshing account", "", ms)
 
+            def sync_snapshot(loaded_res: Any) -> dict[str, Any]:
+                nonlocal account_snapshot
+                if isinstance(loaded_res, dict) and unwrap_data(loaded_res):
+                    account_snapshot = loaded_res
+                    if on_account_refresh is not None:
+                        on_account_refresh(loaded_res)
+                return account_snapshot
+
+            trials = _TrialProgress()
             for idx, task in enumerate(ordered):
                 self._check_stop()
+                trials.snapshot = None
                 with self._lock:
                     self._step = task
                     self._step_started = time.monotonic()
@@ -384,18 +551,18 @@ class DailyChoreRunner:
                 if idx > 0:
                     ms = self._browse_pause(client, humanize)
                     if ms > 0:
-                        self._record(task, f"Switching to {TASK_LABELS.get(task, task)}", "", ms)
+                        self._record(task, TASK_LABELS.get(task, task), "", ms)
                 stop_queue = False
                 for _task_try in range(2):
                     try:
                         if task == "daily_races":
-                            res = self._run_daily_races(client, account_snapshot, cfg, humanize)
+                            res = self._run_daily_races(client, account_snapshot, cfg, humanize, on_refresh=sync_snapshot)
                         elif task == "daily_legend_race":
-                            res = self._run_daily_legend_race(client, account_snapshot, cfg, humanize)
+                            res = self._run_daily_legend_race(client, account_snapshot, cfg, humanize, on_refresh=sync_snapshot)
                         elif task == "club":
-                            res = self._run_club(client, account_snapshot, cfg, humanize)
+                            res = self._run_club(client, account_snapshot, cfg, humanize, on_refresh=sync_snapshot)
                         elif task == "team_stadium":
-                            res = self._run_team_stadium(client, account_snapshot, cfg, humanize)
+                            res = self._run_team_stadium(client, account_snapshot, cfg, humanize, trials)
                         else:
                             res = {"ok": False, "summary": f"Unknown task: {task}"}
                         break
@@ -406,56 +573,79 @@ class DailyChoreRunner:
                         if (
                             _task_try == 0
                             and code in _RELOGIN_DAILY_CODES
+                            and getattr(exc, "endpoint", None) not in ("load/index", "tool/start_session")
+                            and getattr(exc, "recovery", None) != "abort"
+                            and not getattr(exc, "ambiguous", False)
                             and callable(getattr(client, "login", None))
                         ):
                             kind = "day_change" if code == 1503 else "session"
                             ms = self._error_retry_pause(client, humanize, kind=kind, attempt=0)
-                            loaded = client.login(read_info=False)
-                            if isinstance(loaded, dict):
-                                account_snapshot = loaded
-                                if on_account_refresh is not None:
-                                    on_account_refresh(loaded)
-                            self._record(task, f"Re-logged in after rc={code}; retrying", "", ms)
-                            continue
-                        if code in _TERMINAL_DAILY_CODES or getattr(exc, "recovery", None) == "abort":
+                            try:
+                                loaded = read_current_account(client, relogin=True)
+                            except Exception as login_error:
+                                exc = login_error
+                                code = getattr(exc, "code", None)
+                                stop_queue = True
+                            else:
+                                sync_snapshot(loaded)
+                                self._record(task, f"Re-logged in after rc={code}; retrying", "", ms)
+                                continue
+                        abort_global = (
+                            getattr(exc, "recovery", None) == "abort"
+                            and code not in _TASK_LOCAL_ABORT_CODES
+                        )
+                        if (
+                            code in _TERMINAL_DAILY_CODES
+                            or code in _RELOGIN_DAILY_CODES
+                            or abort_global
+                            or getattr(exc, "ambiguous", False)
+                        ):
                             stop_queue = True
                         message = str(exc)
                         if code == 102:
                             message = {
-                                "daily_legend_race/index": "Legend list unavailable (102). No race entered.",
-                                "daily_legend_race/resume": "Could not resume the pending race (102).",
-                                "daily_legend_race/race_start": "Legend race start failed (102). Check the pending race.",
-                            }.get(getattr(exc, "endpoint", None), "Game server error (102).")
+                                "daily_legend_race/index": "Legend list unavailable (102)",
+                                "daily_legend_race/resume": "Could not resume race (102)",
+                                "daily_legend_race/race_start": "Race start failed (102)",
+                            }.get(getattr(exc, "endpoint", None), "Game server error (102)")
                         res = {"ok": False, "summary": message}
                         self._record(task, f"{TASK_LABELS.get(task, task)} failed", str(exc))
                         break
                 with self._lock:
                     self._results[task] = res
                 if stop_queue:
-                    break
+                    with self._lock:
+                        self._status = "error"
+                        self._error = res["summary"]
+                        self._last_action = ""
+                    return
 
             self._check_stop()
             with self._lock:
                 self._step = "load/index"
+                self._match = ""
                 self._step_started = time.monotonic()
                 self._delay = 0
-            ms = self._browse_pause(client, humanize, 0.8, 1.9)
-            refreshed = client.login(read_info=False)
+            refreshed = trials.snapshot
+            ms = 0
+            if refreshed is None:
+                ms = self._browse_pause(client, humanize, 0.8, 1.9)
+                refreshed = read_current_account(client)
             if isinstance(refreshed, dict) and on_account_refresh is not None:
                 on_account_refresh(refreshed)
-            self._record("account", "Refreshed account summary", "", ms)
+            self._record("account", "Refreshing account", "", ms)
             with self._lock:
                 self._status = "finished"
-                self._last_action = "FINISHED"
+                self._last_action = ""
         except _StopDailies:
             with self._lock:
                 self._status = "stopped"
-                self._last_action = "STOPPED"
+                self._last_action = ""
         except Exception as exc:
             with self._lock:
                 self._status = "error"
                 self._error = str(exc)
-                self._last_action = "ERROR"
+                self._last_action = ""
         finally:
             with self._lock:
                 self._running = False
@@ -467,6 +657,24 @@ class DailyChoreRunner:
         account: dict[str, Any],
         cfg: dict[str, Any],
         humanize: bool,
+        *,
+        on_refresh: Callable[[Any], Any] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return self._play_daily_races(client, account, cfg, humanize, on_refresh=on_refresh)
+        except Exception as exc:
+            if getattr(exc, "code", None) == 920:
+                return {"ok": True, "skipped": True, "runs": 0, "summary": "Closed"}
+            raise
+
+    def _play_daily_races(
+        self,
+        client: Any,
+        account: dict[str, Any],
+        cfg: dict[str, Any],
+        humanize: bool,
+        *,
+        on_refresh: Callable[[Any], Any] | None = None,
     ) -> dict[str, Any]:
         ms = self._human_wait(client, "daily_race/index", humanize)
         idx_res = unwrap_data(client.daily_race_index())
@@ -479,44 +687,71 @@ class DailyChoreRunner:
         t_word = "ticket" if tickets == 1 else "tickets"
         self._record("daily_races", "Checked daily races", f"{tickets} {t_word}, {len(cleared)} cleared", ms)
         if tickets <= 0:
-            return {"ok": True, "runs": 0, "summary": "No daily race tickets"}
+            return {"ok": True, "runs": 0, "summary": "No tickets"}
         if not cleared:
-            return {"ok": True, "runs": 0, "summary": "No cleared daily race to skip"}
-        wanted_rid = _as_int(cfg.get("daily_race_id"), 4)
-        target = next((r for r in cleared if _as_int(r.get("daily_race_id")) == wanted_rid), None)
-        if target is None:
-            target = max(cleared, key=lambda r: _as_int(r.get("daily_race_id")))
-        rid = _as_int(target.get("daily_race_id"))
+            return {"ok": True, "runs": 0, "summary": "No cleared race"}
+        rid = _as_int(cfg.get("daily_race_id"), 4)
         if rid not in range(1, 9):
             return {"ok": False, "runs": 0, "summary": f"Unknown daily race {rid}"}
+        if not any(_as_int(r.get("daily_race_id")) == rid for r in cleared):
+            return {"ok": True, "runs": 0, "summary": "Selected race not cleared · tickets kept"}
         distance = 1600 if rid <= 4 else 2000
         vet = _pick_veteran(account, "turf", distance)
         if vet is None:
             return {"ok": False, "runs": 0, "summary": f"No A/S racer for Turf {distance}m"}
         tid = _as_int(vet.get("trained_chara_id"))
-        style = _as_int(cfg.get("running_style")) or _as_int(vet.get("running_style"), 2)
-        if style < 1 or style > 4:
-            style = 2
+        style = _resolve_running_style(cfg, vet)
+        before_tickets = tickets
         ms = self._human_wait(client, "daily_race_skip/race_skip", humanize)
         try:
             skip_res = unwrap_data(client.daily_race_skip(rid, tid, tickets, style))
         except Exception as exc:
-            if getattr(exc, "code", None) != 102:
+            code = getattr(exc, "code", None)
+            if code == 102:
+                self._human_wait(client, "load/index", humanize)
+                loaded = read_current_account(client)
+                if callable(on_refresh):
+                    on_refresh(loaded)
+                fresh = unwrap_data(loaded)
+                remaining = _find_ticket_balance(fresh, 96)
+                if remaining == 0:
+                    imap = getattr(client, "__dict__", {}).get("item_map")
+                    if isinstance(imap, dict):
+                        imap[96] = 0
+                    return {"ok": True, "runs": tickets, "summary": f"Used {tickets} tickets · balance confirmed"}
+                if remaining != tickets:
+                    return {"ok": False, "summary": "Ticket balance changed (102)"}
+                ms = self._human_wait(client, "daily_race_skip/race_skip", humanize)
+                skip_res = unwrap_data(client.daily_race_skip(rid, tid, tickets, style))
+            elif code in (213, 501) and callable(getattr(client, "login", None)):
+                self._human_wait(client, "load/index", humanize)
+                loaded = read_current_account(client)
+                if callable(on_refresh):
+                    on_refresh(loaded)
+                fresh = unwrap_data(loaded)
+                remaining = _find_ticket_balance(fresh, 96)
+                if remaining < 0:
+                    raise
+                imap = getattr(client, "__dict__", {}).get("item_map")
+                if isinstance(imap, dict):
+                    imap[96] = remaining
+                if remaining == 0:
+                    return {"ok": True, "runs": 0, "summary": "No tickets"}
+                if remaining == tickets:
+                    raise
+                tickets = remaining
+                before_tickets = tickets
+                ms = self._human_wait(client, "daily_race_skip/race_skip", humanize)
+                skip_res = unwrap_data(client.daily_race_skip(rid, tid, tickets, style))
+            else:
                 raise
-            self._human_wait(client, "load/index", humanize)
-            fresh = unwrap_data(client.login(read_info=False))
-            items = fresh.get("user_item") or fresh.get("user_item_array") or fresh.get("item_list") or []
-            remaining = next((_as_int(i.get("number"), -1) for i in items if _as_int(i.get("item_id")) == 96), -1)
-            if remaining == 0:
-                return {"ok": True, "runs": tickets, "summary": f"Used {tickets} tickets · balance confirmed"}
-            if remaining != tickets:
-                return {"ok": False, "summary": "Ticket balance changed or unavailable (102). No retry."}
-            ms = self._human_wait(client, "daily_race_skip/race_skip", humanize)
-            skip_res = unwrap_data(client.daily_race_skip(rid, tid, tickets, style))
+        imap = getattr(client, "__dict__", {}).get("item_map")
+        if isinstance(imap, dict) and _item_amount(client, account, 96) >= before_tickets:
+            imap[96] = max(0, before_tickets - tickets)
         rewards = skip_res.get("race_reward_array") if isinstance(skip_res.get("race_reward_array"), list) else []
         rw_word = "reward" if len(rewards) == 1 else "rewards"
-        self._record("daily_races", f"Skipped daily race {rid} x{tickets}", f"veteran {tid} · {len(rewards)} {rw_word}", ms)
-        return {"ok": True, "runs": tickets, "daily_race_id": rid, "summary": f"Skipped race {rid} x{tickets}"}
+        self._record("daily_races", f"Skipped daily race {rid} × {tickets}", f"veteran {tid} · {len(rewards)} {rw_word}", ms)
+        return {"ok": True, "runs": tickets, "daily_race_id": rid, "summary": f"Skipped race {rid} × {tickets}"}
 
     def _run_daily_legend_race(
         self,
@@ -524,6 +759,40 @@ class DailyChoreRunner:
         account: dict[str, Any],
         cfg: dict[str, Any],
         humanize: bool,
+        *,
+        on_refresh: Callable[[Any], Any] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return self._play_daily_legend_race(client, account, cfg, humanize, on_refresh=on_refresh)
+        except Exception as exc:
+            if getattr(exc, "code", None) in (958, 2101):
+                return {"ok": True, "skipped": True, "runs": 0, "summary": "Closed"}
+            raise
+
+    def _resume_legend_start_102(self, client: Any, style: int, humanize: bool) -> bool:
+        self._human_wait(client, "daily_legend_race/resume", humanize)
+        pending = unwrap_data(client.daily_legend_race_resume())
+        stage = _pending_legend_stage(pending, 0)
+        if stage == 1:
+            self._human_wait(client, "daily_legend_race/reflect_item_effect", humanize)
+            client.daily_legend_race_reflect_item_effect([])
+            self._human_wait(client, "daily_legend_race/race_start", humanize)
+            client.daily_legend_race_start(style)
+            return True
+        if stage == 2:
+            self._human_wait(client, "daily_legend_race/race_start", humanize)
+            client.daily_legend_race_start(style)
+            return True
+        return stage in (3, 4)
+
+    def _play_daily_legend_race(
+        self,
+        client: Any,
+        account: dict[str, Any],
+        cfg: dict[str, Any],
+        humanize: bool,
+        *,
+        on_refresh: Callable[[Any], Any] | None = None,
     ) -> dict[str, Any]:
         lid = _as_int(cfg.get("daily_legend_race_id")) or DEFAULT_DAILIES_CONFIG["daily_legend_race_id"]
         race = next((r for r in DAILY_LEGENDS if r["id"] == lid), None)
@@ -542,104 +811,127 @@ class DailyChoreRunner:
                 if getattr(exc, "code", None) != 102:
                     raise
                 self._human_wait(client, "load/index", humanize)
-                fresh = unwrap_data(client.login(read_info=False))
+                loaded = read_current_account(client)
+                if callable(on_refresh):
+                    on_refresh(loaded)
+                fresh = unwrap_data(loaded)
                 if fresh:
-                    account = {**unwrap_data(account), **fresh}
+                    base = dict(unwrap_data(account))
+                    base.pop("daily_legend_race_playing_info", None)
+                    base.update(fresh)
+                    account = base
                 playing = unwrap_data(account).get("daily_legend_race_playing_info") or {}
         if index is None:
             if _as_int(playing.get("state")):
                 self._human_wait(client, "daily_legend_race/resume", humanize)
                 pending = unwrap_data(client.daily_legend_race_resume())
-                stage = _as_int(pending.get("state"), -1)
+                stage = _pending_legend_stage(pending, -1)
                 if stage in (1, 2):
-                    runner_id = _as_int(playing.get("trained_chara_id"))
-                    vets = unwrap_data(account).get("trained_chara_array") or []
+                    nested_play = pending.get("daily_legend_race_playing_info") if isinstance(pending.get("daily_legend_race_playing_info"), dict) else {}
+                    runner_id = _as_int(pending.get("trained_chara_id") or nested_play.get("trained_chara_id") or playing.get("trained_chara_id"))
+                    data = unwrap_data(account)
+                    vets = data.get("trained_chara_array", data.get("trained_chara")) or []
                     runner = next((v for v in vets if _as_int(v.get("trained_chara_id")) == runner_id), {})
-                    style = _as_int(runner.get("running_style"))
+                    raw_style = _as_int(runner.get("running_style"))
+                    p_style = 1 if raw_style == 5 else (raw_style if 1 <= raw_style <= 4 else 2)
                     if stage == 1:
                         ms = self._human_wait(client, "daily_legend_race/reflect_item_effect", humanize)
                         client.daily_legend_race_reflect_item_effect([])
-                        self._record("daily_legend_race", "Confirmed pending paddock (no items)", "", ms)
+                        self._record("daily_legend_race", "Preparing racer", "", ms)
                     ms = self._human_wait(client, "daily_legend_race/race_start", humanize)
-                    client.daily_legend_race_start(style if 1 <= style <= 4 else 2)
-                    self._record("daily_legend_race", "Started pending legend race", f"style {style if 1 <= style <= 4 else 2}", ms)
+                    try:
+                        client.daily_legend_race_start(p_style)
+                    except Exception as exc:
+                        if getattr(exc, "code", None) != 102 or not self._resume_legend_start_102(client, p_style, humanize):
+                            raise
+                    self._record("daily_legend_race", "Started pending legend race", f"style {p_style}", ms)
                 if stage in (1, 2, 3, 4):
                     ms = self._human_wait(client, "daily_legend_race/replay_check", humanize)
                     result = unwrap_data(client.daily_legend_race_replay_check())
                     pending_rank = _as_int(result.get("rank"))
-                    pending_detail = f" · rank {pending_rank}" if pending_rank else ""
+                    pending_detail = f" · rank {pending_rank}" if pending_rank > 0 else ""
                     settled_pending = 1
-                    self._record("daily_legend_race", "Settled pending legend race", f"rank {pending_rank}" if pending_rank else "settled", ms)
+                    self._record("daily_legend_race", "Settled pending legend race", f"rank {pending_rank}" if pending_rank > 0 else "settled", ms)
                     if _item_amount(client, account, 168) <= 0:
-                        return {"ok": True, "runs": 1, "rank": pending_rank, "summary": f"Finished pending Legend Race{pending_detail}"}
+                        return {"ok": True, "runs": 1, "rank": pending_rank, "summary": f"Finished pending race{pending_detail}"}
                 elif stage != 0:
-                    return {"ok": False, "runs": 0, "summary": "Unfinished Legend Race. Finish it in game."}
+                    return {"ok": False, "runs": 0, "summary": "Unfinished race. Finish it in-game."}
             self._human_wait(client, "daily_legend_race/index", humanize)
             index = unwrap_data(client.daily_legend_race_index())
         tickets = _item_amount(client, account, 168)
         if tickets <= 0:
             if settled_pending:
-                return {"ok": True, "runs": settled_pending, "rank": pending_rank, "summary": f"Finished pending Legend Race{pending_detail}"}
-            return {"ok": True, "runs": 0, "summary": "No legend race tickets"}
+                return {"ok": True, "runs": settled_pending, "rank": pending_rank, "summary": f"Finished pending race{pending_detail}"}
+            return {"ok": True, "runs": 0, "summary": "No tickets"}
         records = index.get("daily_legend_race_record_array") or []
         if not any(_as_int(r.get("daily_legend_race_id")) == lid for r in records if isinstance(r, dict)):
             if settled_pending:
-                return {"ok": True, "runs": settled_pending, "rank": pending_rank, "summary": f"Finished pending Legend Race{pending_detail}"}
+                return {"ok": True, "runs": settled_pending, "rank": pending_rank, "summary": f"Finished pending race{pending_detail}"}
             return {"ok": True, "runs": 0, "summary": "Selected legend unavailable"}
         vet = _pick_veteran(account, race["ground"], race["distance"], race["chara_id"])
         if vet is None:
             if settled_pending:
-                return {"ok": True, "runs": settled_pending, "rank": pending_rank, "summary": f"Finished pending Legend Race{pending_detail}"}
-            return {"ok": False, "runs": 0, "summary": "No eligible A/S racer other than the Legend opponent"}
+                return {"ok": True, "runs": settled_pending, "rank": pending_rank, "summary": f"Finished pending race{pending_detail}"}
+            return {"ok": False, "runs": 0, "summary": "No eligible A/S racer"}
         tid = _as_int(vet.get("trained_chara_id"))
-        style = _as_int(cfg.get("running_style")) or _as_int(vet.get("running_style"), 2)
-        if style < 1 or style > 4:
-            style = 2
+        style = _resolve_running_style(cfg, vet)
 
         runs = settled_pending
         rank = pending_rank
         detail = f"rank {pending_rank}" if pending_rank > 0 else ("settled" if settled_pending else "No tickets left")
         for run_idx in range(tickets):
-            if _item_amount(client, account, 168) <= 0:
+            before_tickets = _item_amount(client, account, 168)
+            if before_tickets <= 0:
                 break
             repeat_scale = 0.84 if run_idx > 0 else 1.0
+            resumed_ready = False
             ms = self._human_wait(client, "daily_legend_race/race_entry", humanize, streak=run_idx, scale=repeat_scale)
-            client.daily_legend_race_entry(lid, tid)
-            self._record("daily_legend_race", f"Entered legend race against {race['name']}", f"veteran {tid}", ms)
-
-            ms = self._human_wait(client, "daily_legend_race/reflect_item_effect", humanize, streak=run_idx, scale=repeat_scale)
-            client.daily_legend_race_reflect_item_effect([])
-            self._record("daily_legend_race", "Confirmed paddock (no items)", "", ms)
-
-            ms = self._human_wait(client, "daily_legend_race/race_start", humanize, streak=run_idx, scale=repeat_scale)
             try:
-                client.daily_legend_race_start(style)
+                client.daily_legend_race_entry(lid, tid)
             except Exception as exc:
                 if getattr(exc, "code", None) != 102:
                     raise
-                self._human_wait(client, "daily_legend_race/resume", humanize)
-                pending = unwrap_data(client.daily_legend_race_resume())
-                stage = _as_int(pending.get("state"))
-                if stage == 1:
-                    self._human_wait(client, "daily_legend_race/reflect_item_effect", humanize)
+                if not self._resume_legend_start_102(client, style, humanize):
+                    return {"ok": False, "runs": runs, "summary": "Race entry unconfirmed (102)"}
+                resumed_ready = True
+            self._record("daily_legend_race", f"Entered legend race against {race['name']}", f"veteran {tid}", ms)
+
+            if not resumed_ready:
+                ms = self._human_wait(client, "daily_legend_race/reflect_item_effect", humanize, streak=run_idx, scale=repeat_scale)
+                try:
                     client.daily_legend_race_reflect_item_effect([])
-                    self._human_wait(client, "daily_legend_race/race_start", humanize)
+                except Exception as exc:
+                    if getattr(exc, "code", None) != 102:
+                        raise
+                    if not self._resume_legend_start_102(client, style, humanize):
+                        return {"ok": False, "runs": runs, "summary": "Race preparation unconfirmed (102)"}
+                    resumed_ready = True
+                self._record("daily_legend_race", "Preparing racer", "", ms)
+
+            if not resumed_ready:
+                ms = self._human_wait(client, "daily_legend_race/race_start", humanize, streak=run_idx, scale=repeat_scale)
+                try:
                     client.daily_legend_race_start(style)
-                elif stage == 2:
-                    self._human_wait(client, "daily_legend_race/race_start", humanize)
-                    client.daily_legend_race_start(style)
-                elif stage not in (3, 4):
-                    return {"ok": False, "runs": runs, "summary": "Race start unconfirmed (102). No new entry sent."}
-            self._record("daily_legend_race", "Started legend race", f"style {style}", ms)
+                except Exception as exc:
+                    if getattr(exc, "code", None) != 102:
+                        raise
+                    if not self._resume_legend_start_102(client, style, humanize):
+                        return {"ok": False, "runs": runs, "summary": "Race start unconfirmed (102)"}
+                self._record("daily_legend_race", "Started legend race", f"style {style}", ms)
 
             ms = self._human_wait(client, "daily_legend_race/replay_check", humanize)
             end_res = unwrap_data(client.daily_legend_race_replay_check())
             rank = _as_int(end_res.get("rank"), 0)
             detail = f"rank {rank}" if rank > 0 else "settled"
             self._record("daily_legend_race", f"Settled legend race {lid}", detail, ms)
+            imap = getattr(client, "item_map", None)
+            if isinstance(imap, dict) and _item_amount(client, account, 168) >= before_tickets:
+                imap[168] = max(0, before_tickets - 1)
             runs += 1
-        return {"ok": True, "runs": runs, "daily_legend_race_id": lid, "rank": rank,
-                "summary": f"{race['name']} × {runs} · {detail}"}
+        summary = f"{race['name']} × {runs - settled_pending} · {detail}"
+        if settled_pending:
+            summary = f"Finished pending race{pending_detail} · {summary}"
+        return {"ok": True, "runs": runs, "daily_legend_race_id": lid, "rank": rank, "summary": summary}
 
     def _run_club(
         self,
@@ -647,6 +939,24 @@ class DailyChoreRunner:
         account: dict[str, Any],
         cfg: dict[str, Any],
         humanize: bool,
+        *,
+        on_refresh: Callable[[Any], Any] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return self._play_club(client, account, cfg, humanize, on_refresh=on_refresh)
+        except Exception as exc:
+            if getattr(exc, "code", None) == 918:
+                return {"ok": True, "skipped": True, "summary": "Closed"}
+            raise
+
+    def _play_club(
+        self,
+        client: Any,
+        account: dict[str, Any],
+        cfg: dict[str, Any],
+        humanize: bool,
+        *,
+        on_refresh: Callable[[Any], Any] | None = None,
     ) -> dict[str, Any]:
         data = unwrap_data(account)
         circle_data = data.get("circle_data") if isinstance(data.get("circle_data"), dict) else {}
@@ -660,52 +970,77 @@ class DailyChoreRunner:
         room = unwrap_data(client.circle_room_enter())
         donated_today = _as_int(room.get("daily_donated_count"))
         self._record("club", "Entered club room", f"Donations today: {donated_today}", ms)
-        actions = []
-        received_any = False
-        self._human_wait(client, "circle_item_request/receive", humanize)
-        try:
-            received = unwrap_data(client.circle_receive_donations())
-            if received.get("circle_item_donate_array"):
-                received_any = True
-                actions.append("Collected shoes")
-        except Exception as exc:
-            if getattr(exc, "code", None) not in (5022, 5026):
-                raise
-
-        synced_stock = False
-        if received_any and callable(getattr(client, "login", None)):
-            self._human_wait(client, "load/index", humanize)
-            fresh_acc = unwrap_data(client.login(read_info=False))
-            if fresh_acc:
-                account = fresh_acc
-                synced_stock = True
 
         my_id = _as_int((data.get("user_info") or {}).get("viewer_id") or getattr(client, "viewer_id", 0))
         if not my_id:
             return {"ok": False, "summary": "Missing club member ID"}
-        given = set()
-        totals = {}
+        given: set[int] = set()
+        totals: dict[int, int] = {}
         for donation in room.get("circle_item_donate_array") or []:
+            if not isinstance(donation, dict):
+                continue
             rid = _as_int(donation.get("request_id"))
             totals[rid] = totals.get(rid, 0) + _as_int(donation.get("item_num"))
             if _as_int(donation.get("viewer_id")) == my_id:
                 given.add(rid)
 
+        requests = [row for row in (room.get("circle_item_request_array") or []) if isinstance(row, dict)]
+        now_utc = _server_utc_str(client)
+        own_rows = [
+            row for row in requests
+            if _as_int(row.get("viewer_id")) == my_id and not _as_int(row.get("received"))
+        ]
+        own_is_end = any(
+            (not str(row.get("end_time") or ""))
+            or str(row.get("end_time")) <= now_utc
+            or totals.get(_as_int(row.get("request_id") or row.get("id")), 0) >= 10
+            for row in own_rows
+        )
+        own_request = any(
+            (not str(row.get("end_time") or "")) or str(row.get("end_time")) > now_utc
+            for row in own_rows
+        )
+
+        actions: list[str] = []
+        received_any = False
+        receive_res: dict[str, Any] = {}
+        if own_rows and own_is_end:
+            self._human_wait(client, "circle_item_request/receive", humanize)
+            try:
+                receive_res = unwrap_data(client.circle_receive_donations())
+                own_request = False
+                if receive_res.get("circle_item_donate_array"):
+                    received_any = True
+                    actions.append("Collected shoes")
+            except Exception as exc:
+                code = getattr(exc, "code", None)
+                if code not in (5022, 5026):
+                    raise
+                if code == 5026:
+                    own_request = False
+
+        synced_stock = False
+        if received_any:
+            self._human_wait(client, "load/index", humanize)
+            loaded = read_current_account(client)
+            if callable(on_refresh):
+                on_refresh(loaded)
+            fresh_acc = unwrap_data(loaded)
+            if fresh_acc:
+                account = fresh_acc
+                synced_stock = True
+
         stock = {iid: _item_amount(client, account, iid) for iid in SHOE_NAMES}
         if synced_stock:
             _sync_shoes_from_account(client, account, stock)
         sent = 0
-        requests = room.get("circle_item_request_array") or []
-        now = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
-        own_request = any(_as_int(row.get("viewer_id")) == my_id and not _as_int(row.get("received"))
-                          and (not row.get("end_time") or str(row["end_time"]) > now) for row in requests)
         rejected = False
         donate_streak = 0
         for row in requests:
             if _as_int(row.get("received")):
                 continue
             end = str(row.get("end_time") or "")
-            if end and end <= time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()):
+            if end and end <= _server_utc_str(client):
                 continue
             if _as_int(row.get("viewer_id")) == my_id:
                 continue
@@ -718,18 +1053,22 @@ class DailyChoreRunner:
                 continue
             self._human_wait(client, "circle_item_request/donate", humanize, streak=donate_streak)
             donate_streak += 1
+            verify_208 = False
             try:
                 reply = unwrap_data(client.circle_donate(rid, count, stock[iid]))
             except Exception as exc:
                 code = getattr(exc, "code", None)
-                if code in (5020, 5021, 5026):
+                if code in (500, 5020, 5021, 5026):
                     continue
-                if code == 501:
+                if code in (213, 501):
                     retried = False
                     if not synced_stock and callable(getattr(client, "login", None)):
                         old_own = stock[iid]
                         self._human_wait(client, "load/index", humanize)
-                        fresh_acc = unwrap_data(client.login(read_info=False))
+                        loaded = read_current_account(client)
+                        if callable(on_refresh):
+                            on_refresh(loaded)
+                        fresh_acc = unwrap_data(loaded)
                         synced_stock = True
                         if fresh_acc:
                             account = fresh_acc
@@ -744,32 +1083,40 @@ class DailyChoreRunner:
                                     reply = unwrap_data(client.circle_donate(rid, count, new_own))
                                     retried = True
                                 except Exception as retry_exc:
-                                    if getattr(retry_exc, "code", None) in (5020, 5021, 5026):
+                                    retry_code = getattr(retry_exc, "code", None)
+                                    if retry_code in (500, 5020, 5021, 5026):
                                         continue
-                                    if getattr(retry_exc, "code", None) != 501:
+                                    if retry_code == 208:
+                                        verify_208 = True
+                                    elif retry_code not in (213, 501):
                                         raise
-                    if not retried:
-                        actions.append("Donation rejected (501)")
+                    if not retried and not verify_208:
+                        actions.append(f"Donation rejected ({code})")
                         rejected = True
                         break
-                elif code != 208:
-                    raise
+                elif code == 208:
+                    verify_208 = True
                 else:
-                    self._human_wait(client, "circle/room_enter", humanize)
-                    reply = unwrap_data(client.circle_room_enter())
-                    count = sum(_as_int(d.get("item_num")) for d in reply.get("circle_item_donate_array") or []
-                                if _as_int(d.get("viewer_id")) == my_id and _as_int(d.get("request_id")) == rid)
-                    donated_today = max(donated_today + int(count > 0), _as_int(reply.get("daily_donated_count")))
-                    if not count:
-                        actions.append("Donation unconfirmed (208)")
-                        break
-                    sent += count
-                    stock[iid] = max(0, stock[iid] - count)
-                    imap = getattr(client, "item_map", None)
-                    if isinstance(imap, dict):
-                        imap[iid] = stock[iid]
-                    given.add(rid)
-                    continue
+                    raise
+            if verify_208:
+                self._human_wait(client, "circle/room_enter", humanize)
+                reply = unwrap_data(client.circle_room_enter())
+                count = sum(
+                    _as_int(d.get("item_num")) for d in reply.get("circle_item_donate_array") or []
+                    if isinstance(d, dict) and _as_int(d.get("viewer_id")) == my_id and _as_int(d.get("request_id")) == rid
+                )
+                donated_today = max(donated_today + int(count > 0), _as_int(reply.get("daily_donated_count")))
+                if not count:
+                    rejected = True
+                    actions.append("Donation unconfirmed (208)")
+                    break
+                sent += count
+                stock[iid] = max(0, stock[iid] - count)
+                imap = getattr(client, "item_map", None)
+                if isinstance(imap, dict):
+                    imap[iid] = stock[iid]
+                given.add(rid)
+                continue
             given.add(rid)
             stock[iid] = max(0, stock[iid] - count)
             imap = getattr(client, "item_map", None)
@@ -780,8 +1127,8 @@ class DailyChoreRunner:
 
         actions.append(f"Donated {sent} · {donated_today}/10 today")
         shoe = _as_int(cfg.get("club_shoe_id"), 1)
-        cooldown = str(circle_user.get("item_request_end_time") or room.get("item_request_end_time") or "")
-        if not own_request and cooldown <= time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()) and shoe in SHOE_NAMES:
+        cooldown = _extract_circle_cooldown(my_id, receive_res, room, unwrap_data(account), circle_user)
+        if not own_request and (not cooldown or cooldown <= _server_utc_str(client)) and shoe in SHOE_NAMES:
             self._human_wait(client, "circle_chat/send_item_request", humanize)
             try:
                 client.circle_send_item_request(shoe)
@@ -798,31 +1145,117 @@ class DailyChoreRunner:
         account: dict[str, Any],
         cfg: dict[str, Any],
         humanize: bool,
+        progress: _TrialProgress | None = None,
     ) -> dict[str, Any]:
+        progress = progress or _TrialProgress()
         try:
-            return self._play_trials(client, account, cfg, humanize)
+            return self._play_trials(client, account, cfg, humanize, progress)
         except Exception as exc:
             if getattr(exc, "code", None) in (919, 2800):
-                return {"ok": True, "skipped": True, "summary": "Team Trials closed"}
+                if progress.played:
+                    return progress.result()
+                return {"ok": True, "skipped": True, "summary": "Closed"}
             raise
 
-    def _play_trials(self, client, account, cfg, humanize):
+    def _finish_trial_rounds(
+        self,
+        client: Any,
+        start_res: dict[str, Any],
+        humanize: bool,
+        progress: _TrialProgress,
+        match_scale: float,
+    ) -> dict[str, Any]:
+        played = progress.played
+        rounds = start_res.get("race_result_array") if isinstance(start_res.get("race_result_array"), list) else []
+        checked = max(0, _as_int(start_res.get("last_checked_round")))
+        round_ids = sorted({
+            (_as_int(row.get("round"), 0) or pos)
+            for pos, row in enumerate(rounds, 1) if isinstance(row, dict)
+        })
+        for r_num in round_ids:
+            if not checked < r_num <= 5:
+                continue
+            self._match = f"Match {played + 1} · Round {r_num}"
+            ms = self._human_wait(client, "team_stadium/replay_check", humanize, streak=r_num - 1, scale=match_scale)
+            reply = unwrap_data(client.team_stadium_replay_check(r_num))
+            checked = max(r_num, _as_int(reply.get("last_checked_round")))
+            self._record("team_stadium", f"Settled round {r_num}", "", ms)
+
+        ms = self._human_wait(client, "team_stadium/all_race_end", humanize, scale=match_scale)
+        end_res = unwrap_data(client.team_stadium_all_race_end())
+        progress.settle(end_res)
+        score = _as_int(((end_res.get("total_score_info") or {}).get("final_total_score")), 0)
+        self._record("team_stadium", f"Finished match {progress.played}", f"score {score}", ms)
+        return end_res
+
+    def _play_trials(self, client, account, cfg, humanize, progress):
         self._human_wait(client, "team_stadium/index", humanize)
         index = unwrap_data(client.team_stadium_index())
-        if _as_int(index.get("term_state"), 1) != 1:
+        term_state = _as_int(index.get("term_state"), 1)
+        race_status = _as_int(index.get("race_status"))
+        if term_state != 1:
+            if term_state == 2 and race_status == 2:
+                ms = self._human_wait(client, "team_stadium/all_race_end", humanize)
+                settled = unwrap_data(client.team_stadium_all_race_end())
+                was_pending = progress.pending
+                progress.settle(settled)
+                if not was_pending:
+                    self._record("team_stadium", "Settled pending match", "", ms)
+                if progress.played:
+                    return progress.result()
+                return {"ok": True, "skipped": True, "matches": 0, "summary": "Settled pending match · Weekly tally"}
+            if progress.played:
+                return progress.result()
             return {"ok": True, "skipped": True, "matches": 0, "summary": "Weekly tally · skipped"}
-        if _as_int(index.get("race_status")) == 2:
-            self._human_wait(client, "team_stadium/all_race_end", humanize)
-            client.team_stadium_all_race_end()
-        rp_info = index.get("rp_info") or unwrap_data(account).get("rp_info") or {}
-        rp = _as_int(rp_info.get("current_rp"))
-        if rp <= 0:
-            return {"ok": True, "matches": 0, "summary": "No RP left"}
+
+        def balance(*sources):
+            for source in sources:
+                info = source.get("rp_info")
+                if isinstance(info, dict):
+                    value = _as_int(info.get("current_rp"), -1)
+                    if value >= 0:
+                        return value
+            self._human_wait(client, "load/index", humanize)
+            fresh = read_current_account(client)
+            info = unwrap_data(fresh).get("rp_info")
+            value = _as_int(info.get("current_rp"), -1) if isinstance(info, dict) else -1
+            if value < 0:
+                raise ValueError("Could not verify remaining RP")
+            if value == 0:
+                progress.snapshot = fresh
+            return value
+
+        pre_settled = False
+        if race_status == 2:
+            ms = self._human_wait(client, "team_stadium/all_race_end", humanize)
+            settled = unwrap_data(client.team_stadium_all_race_end())
+            was_pending = progress.pending
+            progress.settle(settled)
+            if not was_pending:
+                pre_settled = True
+                self._record("team_stadium", "Settled pending match", "", ms)
+            rp = balance(settled)
+        elif race_status == 1:
+            ms = self._human_wait(client, "team_stadium/decide_frame_order", humanize)
+            client.team_stadium_decide_frame_order(_EMPTY_TEAM_STADIUM_OPPONENT, 0)
+            self._record("team_stadium", "Recovered pending frame order", "", ms)
+            ms = self._human_wait(client, "team_stadium/start", humanize)
+            start_res = unwrap_data(client.team_stadium_start([]))
+            progress.pending = True
+            rounds = start_res.get("race_result_array") if isinstance(start_res.get("race_result_array"), list) else []
+            r_word = "round" if len(rounds) == 1 else "rounds"
+            self._record("team_stadium", "Started recovered match", f"{len(rounds)} {r_word}", ms)
+            end_res = self._finish_trial_rounds(client, start_res, humanize, progress, 1.0)
+            rp = balance(end_res, start_res)
+        else:
+            rp = balance(index, unwrap_data(account))
+        if rp <= 0 and not progress.played:
+            return {"ok": True, "matches": 0, "summary": "Settled pending match" if pre_settled else "No RP left"}
 
         strength = _as_int(cfg.get("tt_opponent_strength"), 2)
-        played = wins = 0
         while rp > 0:
             self._check_stop()
+            played = progress.played
             self._match = f"Match {played + 1} · {rp} RP left"
             match_scale = 0.90 if played > 0 else 1.0
             ms = self._human_wait(client, "team_stadium/opponent_list", humanize, streak=played, scale=match_scale)
@@ -842,30 +1275,14 @@ class DailyChoreRunner:
 
             ms = self._human_wait(client, "team_stadium/start", humanize, streak=played, scale=match_scale)
             start_res = unwrap_data(client.team_stadium_start([]))
+            progress.pending = True
             rounds = start_res.get("race_result_array") if isinstance(start_res.get("race_result_array"), list) else []
             r_word = "round" if len(rounds) == 1 else "rounds"
             self._record("team_stadium", "Started Team Trials match", f"{len(rounds)} {r_word}", ms)
 
-            round_total = max(1, len(rounds)) if rounds else 5
-            for r_num in range(1, round_total + 1):
-                self._match = f"Match {played + 1} · Round {r_num}/{round_total}"
-                ms = self._human_wait(client, "team_stadium/replay_check", humanize, streak=r_num - 1, scale=match_scale)
-                client.team_stadium_replay_check(r_num)
-                self._record("team_stadium", f"Settled round {r_num}/{round_total}", "", ms)
-
-            ms = self._human_wait(client, "team_stadium/all_race_end", humanize, scale=match_scale)
-            end_res = unwrap_data(client.team_stadium_all_race_end())
-            win_type = _as_int(end_res.get("final_win_type"), 0)
-            score = _as_int(((end_res.get("total_score_info") or {}).get("final_total_score")), 0)
-            if win_type == 1:
-                wins += 1
-            played += 1
-            remaining = end_res.get("rp_info") or start_res.get("rp_info") or {}
-            rp = min(rp - 1, _as_int(remaining.get("current_rp"), rp - 1))
-            self._record("team_stadium", f"Finished match {played}", f"score {score}", ms)
+            end_res = self._finish_trial_rounds(client, start_res, humanize, progress, match_scale)
+            rp = min(rp - 1, balance(end_res, start_res)) if rp > 1 else 0
             if rp > 0:
                 self._browse_pause(client, humanize, 1.5, 4.0)
 
-        mt_word = "match" if played == 1 else "matches"
-        w_word = "win" if wins == 1 else "wins"
-        return {"ok": True, "matches": played, "wins": wins, "summary": f"Played {played} {mt_word} ({wins} {w_word})"}
+        return progress.result()

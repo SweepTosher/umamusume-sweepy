@@ -4,15 +4,18 @@ import base64
 import functools
 import hashlib
 import json
+import math
 import os
 import random
 import re
 import struct
+import threading
 import time
 import urllib.request
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
@@ -55,6 +58,8 @@ APP_LOOKUP_MAX_BYTES = 64 * 1024
 DEFAULT_APP_VER = "1.36.0"
 DEFAULT_UNITY_VER = "2022.3.62f2"
 PRE_DOWNLOAD_RESOURCE_VERSION_ENDPOINT = "tool/get_pre_download_resource_version"
+MAX_RETRY_AFTER_SECONDS = 3600.0
+_REAL_TIME_SLEEP = time.sleep
 
 _APP_VERSION_RE = re.compile(r"\A[0-9]+(?:\.[0-9]+)+\Z")
 _RESOURCE_VERSION_RE = re.compile(r"\A[0-9]{1,32}\Z")
@@ -84,6 +89,8 @@ READ_ONLY_RETRY_ENDPOINTS = frozenset(
         "single_mode_venus/load",
         "single_mode_live/get_choice_reward",
         "single_mode/get_choice_reward",
+        "single_mode_team/get_choice_reward",
+        "single_mode_free/get_choice_reward",
         "single_mode_venus/get_choice_reward",
         "single_mode_venus/spirit_history",
         "pre_single_mode/index",
@@ -100,23 +107,53 @@ READ_ONLY_RETRY_ENDPOINTS = frozenset(
     }
 )
 
-GLOBAL_208_RETRY_ENDPOINTS = frozenset(
+GLOBAL_208_RETRY_ENDPOINTS = frozenset()
+
+AUTH_TICKET_REFRESH_ENDPOINTS = frozenset(
     {
-        "single_mode_live/master_square",
-        "single_mode_free/master_square",
+        "tool/start_session",
+        "account/get_by_social_account",
+        "tool/pre_signup",
+        "tool/signup",
+        "load/index",
     }
 )
+
+FEATURE_MAINTENANCE_RESULT_CODES = frozenset(range(900, 968))
 
 TERMINAL_RESULT_CODES = frozenset(
     {
         101,
         104,
         203,
+        206,
+        209,
+        210,
+        211,
         212,
         215,
+        216,
+        338,
+        703,
+        704,
+        705,
+        706,
+        708,
+        709,
         917,
+        1203,
+        1204,
+        1205,
+        1206,
+        1207,
+        2004,
         2505,
         2512,
+        7001,
+        8001,
+        90001,
+        90002,
+        99999,
     }
 )
 
@@ -136,6 +173,8 @@ SAFE_102_READ_ONLY_ENDPOINTS = frozenset(
         "single_mode_venus/load",
         "single_mode_live/get_choice_reward",
         "single_mode/get_choice_reward",
+        "single_mode_team/get_choice_reward",
+        "single_mode_free/get_choice_reward",
         "single_mode_venus/get_choice_reward",
         "single_mode_venus/spirit_history",
         "pre_single_mode/index",
@@ -158,15 +197,13 @@ STATE_CHANGING_OPERATIONS = frozenset(
         "gain_skills",
         "factor_select",
         "finish",
-        "end",
-        "check_progress_log",
         "race_entry",
         "change_running_style",
         "race_start",
         "race_end",
         "race_out",
         "continue",
-        "reserve_race",
+        "multi_race_reserve",
         "reserve_square",
         "master_square",
         "live_start",
@@ -218,47 +255,71 @@ RECOVERY_POLICIES: dict[int, RecoveryPolicy] = {
     104: RecoveryPolicy(recovery="abort"),
     105: RecoveryPolicy(retry_read_only=True, recovery="reconcile", max_retries=2),
     106: RecoveryPolicy(retry_read_only=True, recovery="reconcile", max_retries=2),
-    200: RecoveryPolicy(retry_read_only=True, recovery="reconcile", max_retries=2),
+    200: RecoveryPolicy(recovery="reconcile"),
     201: RecoveryPolicy(recovery="rebootstrap_and_reconcile"),
     202: RecoveryPolicy(recovery="rebootstrap_and_reconcile"),
     203: RecoveryPolicy(recovery="abort"),
-    205: RecoveryPolicy(
-        retry_read_only=True,
-        recovery="reconcile",
-        max_retries=3,
-    ),
+    204: RecoveryPolicy(recovery="abort"),
+    205: RecoveryPolicy(recovery="reconcile", max_retries=0),
+    206: RecoveryPolicy(recovery="abort"),
+    207: RecoveryPolicy(recovery="abort"),
     208: RecoveryPolicy(
         retry_read_only=True,
-        retry_endpoints=GLOBAL_208_RETRY_ENDPOINTS,
         recovery="reconcile",
-        max_retries=6,
+        max_retries=2,
     ),
+    209: RecoveryPolicy(recovery="abort"),
+    210: RecoveryPolicy(recovery="abort"),
+    211: RecoveryPolicy(recovery="abort"),
     212: RecoveryPolicy(recovery="abort"),
+    213: RecoveryPolicy(recovery="reconcile"),
+    214: RecoveryPolicy(recovery="abort"),
     215: RecoveryPolicy(recovery="abort"),
+    216: RecoveryPolicy(recovery="abort"),
     217: RecoveryPolicy(recovery="rebootstrap_and_reconcile"),
+    338: RecoveryPolicy(recovery="abort"),
     394: RecoveryPolicy(
         retry_read_only=True,
         ticket_refresh=True,
         recovery="refresh_ticket_and_reconcile",
         max_retries=1,
     ),
-    501: RecoveryPolicy(
-        retry_read_only=True,
-        ticket_refresh=True,
-        recovery="refresh_ticket_and_reconcile",
-        max_retries=1,
-    ),
-    709: RecoveryPolicy(recovery="replace_identity_and_rebootstrap"),
+    500: RecoveryPolicy(recovery="abort"),
+    501: RecoveryPolicy(recovery="reconcile"),
+    703: RecoveryPolicy(recovery="abort"),
+    704: RecoveryPolicy(recovery="abort"),
+    705: RecoveryPolicy(recovery="abort"),
+    706: RecoveryPolicy(recovery="abort"),
+    708: RecoveryPolicy(recovery="abort"),
+    709: RecoveryPolicy(recovery="abort"),
     917: RecoveryPolicy(recovery="abort"),
+    918: RecoveryPolicy(recovery="abort"),
+    919: RecoveryPolicy(recovery="abort"),
+    920: RecoveryPolicy(recovery="abort"),
+    958: RecoveryPolicy(recovery="abort"),
+    1203: RecoveryPolicy(recovery="abort"),
+    1204: RecoveryPolicy(recovery="abort"),
+    1205: RecoveryPolicy(recovery="abort"),
+    1206: RecoveryPolicy(recovery="abort"),
+    1207: RecoveryPolicy(recovery="abort"),
     1503: RecoveryPolicy(recovery="rebootstrap_and_reconcile"),
     2000: RecoveryPolicy(retry_read_only=True, recovery="reconcile", max_retries=2),
     2001: RecoveryPolicy(retry_read_only=True, recovery="reconcile", max_retries=2),
     2002: RecoveryPolicy(retry_read_only=True, recovery="reconcile", max_retries=2),
     2003: RecoveryPolicy(retry_read_only=True, recovery="reconcile", max_retries=2),
+    2004: RecoveryPolicy(recovery="abort"),
+    2101: RecoveryPolicy(recovery="reconcile"),
     2501: RecoveryPolicy(recovery="reconcile"),
     2502: RecoveryPolicy(recovery="reconcile"),
     2505: RecoveryPolicy(recovery="abort"),
     2512: RecoveryPolicy(recovery="abort"),
+    2800: RecoveryPolicy(recovery="reconcile"),
+    2801: RecoveryPolicy(recovery="reconcile"),
+    7001: RecoveryPolicy(recovery="abort"),
+    8001: RecoveryPolicy(recovery="abort"),
+    90001: RecoveryPolicy(recovery="abort"),
+    90002: RecoveryPolicy(recovery="abort"),
+    99999: RecoveryPolicy(recovery="abort"),
 }
 
 
@@ -498,6 +559,7 @@ def lookup_apple_app_version(*, force_refresh: bool = False, proxy: str | None =
     if ok:
         _LAST_VERIFIED_APP_VERSION = ver
         return True, ver
+    _cached_apple_lookup.cache_clear()
     if _LAST_VERIFIED_APP_VERSION is not None:
         return True, _LAST_VERIFIED_APP_VERSION
     return False, DEFAULT_APP_VER
@@ -661,6 +723,14 @@ def _build_proxies(proxy: str | None = None, proxies: Mapping[str, str] | None =
     return {}
 
 
+def _serialized(method):
+    @functools.wraps(method)
+    def run(self, *args, **kwargs):
+        with self._call_lock:
+            return method(self, *args, **kwargs)
+    return run
+
+
 class UmaClient:
     def __init__(
         self,
@@ -751,7 +821,22 @@ class UmaClient:
         self.current_scenario_id: int | None = None
         self.api_prefix: str | None = None
         self._last_raw_call_ts: float = 0.0
+        self._last_response_ts: float = 0.0
+        self._server_time_sec: float = 0.0
+        self._server_time_mono: float = 0.0
+        self._consecutive_login_failures: int = 0
+        self._consecutive_login_rc_failures: int = 0
+        self._last_login_failure_ts: float = 0.0
+        self._in_login: bool = False
+        self._call_lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._close_event = threading.Event()
+        self._session_in_use = False
+        self._retry_not_before = 0.0
         self.on_api_log = None
+        self.on_device_state_updated = None
+        self.device_state: dict[str, Any] | None = None
+        self._device_state_path: Path | None = None
 
         self.session = self._new_http_session()
         self._session_closed = False
@@ -780,13 +865,91 @@ class UmaClient:
         return sess
 
     def close(self) -> None:
-        provider = self._steam_ticket_provider
-        self._steam_ticket_provider = None
+        with self._state_lock:
+            self._session_closed = True
+            self._close_event.set()
+            provider = self._steam_ticket_provider
+            self._steam_ticket_provider = None
+            sess = None
+            if not self._session_in_use and self.session is not None:
+                sess = self.session
+                self.session = None
         if provider is not None:
             provider.close()
-        if not self._session_closed:
-            self._session_closed = True
-            self.session.close()
+        if sess is not None:
+            sess.close()
+
+    def retry_after_seconds(self) -> float:
+        remaining = self._retry_not_before - time.monotonic()
+        return remaining if remaining > 0.0 else 0.0
+
+    def server_time_now(self) -> float:
+        base = self._server_time_sec
+        mono = self._server_time_mono
+        if base > 0.0 and mono > 0.0:
+            elapsed = max(0.0, time.monotonic() - mono)
+            return base + elapsed
+        return time.time()
+
+    def _update_server_time(self, dh: Mapping[str, Any]) -> None:
+        raw = dh.get("servertime")
+        if raw is None or isinstance(raw, bool):
+            return
+        try:
+            ts = float(raw)
+        except (TypeError, ValueError):
+            return
+        if math.isfinite(ts) and ts > 0.0:
+            self._server_time_sec = ts
+            self._server_time_mono = time.monotonic()
+
+    def _sync_device_state_fields(self) -> None:
+        cur = self.device_state
+        if not isinstance(cur, dict):
+            return
+        updated = dict(cur)
+        changed = False
+        if self.viewer_id > 0 and str(self.viewer_id) != str(updated.get("viewer_id") or ""):
+            updated["viewer_id"] = str(self.viewer_id)
+            changed = True
+        if self.auth_key_hex and self.auth_key_hex != str(updated.get("auth_key") or ""):
+            updated["auth_key"] = self.auth_key_hex
+            changed = True
+        if self.res_ver and self.res_ver != str(updated.get("resource_version") or ""):
+            updated["resource_version"] = self.res_ver
+            changed = True
+        if not changed:
+            return
+        self.device_state = updated
+        if self._device_state_path is not None:
+            try:
+                write_device_state(
+                    self._device_state_path,
+                    udid=updated["udid"],
+                    device_id=updated["device_id"],
+                    viewer_id=updated["viewer_id"],
+                    auth_key=updated["auth_key"],
+                    steam_id_hash=updated["steam_id_hash"],
+                    resource_version=updated["resource_version"],
+                )
+            except (OSError, ValueError, KeyError, HeadlessAuthError):
+                return
+        cb = self.on_device_state_updated
+        if callable(cb):
+            cb(dict(updated))
+
+    def _sleep_interruptible(self, wait_s: float) -> None:
+        if wait_s <= 0.0:
+            return
+        if time.sleep is not _REAL_TIME_SLEEP:
+            if self._session_closed:
+                raise StateRecoveryError("UMA client closed", recovery="abort")
+            time.sleep(wait_s)
+            if self._session_closed:
+                raise StateRecoveryError("UMA client closed", recovery="abort")
+            return
+        if self._close_event.wait(wait_s) or self._session_closed:
+            raise StateRecoveryError("UMA client closed", recovery="abort")
 
     def __enter__(self) -> UmaClient:
         return self
@@ -821,6 +984,8 @@ class UmaClient:
         return bytes.fromhex(self.auth_key_hex)
 
     def _current_steam_credentials(self) -> tuple[str, str]:
+        if self._session_closed:
+            raise StateRecoveryError("UMA client closed", recovery="abort")
         provider = self._steam_ticket_provider
         if provider is None:
             return self.steam_id, self.steam_ticket
@@ -835,9 +1000,10 @@ class UmaClient:
         try:
             self.steam_ticket = provider.refresh()
         except SteamTicketError as exc:
+            closed_err = self._session_closed or "closed" in str(exc).lower()
             raise StateRecoveryError(
                 f"Steam ticket lease recovery failed: {exc}",
-                recovery="refresh_ticket_and_reconcile",
+                recovery="abort" if closed_err else "refresh_ticket_and_reconcile",
             ) from exc
         return self.steam_id, self.steam_ticket
 
@@ -856,7 +1022,12 @@ class UmaClient:
             locale=self.locale,
         )
 
-    def refresh_cached_account_state(self, data: Mapping[str, Any] | None) -> None:
+    def refresh_cached_account_state(
+        self,
+        data: Mapping[str, Any] | None,
+        *,
+        replace_items: bool = False,
+    ) -> None:
         if not isinstance(data, Mapping):
             return
         self.cached_load_data.update(data)
@@ -866,6 +1037,16 @@ class UmaClient:
         coin = data.get("coin_info")
         if isinstance(coin, dict):
             self.coin_info = dict(coin)
+        if replace_items and isinstance(data.get("item_list"), list):
+            next_items: dict[int, int] = {}
+            for entry in data["item_list"]:
+                if isinstance(entry, Mapping):
+                    iid = entry.get("item_id")
+                    num = entry.get("number")
+                    if iid is not None and num is not None:
+                        next_items[int(iid)] = int(num)
+            self.item_map.clear()
+            self.item_map.update(next_items)
         for key in (
             "user_item",
             "user_item_array",
@@ -874,6 +1055,8 @@ class UmaClient:
             "update_item_array",
             "current_item_data_array",
         ):
+            if replace_items and key == "item_list" and isinstance(data.get("item_list"), list):
+                continue
             items = data.get(key)
             if isinstance(items, Mapping):
                 iid = items.get("item_id")
@@ -952,7 +1135,12 @@ class UmaClient:
             elapsed = time.monotonic() - self._last_raw_call_ts
             remaining = HARD_CALL_FLOOR_SECONDS - elapsed
             if remaining > 0:
-                time.sleep(remaining)
+                self._sleep_interruptible(remaining)
+        if self._last_raw_call_ts > 0 and self._last_response_ts > 0:
+            resp_elapsed = time.monotonic() - self._last_response_ts
+            resp_remaining = HARD_CALL_FLOOR_SECONDS - resp_elapsed
+            if resp_remaining > 0:
+                self._sleep_interruptible(resp_remaining)
         self._last_raw_call_ts = time.monotonic()
 
     def _refresh_app_version(self, *, hint: str | None = None) -> str:
@@ -979,16 +1167,15 @@ class UmaClient:
 
         raise StateRecoveryError("App-version heal lookup failed")
 
+    @_serialized
     def probe_resource_version(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         saved_sid = self.sid
         saved_viewer = self.viewer_id
         saved_header = self.last_response_header
 
         probe_payload: dict[str, Any] = {
-            "attestation_type": 0,
             "button_info": "",
             "carrier": "",
-            "device_token": None,
             "dmm_onetime_token": None,
             "dmm_viewer_id": None,
             "device": 4,
@@ -999,14 +1186,14 @@ class UmaClient:
             "platform_os_version": self.platform_os,
             "keychain": 0,
             "locale": self.locale,
+            "steam_id": self.steam_id,
+            "steam_session_ticket": self.steam_ticket,
             "viewer_id": 0,
         }
         if isinstance(payload, Mapping):
             for allowed_key in (
-                "attestation_type",
                 "button_info",
                 "carrier",
-                "device_token",
                 "dmm_onetime_token",
                 "dmm_viewer_id",
                 "device",
@@ -1043,6 +1230,7 @@ class UmaClient:
         refreshed = _validated_resource_version(raw_ver) if present else None
         if refreshed is not None:
             self.res_ver = refreshed
+            self._sync_device_state_fields()
         return res
 
     def _refresh_resource_version(
@@ -1054,6 +1242,7 @@ class UmaClient:
         valid_hint = _validated_resource_version(hint)
         if valid_hint is not None and valid_hint != self.res_ver:
             self.res_ver = valid_hint
+            self._sync_device_state_fields()
             return self.res_ver
 
         try:
@@ -1061,6 +1250,7 @@ class UmaClient:
         except Exception as exc:
             if valid_hint is not None:
                 self.res_ver = valid_hint
+                self._sync_device_state_fields()
                 return self.res_ver
             raise StateRecoveryError("Resource-version heal failed") from exc
 
@@ -1069,9 +1259,11 @@ class UmaClient:
         if refreshed is None:
             if valid_hint is not None:
                 self.res_ver = valid_hint
+                self._sync_device_state_fields()
                 return self.res_ver
             raise StateRecoveryError("Resource-version heal: no valid version")
         self.res_ver = refreshed
+        self._sync_device_state_fields()
         return self.res_ver
 
     def _emit_log(self, direction: str, ep: str, data: Any, req_id: str) -> None:
@@ -1092,7 +1284,7 @@ class UmaClient:
             base = min(14.0, 1.6 * (1.65 ** min(max(0, int(attempt)), 4)))
             wait_s = float(timing.sample_retry_delay(base * 0.78, base * 1.32))
             if retry_after is not None:
-                wait_s = max(wait_s, min(28.0, float(retry_after)))
+                wait_s = max(wait_s, retry_after)
         else:
             idx = max(0, int(attempt))
             if kind == "cooltime":
@@ -1104,9 +1296,9 @@ class UmaClient:
             else:
                 wait_s = min(16.0, 2.1 * (1.65 ** min(idx, 4)))
             if retry_after is not None:
-                wait_s = max(wait_s, min(28.0, float(retry_after)))
+                wait_s = max(wait_s, retry_after)
         if wait_s > 0.0:
-            time.sleep(wait_s)
+            self._sleep_interruptible(wait_s)
         return wait_s
 
     @staticmethod
@@ -1126,17 +1318,34 @@ class UmaClient:
             return None
         try:
             val = float(str(raw).strip())
-            return val if val > 0.0 else None
-        except (TypeError, ValueError):
+        except ValueError:
+            try:
+                dt = parsedate_to_datetime(str(raw))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                val = dt.timestamp() - time.time()
+            except (TypeError, ValueError, OverflowError, OSError):
+                return None
+        if not math.isfinite(val) or val <= 0:
             return None
+        return min(val, MAX_RETRY_AFTER_SECONDS)
 
+    def _check_cooldown(self, ep: str) -> None:
+        remaining = self._retry_not_before - time.monotonic()
+        if remaining > 0:
+            raise StateRecoveryError(
+                f"Game server busy. Try again in {math.ceil(remaining)}s.",
+                code=429, endpoint=ep, recovery="abort",
+            )
+
+    @_serialized
     def call(
         self,
         ep: str,
         args: Mapping[str, Any] | None = None,
         *,
-        retry_208: int = 6,
-        retry_205: int = 3,
+        retry_208: int = 2,
+        retry_205: int = 0,
         transport_retries: int | None = None,
         _ticket_refresh_budget: int = 1,
         _payload_override: Mapping[str, Any] | None = None,
@@ -1153,8 +1362,15 @@ class UmaClient:
             if isinstance(transport_retries, bool) or not isinstance(transport_retries, int) or transport_retries < 0:
                 raise ValueError("bad transport_retries")
 
+        if self._session_closed:
+            raise StateRecoveryError("UMA client closed", endpoint=ep, recovery="abort")
+
         api_url = _validated_api_url(ep)
+        self._check_cooldown(ep)
         self._enforce_call_floor()
+
+        if self._session_closed:
+            raise StateRecoveryError("UMA client closed", endpoint=ep, recovery="abort")
 
         req_id = uuid.uuid4().hex[:8]
         if _payload_override is None:
@@ -1206,37 +1422,70 @@ class UmaClient:
         for attempt in range(max_attempts):
             wire_body = pack(self.sid, udid_raw, auth_material, payload, self.udid_str)
             self._emit_log("REQ", ep, {"payload": payload, "attempt": attempt + 1}, req_id)
+            with self._state_lock:
+                if self._session_closed or self.session is None:
+                    raise StateRecoveryError("UMA client closed", endpoint=ep, recovery="abort")
+                active_sess = self.session
+                self._session_in_use = True
             try:
-                resp = self.session.post(
-                    api_url,
-                    data=wire_body,
-                    headers=headers,
-                    timeout=30,
-                    proxies=self.proxies,
-                    allow_redirects=False,
-                    max_redirects=0,
-                )
+                try:
+                    resp = active_sess.post(
+                        api_url,
+                        data=wire_body,
+                        headers=headers,
+                        timeout=30,
+                        proxies=self.proxies,
+                        allow_redirects=False,
+                        max_redirects=0,
+                    )
+                finally:
+                    self._last_response_ts = time.monotonic()
+                    deferred_close = None
+                    with self._state_lock:
+                        self._session_in_use = False
+                        if self._session_closed and self.session is active_sess:
+                            self.session = None
+                            deferred_close = active_sess
+                    if deferred_close is not None:
+                        deferred_close.close()
             except Exception as exc:
                 self._emit_log("ERR", ep, {"error": str(exc), "attempt": attempt + 1}, req_id)
-                if attempt < max_attempts - 1:
-                    self._sleep_error_retry("dialog", attempt)
-                    continue
-                if state_changing:
+                if self._session_closed:
+                    raise StateRecoveryError("UMA client closed", endpoint=ep, recovery="abort") from exc
+                resp = getattr(exc, "response", None)
+                status = getattr(resp, "status_code", None)
+                if status != 429 and (not status or status == 200 or self._parse_retry_after(resp) is None):
+                    if attempt < max_attempts - 1:
+                        self._sleep_error_retry("dialog", attempt)
+                        continue
+                    if state_changing:
+                        raise StateRecoveryError(
+                            f"transport failed on state-changing call {ep}: {exc}",
+                            endpoint=ep,
+                            ambiguous=True,
+                            recovery="reconcile",
+                        ) from exc
                     raise StateRecoveryError(
-                        f"transport failed on state-changing call {ep}: {exc}",
+                        f"Transport error on read-only endpoint {ep}: {exc}",
                         endpoint=ep,
-                        ambiguous=True,
-                        recovery="reconcile",
+                        ambiguous=False,
+                        recovery="retry_read_only",
                     ) from exc
+            retry_after = self._parse_retry_after(resp) if resp.status_code != 200 else None
+            can_retry = resp.status_code in RETRYABLE_HTTP_STATUSES and attempt < max_attempts - 1
+            if resp.status_code == 429 or (retry_after and (not can_retry or retry_after > 28)):
+                wait = retry_after or 30.0
+                self._retry_not_before = time.monotonic() + wait
                 raise StateRecoveryError(
-                    f"Transport error on read-only endpoint {ep}: {exc}",
+                    f"Game server busy. Try again in {math.ceil(wait)}s.",
+                    code=resp.status_code,
                     endpoint=ep,
-                    ambiguous=False,
-                    recovery="retry_read_only",
-                ) from exc
-            if resp.status_code in RETRYABLE_HTTP_STATUSES and attempt < max_attempts - 1:
+                    ambiguous=state_changing and resp.status_code != 429,
+                    recovery="abort",
+                )
+            if can_retry:
                 self._emit_log("ERR", ep, {"http_status": resp.status_code, "attempt": attempt + 1}, req_id)
-                self._sleep_error_retry("dialog", attempt, retry_after=self._parse_retry_after(resp))
+                self._sleep_error_retry("dialog", attempt, retry_after=retry_after)
                 continue
             break
 
@@ -1244,8 +1493,6 @@ class UmaClient:
         if resp.status_code != 200:
             preview = (resp.text or "")[:500]
             app_issue, res_issue = _version_issue(preview)
-            if resp.status_code == 202:
-                app_issue = res_issue = True
             if (app_issue and _app_version_retry_budget > 0) or (
                 res_issue and not _version_probe and _resource_version_retry_budget > 0
             ):
@@ -1275,12 +1522,18 @@ class UmaClient:
                     _viewer_header_override=_viewer_header_override,
                     _skip_common=_skip_common,
                 )
+            non_retryable_4xx = 400 <= resp.status_code < 500 and resp.status_code not in (408, 429)
+            http_recovery = (
+                "abort"
+                if non_retryable_4xx
+                else ("reconcile" if (state_changing or resp.status_code in RETRYABLE_HTTP_STATUSES) else "raise")
+            )
             raise StateRecoveryError(
                 f"HTTP {resp.status_code} on {ep}: {preview}",
                 code=resp.status_code,
                 endpoint=ep,
-                ambiguous=state_changing,
-                recovery="reconcile" if (state_changing or resp.status_code in RETRYABLE_HTTP_STATUSES) else "raise",
+                ambiguous=state_changing and not non_retryable_4xx,
+                recovery=http_recovery,
             )
 
         res, proto_hdr = unpack(resp.text.strip(), self.udid_str, return_header=True)
@@ -1297,8 +1550,11 @@ class UmaClient:
         rc = self._response_code(res)
         dh = res.get("data_headers") if isinstance(res.get("data_headers"), dict) else {}
         data = res.get("data") if isinstance(res.get("data"), dict) else {}
+        clean_ep = str(ep or "").rstrip("/")
 
-        if ep in {PRE_DOWNLOAD_RESOURCE_VERSION_ENDPOINT, "tool/start_session", "load/index"} and rc == 1:
+        self._update_server_time(dh)
+
+        if clean_ep in {PRE_DOWNLOAD_RESOURCE_VERSION_ENDPOINT, "tool/start_session", "load/index"} and rc == 1:
             present, raw_rv = _extract_resource_version_field(res)
             if present:
                 valid_rv = _validated_resource_version(raw_rv)
@@ -1308,9 +1564,10 @@ class UmaClient:
                         endpoint=ep,
                     )
                 self.res_ver = valid_rv
+                self._sync_device_state_fields()
 
         if data:
-            self.refresh_cached_account_state(data)
+            self.refresh_cached_account_state(data, replace_items=(clean_ep == "load/index"))
             chara_info = data.get("chara_info")
             if isinstance(chara_info, Mapping) and chara_info.get("scenario_id") in SCENARIO_API_PREFIXES:
                 self.set_scenario(int(chara_info["scenario_id"]))
@@ -1360,8 +1617,6 @@ class UmaClient:
             )
 
         app_issue, res_issue = _version_issue(res)
-        if rc == 202:
-            app_issue = res_issue = True
         if (app_issue and _app_version_retry_budget > 0) or (
             res_issue and not _version_probe and _resource_version_retry_budget > 0
         ):
@@ -1392,8 +1647,15 @@ class UmaClient:
                 _skip_common=_skip_common,
             )
 
-        if (rc in (394, 501) and _ticket_refresh_budget > 0 and self._steam_ticket_provider is not None
-                and not (rc == 501 and ep == "circle_item_request/donate")):
+        can_ticket_refresh = (
+            _ticket_refresh_budget > 0
+            and self._steam_ticket_provider is not None
+            and (
+                (rc == 394 and (not state_changing or clean_ep in AUTH_TICKET_REFRESH_ENDPOINTS))
+                or (rc == 501 and clean_ep in AUTH_TICKET_REFRESH_ENDPOINTS)
+            )
+        )
+        if can_ticket_refresh:
             try:
                 refreshed_ticket = self._steam_ticket_provider.refresh()
             except Exception as exc:
@@ -1401,7 +1663,7 @@ class UmaClient:
                     f"Steam session ticket refresh failed on {ep}: {exc}",
                     code=rc,
                     endpoint=ep,
-                    recovery="refresh_ticket_and_reconcile",
+                    recovery="abort" if (self._session_closed or "closed" in str(exc).lower()) else "refresh_ticket_and_reconcile",
                 ) from exc
             if not isinstance(refreshed_ticket, str) or not refreshed_ticket:
                 raise StateRecoveryError(
@@ -1443,24 +1705,17 @@ class UmaClient:
             )
 
         if rc == 709:
-            new_vid_str = _extract_viewer_id(res)
-            if new_vid_str is not None:
-                new_vid = int(new_vid_str)
-                if new_vid > 0 and new_vid != self.viewer_id:
-                    self.viewer_id = new_vid
-                    self.regen_sid()
             raise StateRecoveryError(
-                f"Viewer identity mismatch (rc=709) on {ep}",
+                f"Steam account linked to different user data (rc=709) on {ep}",
                 code=709,
                 endpoint=ep,
-                recovery="replace_identity_and_rebootstrap",
+                recovery="abort",
             )
 
         if rc != 1:
             if rc == 205 and self._is_settle_probe(ep, payload):
                 return res
 
-            clean_ep = str(ep or "").rstrip("/")
             if (
                 not state_changing
                 and max_attempts > 1
@@ -1490,7 +1745,7 @@ class UmaClient:
                 )
 
             if rc == 205 and retry_205 > 0 and not state_changing:
-                self._sleep_error_retry("cooltime", max(0, 3 - retry_205))
+                self._sleep_error_retry("cooltime", max(0, 1 - retry_205))
                 return self.call(
                     ep,
                     args,
@@ -1509,12 +1764,14 @@ class UmaClient:
                     _skip_common=_skip_common,
                 )
 
-            if rc == 208 and retry_208 > 0 and (ep in GLOBAL_208_RETRY_ENDPOINTS or not state_changing):
-                self._sleep_error_retry("cooltime", max(0, 6 - retry_208))
+            if rc == 208 and retry_208 > 0 and not state_changing:
+                limit = 2
+                remaining = min(retry_208, limit)
+                self._sleep_error_retry("cooltime", limit - remaining)
                 return self.call(
                     ep,
                     args,
-                    retry_208=retry_208 - 1,
+                    retry_208=remaining - 1,
                     retry_205=retry_205,
                     transport_retries=transport_retries,
                     _ticket_refresh_budget=_ticket_refresh_budget,
@@ -1531,12 +1788,26 @@ class UmaClient:
 
             err_msg = dh.get("error_message") or data.get("error_message") or ""
             policy = RECOVERY_POLICIES.get(rc)
+            if rc == 202 and clean_ep == "tool/start_session":
+                rec = "abort"
+            elif rc == 501 and clean_ep in AUTH_TICKET_REFRESH_ENDPOINTS:
+                rec = "abort"
+            elif policy is not None:
+                rec = policy.recovery
+            elif rc in FEATURE_MAINTENANCE_RESULT_CODES or rc in TERMINAL_RESULT_CODES:
+                rec = "abort"
+            else:
+                rec = "reconcile"
             raise StateRecoveryError(
                 f"UMA API error rc={rc} on {ep}" + (f" ({err_msg})" if err_msg else ""),
                 code=rc,
                 endpoint=ep,
-                recovery=policy.recovery if policy is not None else "reconcile",
+                recovery=rec,
             )
+
+        if not self._in_login and clean_ep != "tool/start_session":
+            self._consecutive_login_failures = 0
+            self._consecutive_login_rc_failures = 0
 
         return res
 
@@ -1549,8 +1820,9 @@ class UmaClient:
                 "add_home_poster_data_array": [],
                 "add_tutorial_guide_data_array": [],
                 "add_released_episode_data_array": [],
-                "add_talk_gallery_data_array": [],
                 "add_home_banner_data_array": [],
+                "add_campaign_walking_data": None,
+                "add_viewed_story_array": [],
             },
         )
 
@@ -1562,50 +1834,124 @@ class UmaClient:
                 return None
             raise
 
-    def login(self, max_retries: int = 3, *, read_info: bool = True) -> dict[str, Any]:
+    @_serialized
+    def refresh_account(self) -> dict[str, Any]:
+        try:
+            return self.call("load/index", {"adid": ""})
+        except StateRecoveryError as exc:
+            if exc.recovery == "abort" or exc.code not in (201, 202, 217, 1503):
+                raise
+            self._sleep_error_retry("day_change" if exc.code == 1503 else "session")
+            return self.login(max_retries=0, read_info=False)
+
+    def _adopt_session_identity(self, res: Mapping[str, Any]) -> None:
+        rotated_auth = _extract_server_auth(self, res)
+        returned_vid = _extract_viewer_id(res)
+        changed = False
+        if rotated_auth is not None and len(rotated_auth) == 48:
+            new_hex = rotated_auth.hex()
+            if new_hex != self.auth_key_hex:
+                self.auth_key_hex = new_hex
+                changed = True
+        if returned_vid is not None:
+            new_vid = int(returned_vid)
+            if new_vid > 0 and new_vid != self.viewer_id:
+                self.viewer_id = new_vid
+                changed = True
+        if changed:
+            self._sync_device_state_fields()
+
+    def _swap_fresh_http_session(self) -> None:
+        fresh_sess = self._new_http_session()
+        old_sess = None
+        with self._state_lock:
+            if self._session_closed:
+                old_sess = fresh_sess
+                fresh_sess = None
+            else:
+                if not self._session_in_use and self.session is not None:
+                    old_sess = self.session
+                self.session = fresh_sess
+        if old_sess is not None:
+            old_sess.close()
+        if fresh_sess is None:
+            raise StateRecoveryError("UMA client closed", endpoint="tool/start_session", recovery="abort")
+
+    @_serialized
+    def login(self, max_retries: int = 0, *, read_info: bool = False) -> dict[str, Any]:
         if not isinstance(read_info, bool):
             raise TypeError("read_info must be a bool")
+        if self._session_closed:
+            raise StateRecoveryError("UMA client closed", endpoint="tool/start_session", recovery="abort")
         if self.viewer_id <= 0 or not self.auth_key_hex:
             raise HeadlessAuthError("Login needs viewer_id and auth_key")
 
-        self.session.close()
-        self.session = self._new_http_session()
-        self._session_closed = False
+        self._check_cooldown("tool/start_session")
+        now = time.monotonic()
+        if self._last_login_failure_ts > 0.0 and (now - self._last_login_failure_ts) > 120.0:
+            self._consecutive_login_failures = 0
+            self._consecutive_login_rc_failures = 0
+        if self._consecutive_login_rc_failures >= 2 or self._consecutive_login_failures >= 3:
+            raise StateRecoveryError(
+                "Repeated login failures; wait before retrying",
+                endpoint="tool/start_session",
+                recovery="abort",
+            )
+        self._swap_fresh_http_session()
 
-        for attempt in range(max_retries + 1):
-            try:
-                self.regen_sid()
-                self.call("tool/start_session", {"attestation_type": 0, "device_token": None})
-                res = self.call("load/index", {"adid": ""})
-                self.refresh_cached_account_state(res.get("data"))
-                if read_info:
-                    self._safe_read_info_after_load()
-                return res
-            except StateRecoveryError as exc:
-                code = exc.code
-                if code in TERMINAL_RESULT_CODES or exc.recovery == "abort":
+        prev_in_login = self._in_login
+        self._in_login = True
+        try:
+            for attempt in range(max_retries + 1):
+                try:
+                    self.regen_sid()
+                    start_res = self.call("tool/start_session", {"attestation_type": 0, "device_token": None})
+                    self._adopt_session_identity(start_res)
+                    res = self.call("load/index", {"adid": ""})
+                    self._adopt_session_identity(res)
+                    self.refresh_cached_account_state(res.get("data"), replace_items=True)
+                    if read_info:
+                        self._safe_read_info_after_load()
+                    self._consecutive_login_failures = 0
+                    self._consecutive_login_rc_failures = 0
+                    self._last_login_failure_ts = 0.0
+                    return res
+                except StateRecoveryError as exc:
+                    code = exc.code
+                    if code in TERMINAL_RESULT_CODES or exc.recovery == "abort":
+                        raise
+                    retryable = code in (201, 202, 217, 1503)
+                    if retryable and attempt < max_retries:
+                        self._sleep_error_retry("day_change" if code == 1503 else "session", attempt)
+                        self._swap_fresh_http_session()
+                        continue
+                    self._consecutive_login_failures += 1
+                    if code is not None and code not in RETRYABLE_HTTP_STATUSES:
+                        self._consecutive_login_rc_failures += 1
+                    self._last_login_failure_ts = time.monotonic()
+                    if self._consecutive_login_rc_failures >= 2 or self._consecutive_login_failures >= 3:
+                        raise StateRecoveryError(
+                            str(exc),
+                            code=exc.code,
+                            endpoint=exc.endpoint,
+                            ambiguous=exc.ambiguous,
+                            recovery="abort",
+                        ) from exc
                     raise
-                retryable = (
-                    code in (100, 102, 103, 105, 106, 200, 201, 202, 208, 217, 709, 1503)
-                    or code in RETRYABLE_HTTP_STATUSES
-                    or code is None
-                )
-                if retryable and attempt < max_retries:
-                    self._sleep_error_retry("day_change" if code == 1503 else "session", attempt)
-                    self.session.close()
-                    self.session = self._new_http_session()
-                    self._session_closed = False
-                    continue
-                raise
-        raise StateRecoveryError("Login retries exhausted", endpoint="load/index")
+            raise StateRecoveryError("Login retries exhausted", endpoint="load/index", recovery="abort")
+        finally:
+            self._in_login = prev_in_login
 
 
 
     def pre_single_mode(self, exclude_viewer_ids: list[int] | None = None) -> dict[str, Any]:
-        payload: dict[str, Any] = {}
-        if exclude_viewer_ids:
-            payload["exclude_viewer_id_array"] = [int(v) for v in exclude_viewer_ids]
-        return self.call("pre_single_mode/index", payload)
+        return self.call("pre_single_mode/index", {})
+
+    def pre_single_mode_reload_friends(self, exclude_viewer_ids: list[int] | None = None) -> dict[str, Any]:
+        return self.call(
+            "pre_single_mode/friend_support_card_reload",
+            {"exclude_viewer_id_array": [int(v) for v in (exclude_viewer_ids or [])]},
+        )
 
     def start_career(
         self,
@@ -1664,7 +2010,10 @@ class UmaClient:
                 },
                 "select_deck_id": int(deck_id),
                 "boost_story_event_id": int(boost_story_event_id),
+                "boost_factor_research_event_id": 0,
                 "is_play_training_challenge": False,
+                "training_challenge_mode": 0,
+                "running_style": int(running_style) if running_style is not None else 0,
             },
             "tp_info": resolved_tp,
             "current_money": int(current_money),
@@ -1672,11 +2021,6 @@ class UmaClient:
             "current_succession_rank_point": int(succession_rank_point),
         }
         if scenario_id == 5:
-            start_chara = start_payload["start_chara"]
-            start_chara["boost_factor_research_event_id"] = 0
-            start_chara["training_challenge_mode"] = 0
-            if running_style is not None:
-                start_chara["running_style"] = int(running_style)
             start_payload["button_info"] = make_race_out_button_info(
                 self.viewer_id, scenario_id, dna=self.timing
             )
@@ -1793,14 +2137,16 @@ class UmaClient:
 
     def reserve_race(
         self,
-        current_turn: int,
+        deck_num: int = 1,
+        deck_name: str = "",
         add_race_array: list[Any] | None = None,
         cancel_race_array: list[Any] | None = None,
     ) -> dict[str, Any]:
         return self.call(
-            self.scenario_endpoint("reserve_race"),
+            self.scenario_endpoint("multi_race_reserve"),
             {
-                "current_turn": int(current_turn),
+                "deck_num": int(deck_num),
+                "deck_name": str(deck_name),
                 "add_race_array": list(add_race_array or []),
                 "cancel_race_array": list(cancel_race_array or []),
             },
@@ -1931,8 +2277,16 @@ class UmaClient:
             {"current_turn": int(current_turn), "continue_type": int(continue_type)},
         )
 
+    @_serialized
     def load_trained_charas(self) -> dict[str, Any]:
-        return self.call("trained_chara/load", {})
+        try:
+            return self.call("trained_chara/load", {})
+        except StateRecoveryError as exc:
+            if exc.recovery == "abort" or exc.code not in (201, 202, 217, 1503):
+                raise
+            self._sleep_error_retry("day_change" if exc.code == 1503 else "session")
+            self.login(max_retries=0, read_info=False)
+            return self.call("trained_chara/load", {})
 
     def present_index(
         self,
@@ -2014,8 +2368,8 @@ class UmaClient:
             {"running_style": int(running_style), "is_short": int(is_short)},
         )
 
-    def daily_race_replay_check(self) -> dict[str, Any]:
-        return self.call("daily_race/replay_check", {})
+    def daily_race_replay_check(self, race_result_array: list[Any] | None = None) -> dict[str, Any]:
+        return self.call("daily_race/replay_check", {"race_result_array": list(race_result_array or [])})
 
     def daily_legend_race_index(self) -> dict[str, Any]:
         return self.call("daily_legend_race/index", {})
@@ -2057,7 +2411,7 @@ class UmaClient:
     ) -> dict[str, Any]:
         return self.call(
             "team_stadium/decide_frame_order",
-            {"opponent_info": dict(opponent_info), "opponent_strength": int(opponent_strength)},
+            {"opponent_info": dict(opponent_info)},
         )
 
     def team_stadium_start(self, item_id_array: list[int] | None = None) -> dict[str, Any]:
@@ -2186,19 +2540,28 @@ def bootstrap_headless_auth(
         raise HeadlessAuthError(f"Steam ticket failed during bootstrap: {exc}") from exc
 
     steam_id_hash = compute_steam_id_hash(steam_id)
+    stable: dict[str, Any] | None = None
     if isinstance(device_state, dict):
-        stable = device_state_record(
-            udid=device_state.get("udid"),
-            device_id=device_state.get("device_id"),
-            viewer_id=device_state.get("viewer_id"),
-            auth_key=device_state.get("auth_key"),
-            steam_id_hash=device_state.get("steam_id_hash"),
-            resource_version=device_state.get("resource_version"),
-        )
-        if stable["steam_id_hash"] != steam_id_hash:
+        raw_res_ver = str(device_state.get("resource_version") or "").strip()
+        try:
+            cand = device_state_record(
+                udid=device_state.get("udid"),
+                device_id=device_state.get("device_id"),
+                viewer_id=device_state.get("viewer_id"),
+                auth_key=device_state.get("auth_key"),
+                steam_id_hash=device_state.get("steam_id_hash"),
+                resource_version=device_state.get("resource_version"),
+            )
+            if cand["steam_id_hash"] == steam_id_hash:
+                stable = dict(cand)
+                stable["resource_version_known"] = bool(raw_res_ver)
+        except (HeadlessAuthError, ValueError, TypeError):
             stable = None
     else:
-        stable = read_device_state(device_state_path, expected_steam_id_hash=steam_id_hash)
+        try:
+            stable = read_device_state(device_state_path, expected_steam_id_hash=steam_id_hash)
+        except (HeadlessAuthError, OSError, ValueError, TypeError):
+            stable = None
     timing = TimingDNA(priv_dir / ".timing_dna")
 
     fresh_identity = stable is None
@@ -2217,7 +2580,10 @@ def bootstrap_headless_auth(
         udid = str(stable["udid"])
         device = runtime_device_fields(udid, str(stable["device_id"]))
         res_ver = str(stable["resource_version"])
-        res_ver_needs_probe = not bool(stable.get("resource_version_known", True))
+        res_ver_needs_probe = (
+            not bool(stable.get("resource_version_known", True))
+            or not str(stable.get("resource_version") or "").strip()
+        )
         stable_viewer = str(stable["viewer_id"])
         stable_auth = bytes.fromhex(str(stable["auth_key"]))
 
@@ -2274,8 +2640,15 @@ def bootstrap_headless_auth(
                     _skip_common=True,
                 )
                 social_viewer = _extract_viewer_id(social_res)
-            except StateRecoveryError:
-                social_viewer = None
+            except StateRecoveryError as exc:
+                if exc.code == 708:
+                    social_viewer = None
+                else:
+                    raise HeadlessAuthError(
+                        f"Social account lookup failed: {exc}",
+                        code=exc.code,
+                        endpoint="account/get_by_social_account",
+                    ) from exc
             if social_viewer:
                 client.sid = make_sid(social_viewer, udid)
                 start_payload = client.common(viewer_override=0)
@@ -2397,10 +2770,17 @@ def bootstrap_headless_auth(
                 client.viewer_id = int(signup_viewer)
                 client.auth_key_hex = signup_auth.hex()
                 client.sid = make_sid(signup_viewer, udid)
-                start_res = client.call(
-                    "tool/start_session",
-                    {"attestation_type": 0, "device_token": None},
-                )
+                try:
+                    start_res = client.call(
+                        "tool/start_session",
+                        {"attestation_type": 0, "device_token": None},
+                    )
+                except StateRecoveryError as exc:
+                    raise HeadlessAuthError(
+                        f"Post-signup start_session failed: {exc}",
+                        code=exc.code,
+                        endpoint="tool/start_session",
+                    ) from exc
                 _require_non_tutorial_start(start_res)
                 rotated = _extract_server_auth(client, start_res)
                 issued_auth = rotated if rotated is not None else signup_auth
@@ -2445,37 +2825,38 @@ def bootstrap_headless_auth(
                 load_res = client.call("load/index", {"adid": ""})
                 break
             except StateRecoveryError as exc:
-                if not rebootstrap_done and exc.code == 709 and not fresh_identity:
-                    rebootstrap_done = True
-                    new_ticket = provider.refresh()
-                    client.steam_ticket = new_ticket
-                    client.regen_sid()
-                    s2 = client.call(
-                        "tool/start_session",
-                        {"attestation_type": 0, "device_token": None},
-                    )
-                    _require_non_tutorial_start(s2)
-                    a2 = _extract_server_auth(client, s2)
-                    if a2 is None or len(a2) != 48 or a2 == issued_auth:
-                        raise HeadlessAuthError(
-                            "709 rebootstrap: no fresh 48-byte auth_key",
-                            code=709,
-                            endpoint="tool/start_session",
-                        ) from exc
-                    v2 = _extract_viewer_id(s2) or str(client.viewer_id)
-                    issued_viewer = v2
-                    issued_auth = a2
-                    client.viewer_id = int(issued_viewer)
-                    client.auth_key_hex = issued_auth.hex()
-                    continue
+                if exc.code == 709:
+                    raise HeadlessAuthError(
+                        f"Steam account linked to different user data (rc=709): {exc}",
+                        code=709,
+                        endpoint="load/index",
+                    ) from exc
                 if not rebootstrap_done and exc.code == 217:
                     rebootstrap_done = True
                     client.regen_sid()
-                    s2 = client.call(
-                        "tool/start_session",
-                        {"attestation_type": 0, "device_token": None},
-                    )
+                    try:
+                        s2 = client.call(
+                            "tool/start_session",
+                            {"attestation_type": 0, "device_token": None},
+                        )
+                    except StateRecoveryError as start_exc:
+                        raise HeadlessAuthError(
+                            f"217 start_session retry failed: {start_exc}",
+                            code=start_exc.code,
+                            endpoint="tool/start_session",
+                        ) from start_exc
+                    _require_non_tutorial_start(s2)
                     a2 = _extract_server_auth(client, s2)
+                    v2 = _extract_viewer_id(s2)
+                    if v2 is not None and v2 != str(issued_viewer):
+                        if a2 is None or len(a2) != 48:
+                            raise HeadlessAuthError(
+                                "viewer_id changed without fresh auth_key",
+                                code=1,
+                                endpoint="tool/start_session",
+                            )
+                        issued_viewer = v2
+                        client.viewer_id = int(issued_viewer)
                     if a2 is not None and len(a2) == 48:
                         issued_auth = a2
                         client.auth_key_hex = issued_auth.hex()
@@ -2505,7 +2886,7 @@ def bootstrap_headless_auth(
 
         client.viewer_id = int(issued_viewer)
         client.auth_key_hex = issued_auth.hex()
-        client.refresh_cached_account_state(load_res.get("data"))
+        client.refresh_cached_account_state(load_res.get("data"), replace_items=True)
 
         record = device_state_record(
             udid=udid,
@@ -2525,6 +2906,9 @@ def bootstrap_headless_auth(
                 steam_id_hash=record["steam_id_hash"],
                 resource_version=record["resource_version"],
             )
+            client._device_state_path = device_state_path
+        else:
+            client._device_state_path = None
         client.device_state = record
         handoff_succeeded = True
         return client, load_res

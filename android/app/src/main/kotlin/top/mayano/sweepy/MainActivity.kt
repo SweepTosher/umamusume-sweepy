@@ -10,6 +10,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
@@ -32,8 +33,6 @@ import top.mayano.sweepy.core.JsonCodec
 class MainActivity : ComponentActivity() {
     private val runtime: SweepyRuntime by lazy { SweepyApplication.runtime(this) }
     private lateinit var webView: WebView
-    private var pendingExportBytes: ByteArray? = null
-    private var pendingExportName: String = "umadump.json"
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -54,7 +53,11 @@ class MainActivity : ComponentActivity() {
             addView(webView)
         }
         ViewCompat.setOnApplyWindowInsetsListener(container) { view, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars()
+                    or WindowInsetsCompat.Type.displayCutout()
+                    or WindowInsetsCompat.Type.ime()
+            )
             view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             WindowInsetsCompat.CONSUMED
         }
@@ -68,14 +71,30 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (::webView.isInitialized) webView.onResume()
-        if (runtime.engine.runner.running) {
-            SweepyForegroundService.syncState(this, active = true)
+        SweepyForegroundService.syncState(this)
+    }
+
+    override fun onPause() {
+        if (::webView.isInitialized) webView.onPause()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        if (::webView.isInitialized) {
+            webView.stopLoading()
+            webView.removeJavascriptInterface("SweepyAndroid")
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.destroy()
         }
+        super.onDestroy()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        if (::webView.isInitialized) webView.saveState(outState)
+        if (::webView.isInitialized) {
+            outState.putString("sweepyServerUrl", runtime.server.url)
+            webView.saveState(outState)
+        }
     }
 
     private fun configureEdgeToEdgeChrome() {
@@ -120,10 +139,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun restoreOrLoadWebView(savedInstanceState: Bundle?) {
-        if (savedInstanceState != null) {
-            webView.restoreState(savedInstanceState)
-        }
-        if (webView.url.isNullOrBlank()) {
+        val restored = savedInstanceState?.getString("sweepyServerUrl") == runtime.server.url &&
+            webView.restoreState(savedInstanceState) != null
+        if (!restored) {
             webView.loadUrl(runtime.server.url)
         }
     }
@@ -133,12 +151,16 @@ class MainActivity : ComponentActivity() {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
-                    when {
-                        webView.canGoBack() -> webView.goBack()
-                        runtime.engine.runner.running -> moveTaskToBack(true)
-                        else -> {
-                            isEnabled = false
-                            onBackPressedDispatcher.onBackPressed()
+                    webView.evaluateJavascript("typeof dismissSweepyPanel === 'function' && dismissSweepyPanel()") { handled ->
+                        if (handled != "true" && !isFinishing && !isDestroyed) {
+                            when {
+                                webView.canGoBack() -> webView.goBack()
+                                runtime.engine.automationRunning -> moveTaskToBack(true)
+                                else -> {
+                                    isEnabled = false
+                                    onBackPressedDispatcher.onBackPressed()
+                                }
+                            }
                         }
                     }
                 }
@@ -181,18 +203,24 @@ class MainActivity : ComponentActivity() {
             }
             val bytes = resolved.second.toByteArray(Charsets.UTF_8)
             runOnUiThread {
-                pendingExportName = resolved.first
-                pendingExportBytes = bytes
-                saveJsonLauncher.launch(resolved.first)
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                runtime.pendingExport = PendingExport(resolved.first, bytes)
+                try {
+                    saveJsonLauncher.launch(resolved.first)
+                } catch (_: ActivityNotFoundException) {
+                    runtime.pendingExport = null
+                    Toast.makeText(this, R.string.err_no_external_app, Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
 
     private fun writePendingExport(uri: Uri?) {
-        val bytes = pendingExportBytes
-        val name = pendingExportName
-        pendingExportBytes = null
-        if (uri == null || bytes == null) return
+        val pending = runtime.pendingExport
+        runtime.pendingExport = null
+        if (uri == null || pending == null) return
+        val bytes = pending.bytes
+        val name = pending.name
 
         runtime.ioExecutor.execute {
             val saved = runCatching {
@@ -204,7 +232,7 @@ class MainActivity : ComponentActivity() {
             }.isSuccess
             runOnUiThread {
                 val msg = if (saved) getString(R.string.msg_export_saved, name) else getString(R.string.msg_export_failed)
-                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
             }
         }
     }

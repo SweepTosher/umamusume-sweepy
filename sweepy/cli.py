@@ -41,14 +41,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-url", type=str, default=None)
     parser.add_argument("--headless-once", action="store_true")
     parser.add_argument("--runtime-dir", type=str, default=None)
-    parser.add_argument("--scenario", type=str, default=None, help="Target scenario (3/gl or 5/gm)")
+    parser.add_argument("--scenario", type=str, default=None, help="Target scenario (5/gm)")
     parser.add_argument("--mode", type=str, default=DEFAULT_MODEL_MODE, help="Model mode (scoremaxxer, parent_farmer, ace_factory)")
-    parser.add_argument("--cm", type=str, default=None, help="Target CM preset/course for headless CM career")
+    parser.add_argument("--cm", type=str, default=None, help="CM preset or course for headless career")
     parser.add_argument("--cm-role", type=str, default=None, help="CM role (solo, ace, support, ace1_raw, ace2, debuffer, blocker)")
-    parser.add_argument("--cm-style", type=str, default="0", help="Target running style 0..5 or auto/front/pace/late/end/runaway")
-    parser.add_argument("--cm-track", type=str, default=None, help="Target CM track name or ID")
-    parser.add_argument("--cm-distance", type=int, default=None, help="Target CM distance in meters")
-    parser.add_argument("--cm-ground", type=str, default=None, help="Target CM surface (turf/dirt or 1/2)")
+    parser.add_argument("--cm-style", type=str, default="0", help="Running style (0..5 or auto/front/pace/late/end/runaway)")
+    parser.add_argument("--cm-track", type=str, default=None, help="CM track name or ID")
+    parser.add_argument("--cm-distance", type=int, default=None, help="CM distance in meters")
+    parser.add_argument("--cm-ground", type=str, default=None, help="CM surface (turf/dirt or 1/2)")
     parser.add_argument("--cm-ground-condition", type=str, default=None, help="Ground condition (firm/good/soft/heavy or 1..4)")
     parser.add_argument("--cm-weather", type=str, default=None, help="Weather (sunny/cloudy/rainy/snowy or 1..4)")
     parser.add_argument("--cm-season", type=str, default=None, help="Season (spring/summer/autumn/winter or 1..4)")
@@ -66,7 +66,7 @@ def _bootstrap_cli_client(config: RuntimeConfig):
     provider = SteamTicketProvider(config.refresh_file, token=token or None)
     if not provider.has_refresh_token():
         provider.close()
-        raise RuntimeError("no Steam token (SWEEPY_STEAM_TOKEN or web UI login)")
+        raise RuntimeError("No Steam token (set SWEEPY_STEAM_TOKEN or sign in via the web UI)")
     provider.ensure_lease()
     client, boot_res = bootstrap_headless_auth(config.runtime_dir, provider)
     apply_turn_delay(client, config.load_settings()["turn_delay"])
@@ -93,7 +93,7 @@ def _build_cli_cm_options(
         return resolve_cm_options_for_account(settings.get("cm_config"), raw_data)
 
     if not any_ace_factory_unlocked():
-        raise ModeSealedError("Ace Factory is sealed")
+        raise ModeSealedError("Ace Factory is not available")
 
     cm_cfg: dict = {
         "cm_mode": True,
@@ -139,12 +139,12 @@ def _build_cli_cm_options(
 def _run_headless_once_cli(config: RuntimeConfig, args: argparse.Namespace | None = None) -> int:
     settings = config.load_settings()
     if not settings["api_key"]:
-        raise RuntimeError("no bearer key (settings.json or SWEEPY_API_KEY)")
+        raise RuntimeError("No API key (set SWEEPY_API_KEY or add one in the web UI)")
 
     brain = BrainClient(settings["api_url"], settings["api_key"])
-    req_scen_verify = 3
+    req_scen_verify = 5
     if args is not None and getattr(args, "scenario", None):
-        req_scen_verify = normalize_scenario_id(args.scenario, 3)
+        req_scen_verify = normalize_scenario_id(args.scenario, 5)
     try:
         for warning in verify_contract(brain.meta(), scenario_id=req_scen_verify):
             print(f"contract: {warning}", file=sys.stderr, flush=True)
@@ -159,7 +159,7 @@ def _run_headless_once_cli(config: RuntimeConfig, args: argparse.Namespace | Non
     try:
         raw_data = unwrap_data(boot_res)
         if "user_info" not in raw_data:
-            raw_data = unwrap_data(client.login(read_info=True))
+            raw_data = unwrap_data(client.login(read_info=False))
         req_scen = None
         if args is not None and getattr(args, "scenario", None):
             if not is_scenario_supported(normalize_scenario_id(args.scenario, -1)):
@@ -176,7 +176,7 @@ def _run_headless_once_cli(config: RuntimeConfig, args: argparse.Namespace | Non
         parent_options = None
         if req_mode == "parent_farmer":
             if not any_parent_farmer_unlocked():
-                raise ModeSealedError("Parent Farmer is sealed")
+                raise ModeSealedError("Parent Farmer is not available")
             catalog = Catalog()
             valid_map = catalog.valid_parent_turn_programs() or None
             parent_cfg = dict(settings.get("parent_config") or {})
@@ -196,7 +196,7 @@ def _run_headless_once_cli(config: RuntimeConfig, args: argparse.Namespace | Non
                 valid_turn_programs=valid_map,
             )
         if req_scen is not None and not is_model_unlocked(req_scen, req_mode):
-            raise ModeSealedError(f"{model_label(req_mode)} is sealed for {scenario_label(req_scen)}")
+            raise ModeSealedError(f"{model_label(req_mode)} is not available for {scenario_label(req_scen)}")
         runner = MacroCareerRunner(
             account_salt=config.account_salt(),
             runtime_dir=config.runtime_dir,
@@ -241,7 +241,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     def _handle_sig(_signum: int, _frame: object) -> None:
         if not stop_once.is_set():
             stop_once.set()
-            threading.Thread(target=server.shutdown, daemon=True).start()
+            threading.Thread(target=server.stop_serving, daemon=True).start()
 
     signal.signal(signal.SIGINT, _handle_sig)
     signal.signal(signal.SIGTERM, _handle_sig)
@@ -249,9 +249,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         server.serve_forever()
     finally:
-        if not stop_once.is_set():
-            stop_once.set()
-            server.shutdown()
+        stop_once.set()
+        server.close()
     return 0
 
 

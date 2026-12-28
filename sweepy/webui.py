@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import errno
 import json
 import mimetypes
+import secrets
 import os
 from pathlib import Path
 import signal
@@ -37,7 +38,7 @@ from sweepy.config import (
     scenario_label,
     supported_scenario_ids,
 )
-from sweepy.dailies import DAILY_LEGENDS, DailyChoreRunner
+from sweepy.dailies import DAILY_LEGENDS, DailyChoreRunner, normalize_tasks, read_current_account
 from sweepy.macro_runner import MacroCareerRunner
 from sweepy.qr_svg import render_qr_svg
 from sweepy.stripper import (
@@ -52,7 +53,7 @@ from sweepy.umadump_export import (
     export_filename,
 )
 from uma_headless import SteamTicketError
-from uma_headless.device import read_device_state
+from uma_headless.device import compute_steam_id_hash, read_device_state
 
 
 _ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -133,7 +134,7 @@ def _steam_error_payload(exc: Exception) -> dict[str, Any]:
     return {
         "ok": False,
         "error": "steam_unavailable",
-        "detail": str(exc) or "steam_unavailable",
+        "detail": str(exc) or "Steam unavailable",
         "state": "steam_unavailable",
         "result_code": getattr(exc, "result_code", None),
         "retryable": retryable,
@@ -158,12 +159,7 @@ class SweepyAppState:
         )
         self.public_dir = resolved_public
         self.catalog = Catalog(self.public_dir)
-        self.runner = MacroCareerRunner(
-            account_salt=self.config.account_salt(),
-            runtime_dir=self.config.runtime_dir,
-        )
-        self.runner.set_burn_clocks(self.config.load_settings()["burn_clocks"])
-        self.dailies = DailyChoreRunner()
+        self._reset_runners()
 
         self._provider_factory = provider_factory
         self._bootstrap_fn = bootstrap_fn
@@ -173,7 +169,12 @@ class SweepyAppState:
         self._auth_lock = threading.RLock()
         self._provider: Any = None
         self._client: Any = None
+        self._roster_session = secrets.token_hex(16)
         self._raw_account_data: dict[str, Any] | None = None
+        self._raw_account_loaded_at: float = 0.0
+        self._raw_account_utc_day: str = ""
+        self._last_refresh_error: str = ""
+        self._active_brain: Any = None
         self._dashboard: dict[str, Any] | None = None
         self._last_qr_url: str = ""
         self._brain_online: bool = False
@@ -182,6 +183,14 @@ class SweepyAppState:
         self._synced_finished_data_id: int | None = None
         self._device_state: dict[str, Any] | None = self._take_legacy_device_state()
 
+    def _reset_runners(self) -> None:
+        self.runner = MacroCareerRunner(
+            account_salt=self.config.account_salt(),
+            runtime_dir=self.config.runtime_dir,
+        )
+        self.runner.set_burn_clocks(self.config.load_settings()["burn_clocks"])
+        self.dailies = DailyChoreRunner()
+
     def _take_legacy_device_state(self) -> dict[str, Any] | None:
         path = self.config.device_file
         if not path.exists():
@@ -189,17 +198,31 @@ class SweepyAppState:
         try:
             state = read_device_state(path)
         except Exception:
-            state = None
+            corrupt = path.with_name(path.name + ".corrupt")
+            try:
+                os.replace(path, corrupt)
+            except OSError:
+                try:
+                    path.unlink()
+                except OSError:
+                    return None
+            return None
         try:
             path.unlink()
         except OSError:
             return state
         return state
 
+    def _update_device_state(self, state: dict[str, Any]) -> None:
+        if isinstance(state, dict):
+            with self._lock:
+                self._device_state = dict(state)
+
     def _get_provider(self, token: str | None = None) -> Any:
+        old_provider = None
         with self._lock:
             if token and self._provider is not None:
-                self._provider.close()
+                old_provider = self._provider
                 self._provider = None
             if self._provider is not None:
                 return self._provider
@@ -211,12 +234,16 @@ class SweepyAppState:
                 self._provider = factory(self.config.refresh_file, token=token or None)
             except TypeError:
                 self._provider = factory(self.config.refresh_file)
-            return self._provider
+            provider = self._provider
+        if old_provider is not None:
+            old_provider.close()
+        return provider
 
     def _complete_uma_login(self, provider: Any) -> dict[str, Any]:
         with self._auth_lock:
             with self._lock:
                 already_logged_in = self._client is not None and self._dashboard is not None
+                saved_device = dict(self._device_state) if isinstance(self._device_state, dict) else None
             if already_logged_in:
                 out = self.session_payload()
                 out["status"] = "approved"
@@ -231,7 +258,7 @@ class SweepyAppState:
             client, boot_res = bootstrap(
                 self.config.runtime_dir,
                 provider,
-                device_state=self._device_state,
+                device_state=saved_device,
                 persist_device=False,
             )
             try:
@@ -242,7 +269,7 @@ class SweepyAppState:
                 if any(k in boot_inner for k in ("user_info", "card_list", "tp_info")):
                     raw_data = boot_inner
                 else:
-                    raw_data = unwrap_data(client.login(read_info=True))
+                    raw_data = unwrap_data(client.login(read_info=False))
                 if not raw_data:
                     raise RuntimeError("Login returned no account data")
 
@@ -257,56 +284,81 @@ class SweepyAppState:
 
                 dashboard = self.catalog.format_account_status(raw_data, career_data=career_res)
             except BaseException:
+                if hasattr(client, "_steam_ticket_provider"):
+                    client._steam_ticket_provider = None
                 client.close()
                 raise
+            if hasattr(client, "on_device_state_updated"):
+                client.on_device_state_updated = self._update_device_state
             device_state = getattr(client, "device_state", None)
             with self._lock:
                 old_client = self._client
                 self._client = client
+                self._roster_session = secrets.token_hex(16)
                 self._raw_account_data = raw_data
+                self._raw_account_loaded_at = time.monotonic()
+                self._raw_account_utc_day = time.strftime("%Y-%m-%d", time.gmtime())
+                self._last_refresh_error = ""
                 self._dashboard = dashboard
                 if isinstance(device_state, dict):
-                    self._device_state = device_state
+                    self._device_state = dict(device_state)
+                final_device = dict(self._device_state) if isinstance(self._device_state, dict) else None
             if old_client is not None and old_client is not client:
                 old_client.close()
 
             out = self.session_payload()
             out["status"] = "approved"
-            if isinstance(self._device_state, dict):
-                out["device_state"] = dict(self._device_state)
+            if final_device is not None:
+                out["device_state"] = final_device
             return out
 
     def _sync_runner_settlement(self) -> None:
-        latest, marker = self.runner.latest_account_snapshot()
+        runner = self.runner
+        latest, marker = runner.latest_account_snapshot()
         if latest is None:
             return
         with self._lock:
-            if self._synced_finished_data_id == marker:
+            if runner is not self.runner or self._synced_finished_data_id == marker:
                 return
             self._synced_finished_data_id = marker
-            if (
-                isinstance(self._raw_account_data, dict)
-                and self._raw_account_data.get("trained_chara_array")
-                and not latest.get("trained_chara_array")
-            ):
-                merged = dict(latest)
-                merged["trained_chara_array"] = self._raw_account_data["trained_chara_array"]
-                latest = merged
-            prev_dash = self._dashboard if isinstance(self._dashboard, dict) else None
-            self._raw_account_data = latest
-            next_dash = self.catalog.format_account_status(latest)
-            if isinstance(prev_dash, dict) and isinstance(next_dash, dict):
-                prev_car = prev_dash.get("career")
-                next_car = next_dash.get("career")
-                if (
-                    isinstance(prev_car, dict)
-                    and isinstance(next_car, dict)
-                    and str(prev_car.get("card_id") or "") == str(next_car.get("card_id") or "")
-                ):
-                    for keep_k in ("aptitudes", "mandatory_turns", "race_history", "support_card_ids", "gm"):
-                        if prev_car.get(keep_k) and not next_car.get(keep_k):
-                            next_car[keep_k] = prev_car[keep_k]
-            self._dashboard = next_dash
+            self._apply_account_snapshot(latest)
+
+    def _apply_account_snapshot(self, data: dict[str, Any], career_data: dict[str, Any] | None = None) -> None:
+        if "trained_chara_array" not in data and "trained_chara" not in data:
+            cached = self._raw_account_data or {}
+            roster = cached.get("trained_chara_array", cached.get("trained_chara"))
+            if isinstance(roster, list):
+                data = {**data, "trained_chara_array": roster}
+        prev = (self._dashboard or {}).get("career")
+        dashboard = self.catalog.format_account_status(data, career_data=career_data)
+        career = dashboard.get("career")
+        if (prev and career and prev.get("single_mode_chara_id")
+                and prev["single_mode_chara_id"] == career.get("single_mode_chara_id")):
+            keys = ["aptitudes", "mandatory_turns", "race_history", "support_card_ids"]
+            if prev.get("turn") == career.get("turn"):
+                keys.append("gm")
+                if "stats" in prev:
+                    career["stats"] = {**prev["stats"], **career.get("stats", {})}
+            for key in keys:
+                if key in prev:
+                    career.setdefault(key, prev[key])
+        self._raw_account_data = data
+        self._dashboard = dashboard
+
+    def _dashboard_runner(self) -> dict[str, Any]:
+        snapshot = self.runner.snapshot()
+        with self._lock:
+            career = (self._dashboard or {}).get("career")
+        if snapshot.get("running"):
+            return snapshot
+        outdated = career and (
+            not career.get("single_mode_chara_id")
+            or career["single_mode_chara_id"] != snapshot.get("single_mode_chara_id")
+            or 0 < int(snapshot.get("turn") or 0) < int(career.get("turn") or 0)
+        )
+        if outdated or (not career and snapshot.get("stopped")):
+            return {"running": False, "finished": False, "status": "idle", "turn": 0, "history": []}
+        return snapshot
 
     def _account_view(self, runner_snapshot: dict[str, Any]) -> dict[str, Any] | None:
         with self._lock:
@@ -318,13 +370,16 @@ class SweepyAppState:
             if isinstance(career, dict):
                 updated_career = dict(career)
                 live_turn = int(runner_snapshot.get("turn") or 0)
+                newer = runner_snapshot.get("running") or live_turn > int(career.get("turn") or 0)
                 if live_turn > int(updated_career.get("turn") or 0):
                     updated_career["turn"] = live_turn
+                    updated_career.pop("stats", None)
+                    updated_career.pop("gm", None)
                 live_apts = runner_snapshot.get("aptitudes")
-                if isinstance(live_apts, dict):
+                if isinstance(live_apts, dict) and (newer or "aptitudes" not in career):
                     updated_career["aptitudes"] = dict(live_apts)
                 live_rh = runner_snapshot.get("race_history")
-                if isinstance(live_rh, list) and live_rh:
+                if live_turn > 0 and isinstance(live_rh, list) and (newer or "race_history" not in career):
                     updated_career["race_history"] = [dict(r) for r in live_rh]
                 live_sups = runner_snapshot.get("support_card_ids")
                 if isinstance(live_sups, list) and live_sups:
@@ -370,26 +425,29 @@ class SweepyAppState:
             self._brain_online = True
             self._brain_health = health
 
-    def _refresh_account(self, *, force: bool = False) -> None:
+    def _refresh_account(self, *, force: bool = False) -> bool:
         if not force:
-            return
+            return False
         with self._lock:
-            if self._client is None or self._dashboard is None or self.runner.running:
-                return
+            self._last_refresh_error = ""
+            if self._client is None or self._dashboard is None or self.runner.running or self.dailies.running:
+                return False
         if not self._auth_lock.acquire(blocking=False):
-            return
+            return False
         try:
             with self._lock:
                 client = self._client
-                if client is None or self.runner.running:
-                    return
+                if client is None or self.runner.running or self.dailies.running:
+                    return False
             try:
-                raw = client.login(read_info=True)
-            except Exception:
-                return
+                raw = read_current_account(client)
+            except Exception as exc:
+                with self._lock:
+                    self._last_refresh_error = str(exc)
+                return False
             data = unwrap_data(raw)
             if not data:
-                return
+                return False
             career_res: dict[str, Any] | None = None
             light = data.get("single_mode_chara_light") or data.get("single_mode_chara")
             active_scen = int(light.get("scenario_id") or 0) if isinstance(light, dict) else 0
@@ -398,24 +456,31 @@ class SweepyAppState:
                     career_res = client.load_career(scenario_id=active_scen)
                 except Exception:
                     career_res = None
-            dashboard = self.catalog.format_account_status(data, career_data=career_res)
             with self._lock:
-                self._raw_account_data = data
-                self._dashboard = dashboard
+                self._last_refresh_error = ""
+                self._raw_account_loaded_at = time.monotonic()
+                self._raw_account_utc_day = time.strftime("%Y-%m-%d", time.gmtime())
+                self._apply_account_snapshot(data, career_res)
+            return True
         finally:
             self._auth_lock.release()
 
     def session_payload(self, *, refresh: bool = False) -> dict[str, Any]:
         self._sync_runner_settlement()
-        self._refresh_account(force=refresh)
+        refreshed = self._refresh_account(force=refresh)
         settings = self.config.load_settings()
         self._refresh_brain_status(settings)
-        runner_snapshot = self.runner.snapshot()
+        runner_snapshot = self._dashboard_runner()
         with self._lock:
-            logged_in = self._client is not None and self._dashboard is not None
+            client = self._client
+            logged_in = client is not None and self._dashboard is not None
             brain_online = self._brain_online
             brain_health = dict(self._brain_health) if isinstance(self._brain_health, dict) else None
             raw_acc = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
+            device_state = dict(self._device_state) if isinstance(self._device_state, dict) else None
+            refresh_error = self._last_refresh_error if (refresh and not refreshed) else ""
+        retry_fn = getattr(client, "retry_after_seconds", None) if client is not None else None
+        retry_after_sec = round(float(retry_fn()), 1) if callable(retry_fn) else 0.0
 
         account = self._account_view(runner_snapshot)
 
@@ -435,6 +500,9 @@ class SweepyAppState:
         key_seed, key_rotated = self.config.consume_api_key_seed_info()
         base: dict[str, Any] = {
             "ok": True,
+            "account_refreshed": refreshed,
+            "refresh_error": refresh_error,
+            "retry_after_seconds": retry_after_sec,
             "logged_in": logged_in,
             "password_auth": True,
             "brain": {
@@ -462,12 +530,13 @@ class SweepyAppState:
             "parent_enabled": parent_enabled,
             "parent_config": parent_cfg,
             "parent_catalog": self.catalog.parent_metadata() if parent_enabled else None,
+            "uql_enabled": bool(sweepy_config.UQL_ENABLED),
             "veterans": self.catalog.format_veterans(raw_acc) if cm_enabled and logged_in and raw_acc is not None else [],
             "dailies_config": normalize_dailies_config(settings.get("dailies_config")),
             "daily_legends": DAILY_LEGENDS,
             "dailies": self.dailies.snapshot(),
             "account_summary": self.catalog.format_account_summary(raw_acc) if logged_in and raw_acc is not None else None,
-            "device_state": dict(self._device_state) if isinstance(self._device_state, dict) else None,
+            "device_state": device_state,
             "runner": runner_snapshot,
             "account": account,
         }
@@ -510,7 +579,7 @@ class SweepyAppState:
                 raise RuntimeError("Stop the run before QR login")
             with self._lock:
                 if self._client is not None:
-                    raise RuntimeError("Log out before scanning a new account")
+                    raise RuntimeError("Log out before switching accounts")
             provider = self._get_provider()
             try:
                 info = provider.start_qr_session()
@@ -533,8 +602,19 @@ class SweepyAppState:
         provider.ensure_lease()
         with self._lock:
             already_logged_in = self._client is not None
+            saved_dev = dict(self._device_state) if isinstance(self._device_state, dict) else None
         if not already_logged_in:
-            self._forget_device_state()
+            keep_same = False
+            try:
+                sid = str(getattr(provider, "steam_id", "") or "").strip()
+                if sid and isinstance(saved_dev, dict):
+                    keep_same = str(saved_dev.get("steam_id_hash") or "") == compute_steam_id_hash(sid)
+            except Exception:
+                keep_same = False
+            if keep_same:
+                self.config.device_file.unlink(missing_ok=True)
+            else:
+                self._forget_device_state()
         payload = self._complete_uma_login(provider)
         try:
             token = provider.current_token()
@@ -571,11 +651,12 @@ class SweepyAppState:
     def finalize_steam_login(self) -> dict[str, Any]:
         with self._auth_lock:
             with self._lock:
-                if self._client is not None and self._dashboard is not None:
-                    out = self.session_payload()
-                    out["status"] = "approved"
-                    out["logged_in"] = True
-                    return out
+                already_logged_in = self._client is not None and self._dashboard is not None
+            if already_logged_in:
+                out = self.session_payload()
+                out["status"] = "approved"
+                out["logged_in"] = True
+                return out
             provider = self._get_provider()
             try:
                 if not provider.has_refresh_token():
@@ -590,7 +671,7 @@ class SweepyAppState:
                 raise RuntimeError("Stop the run before signing in")
             with self._lock:
                 if self._client is not None:
-                    raise RuntimeError("Log out before signing in with another account")
+                    raise RuntimeError("Log out before switching accounts")
             username = str(body.get("username") or "")
             password = str(body.get("password") or "")
             provider = self._get_provider()
@@ -608,7 +689,7 @@ class SweepyAppState:
                 raise RuntimeError("Stop the run before verifying Steam Guard")
             with self._lock:
                 if self._client is not None:
-                    raise RuntimeError("Log out before verifying another account")
+                    raise RuntimeError("Log out before switching accounts")
             code = str(body.get("code") or "")
             raw_code_type = body.get("code_type")
             code_type = int(raw_code_type) if isinstance(raw_code_type, (int, float)) else None
@@ -655,22 +736,30 @@ class SweepyAppState:
     def restore_session(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
         body = body or {}
         api_key = str(body.get("api_key") or "").strip()
-        if api_key:
-            self.config.set_api_key(api_key)
         device = body.get("device")
-        if isinstance(device, dict):
-            self._device_state = device
         token = str(body.get("refresh_token") or "").strip()
         with self._auth_lock:
             with self._lock:
-                if self._client is not None and self._dashboard is not None:
-                    return self.session_payload()
+                already_logged_in = self._client is not None and self._dashboard is not None
+                if not already_logged_in and isinstance(device, dict):
+                    self._device_state = dict(device)
+            if already_logged_in:
+                return self.session_payload()
+            if api_key and not self.config.load_settings().get("api_key"):
+                self.config.set_api_key(api_key)
             if not token:
                 return {"ok": True, "restored": False, "reason": "no_saved_token"}
             provider = self._get_provider(token or None)
             try:
                 payload = self._complete_uma_login(provider)
             except Exception as exc:
+                to_close = None
+                with self._lock:
+                    if self._provider is provider and self._client is None:
+                        self._provider = None
+                        to_close = provider
+                if to_close is not None:
+                    to_close.close()
                 return {"ok": True, "restored": False, "reason": str(exc)}
             payload["restored"] = True
             return payload
@@ -682,19 +771,31 @@ class SweepyAppState:
             with self._lock:
                 client = self._client
                 provider = self._provider
+                brain = self._active_brain
                 self._client = None
                 self._provider = None
+                self._active_brain = None
                 self._raw_account_data = None
+                self._raw_account_loaded_at = 0.0
+                self._raw_account_utc_day = ""
+                self._last_refresh_error = ""
                 self._dashboard = None
+                self._synced_finished_data_id = None
+                if forget_credentials:
+                    self._reset_runners()
                 self._last_qr_url = ""
+            if brain is not None:
+                close_fn = getattr(brain, "close", None)
+                if callable(close_fn):
+                    close_fn()
             if client is not None:
                 client.close()
             if provider is not None:
                 provider.close()
             if forget_credentials:
                 self._forget_saved_token()
-            self.runner.clear_account_data()
-            self._synced_finished_data_id = None
+            else:
+                self.runner.clear_account_data()
 
     def logout(self) -> dict[str, Any]:
         self._teardown(forget_credentials=True)
@@ -759,13 +860,13 @@ class SweepyAppState:
         if not isinstance(body, dict):
             raise ValueError("Invalid parent config payload")
         if not any_parent_farmer_unlocked():
-            raise ModeSealedError("Parent Farmer is sealed")
+            raise ModeSealedError("Parent Farmer is not available")
         if "scenario_id" in body and body.get("scenario_id") is not None:
             sid = normalize_scenario_id(body.get("scenario_id"), -1)
             if not is_scenario_supported(sid):
                 raise ValueError(f"Unsupported scenario: {body.get('scenario_id')}")
             if not is_model_unlocked(sid, "parent_farmer"):
-                raise ModeSealedError(f"Parent Farmer is sealed for {scenario_label(sid)}")
+                raise ModeSealedError(f"Parent Farmer is not available for {scenario_label(sid)}")
         patch = body.get("parent_config") if isinstance(body.get("parent_config"), dict) else body
         if not isinstance(patch, dict):
             raise ValueError("Invalid parent config payload")
@@ -788,7 +889,7 @@ class SweepyAppState:
         if not isinstance(patch, dict):
             raise ValueError("Invalid CM config payload")
         if not any_ace_factory_unlocked():
-            raise ModeSealedError("Ace Factory is sealed")
+            raise ModeSealedError("Ace Factory is not available")
         settings = self.config.load_settings()
         current = dict(settings.get("cm_config") or {})
         merged = {**current, **patch}
@@ -821,15 +922,15 @@ class SweepyAppState:
         }
 
     def _probe_active_career(self, client: Any) -> tuple[dict[str, Any], int]:
-        raw = unwrap_data(client.login(read_info=False))
+        raw = unwrap_data(read_current_account(client))
         if not raw:
             raise RuntimeError("Account probe returned no data")
         active_light = raw.get("single_mode_chara_light") or raw.get("single_mode_chara")
         if not (isinstance(active_light, dict) and int(active_light.get("single_mode_chara_id") or 0) > 0):
             raise RuntimeError("no active career (start one in-game)")
-        active_scen = int(active_light.get("scenario_id") or 3)
+        active_scen = int(active_light.get("scenario_id") or 0)
         if not is_scenario_supported(active_scen):
-            raise RuntimeError(f"Career scenario {active_scen} is not supported.")
+            raise RuntimeError(f"Scenario {active_scen} is not supported (only Grand Masters is supported)")
         return raw, active_scen
 
     def start_career_run(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -889,23 +990,25 @@ class SweepyAppState:
                 req_mode = normalize_model_mode(settings.get("selected_mode"), DEFAULT_MODEL_MODE)
 
             if req_scen is not None and not is_model_unlocked(req_scen, req_mode):
-                raise ModeSealedError(f"{model_label(req_mode)} is sealed for {scenario_label(req_scen)}")
+                raise ModeSealedError(f"{model_label(req_mode)} is not available for {scenario_label(req_scen)}")
             if req_scen is None and req_mode != DEFAULT_MODEL_MODE:
                 if not any(is_model_unlocked(sid, req_mode) for sid in supported_scenario_ids()):
-                    raise ModeSealedError(f"{model_label(req_mode)} is sealed")
+                    raise ModeSealedError(f"{model_label(req_mode)} is not available")
 
             if self.dailies.running:
-                raise ValueError("Stop Auto-Dailies before resuming a career")
+                raise ValueError("Stop Dailies before starting a career")
             probe_data, active_scen = self._probe_active_career(client)
             if req_scen is not None and active_scen != req_scen:
                 raise ValueError(
-                    f"Active in-game career is {scenario_label(active_scen)}. Switch to that chapter to resume."
+                    f"Active career is {scenario_label(active_scen)}. Switch to that scenario to resume."
                 )
             if not is_model_unlocked(active_scen, req_mode):
-                raise ModeSealedError(f"{model_label(req_mode)} is sealed for {scenario_label(active_scen)}")
+                raise ModeSealedError(f"{model_label(req_mode)} is not available for {scenario_label(active_scen)}")
 
-            if raw_account is not None and raw_account.get("trained_chara_array") and not probe_data.get("trained_chara_array"):
-                probe_data = {**probe_data, "trained_chara_array": raw_account["trained_chara_array"]}
+            if raw_account and "trained_chara_array" not in probe_data and "trained_chara" not in probe_data:
+                roster = raw_account.get("trained_chara_array", raw_account.get("trained_chara"))
+                if isinstance(roster, list):
+                    probe_data = {**probe_data, "trained_chara_array": roster}
             raw_account = probe_data
 
             burn_clocks = bool(body.get("burn_clocks", settings["burn_clocks"]))
@@ -921,11 +1024,11 @@ class SweepyAppState:
                 cm_options = resolve_cm_options_for_account(raw_cm, raw_account)
                 if cm_options is not None and int(cm_options.get("cm_role", 0)) in (2, 3):
                     if len(cm_options.get("cm_mates") or []) < 2:
-                        raise ValueError("Selected CM mode/target requires selecting 2 veteran teammates before starting")
+                        raise ValueError("Select 2 veteran teammates for this CM role")
                     if isinstance(raw_cm, dict) and not raw_cm.get("cm_mates"):
                         selected_ids = [int(x) for x in (raw_cm.get("mate_ids") or []) if x is not None and not isinstance(x, bool)]
                         if len(set(selected_ids)) < 2:
-                            raise ValueError("Selected CM mode/target requires selecting 2 distinct veteran teammates")
+                            raise ValueError("Select 2 different veteran teammates for this CM role")
 
             parent_options = None
             if req_mode == "parent_farmer" and is_model_unlocked(active_scen, "parent_farmer"):
@@ -949,20 +1052,34 @@ class SweepyAppState:
             brain = self._brain_factory(settings["api_url"], settings["api_key"])
             brain.on_key_refresh = self._save_rotated_key
             apply_turn_delay(client, settings["turn_delay"])
-            self.runner.start(
-                client,
-                brain,
-                burn_clocks=burn_clocks,
-                cm_options=cm_options,
-                parent_options=parent_options,
-                scenario_id=active_scen,
-                mode=req_mode,
-                account_data=raw_account,
-            )
-            return {
-                "ok": True,
-                "runner": self.runner.snapshot(),
-            }
+            with self._lock:
+                prev_brain = self._active_brain
+                self._active_brain = brain
+                self._apply_account_snapshot(raw_account)
+            if prev_brain is not None and prev_brain is not brain:
+                close_fn = getattr(prev_brain, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            try:
+                self.runner.start(
+                    client,
+                    brain,
+                    burn_clocks=burn_clocks,
+                    cm_options=cm_options,
+                    parent_options=parent_options,
+                    scenario_id=active_scen,
+                    mode=req_mode,
+                    account_data=raw_account,
+                )
+            except BaseException:
+                with self._lock:
+                    if self._active_brain is brain:
+                        self._active_brain = None
+                close_fn = getattr(brain, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                raise
+            return self.runner_status()
 
     def _save_rotated_key(self, api_key: str) -> None:
         try:
@@ -972,7 +1089,7 @@ class SweepyAppState:
 
     def runner_status(self) -> dict[str, Any]:
         self._sync_runner_settlement()
-        snapshot = self.runner.snapshot()
+        snapshot = self._dashboard_runner()
         return {
             "ok": True,
             "runner": snapshot,
@@ -992,39 +1109,59 @@ class SweepyAppState:
 
     def stop_runner(self) -> dict[str, Any]:
         self.runner.stop()
-        return {
-            "ok": True,
-            "runner": self.runner.snapshot(),
-        }
+        return self.runner_status()
 
-    def _merge_refreshed_account(self, raw_data: dict[str, Any]) -> dict[str, Any]:
+    def _merge_refreshed_account(self, raw_data: dict[str, Any], *, source: Any = None) -> dict[str, Any]:
         latest = unwrap_data(raw_data)
+        if not latest:
+            raise ValueError("Account refresh returned no data")
         with self._lock:
-            prev = self._raw_account_data if isinstance(self._raw_account_data, dict) else {}
-            merged = dict(prev)
-            merged.update(latest)
-            if prev.get("trained_chara_array") and not latest.get("trained_chara_array") and not latest.get("trained_chara"):
-                merged["trained_chara_array"] = prev["trained_chara_array"]
-            self._raw_account_data = merged
-            self._dashboard = self.catalog.format_account_status(merged)
+            if source is not None and source is not self._client:
+                raise ValueError("Account changed during refresh")
+            prev = dict(self._raw_account_data or {})
+            if "user_info" in latest:
+                merged = dict(latest)
+                if "trained_chara_array" not in merged and "trained_chara" not in merged:
+                    roster = prev.get("trained_chara_array", prev.get("trained_chara"))
+                    if isinstance(roster, list):
+                        merged["trained_chara_array"] = roster
+                    for pkey in ("team_data_array", "trained_chara_favorite_array", "room_match_entry_chara_id_array"):
+                        if pkey not in merged and isinstance(prev.get(pkey), list):
+                            merged[pkey] = prev[pkey]
+                self._raw_account_loaded_at = time.monotonic()
+                self._raw_account_utc_day = time.strftime("%Y-%m-%d", time.gmtime())
+            else:
+                merged = prev
+                merged.pop("single_mode_chara_light", None)
+                merged.pop("single_mode_chara", None)
+                if "trained_chara_array" in latest or "trained_chara" in latest:
+                    merged.pop("trained_chara_array", None)
+                    merged.pop("trained_chara", None)
+                merged.update(latest)
+            self._apply_account_snapshot(merged)
             return merged
 
+    def _utility_account(self, refresh: bool) -> dict[str, Any]:
+        acquired = refresh and self._auth_lock.acquire(blocking=False)
+        try:
+            with self._lock:
+                client = self._client
+                raw = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
+            if client is None:
+                raise ValueError("Not logged in")
+            if acquired and not self.runner.running and not self.dailies.running:
+                raw = self._merge_refreshed_account(read_current_account(client), source=client)
+            if raw is None:
+                raise ValueError("No account data loaded")
+            return raw
+        finally:
+            if acquired:
+                self._auth_lock.release()
+
     def account_summary(self, *, refresh: bool = False) -> dict[str, Any]:
-        with self._lock:
-            client = self._client
-            raw_acc = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
-        if client is None:
-            raise ValueError("Not logged in")
-        if refresh and not self.runner.running and not self.dailies.running:
-            fresh = client.login(read_info=False)
-            if isinstance(fresh, dict):
-                raw_acc = self._merge_refreshed_account(fresh)
-        if raw_acc is None:
-            raise ValueError("No account data loaded")
-        dashboard = self.catalog.format_account_status(raw_acc)
+        raw_acc = self._utility_account(refresh)
+        dashboard = self._account_view(self._dashboard_runner()) or self.catalog.format_account_status(raw_acc)
         summary = self.catalog.format_account_summary(raw_acc)
-        with self._lock:
-            self._dashboard = dashboard
         vets = self.catalog.format_veterans(raw_acc)
         return {
             "ok": True,
@@ -1034,17 +1171,7 @@ class SweepyAppState:
         }
 
     def collection_export(self, *, refresh: bool = False) -> dict[str, Any]:
-        with self._lock:
-            client = self._client
-            raw_acc = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
-        if client is None:
-            raise ValueError("Not logged in")
-        if refresh and not self.runner.running and not self.dailies.running:
-            fresh = client.login(read_info=False)
-            if isinstance(fresh, dict):
-                raw_acc = self._merge_refreshed_account(fresh)
-        if raw_acc is None:
-            raise ValueError("No account data loaded")
+        raw_acc = self._utility_account(refresh)
         payload = build_collection_export(raw_acc)
         return {
             "ok": True,
@@ -1057,30 +1184,150 @@ class SweepyAppState:
             },
         }
 
-    def veterans_export(self, *, refresh: bool = False) -> dict[str, Any]:
+    def veteran_roster(self, *, refresh: bool = False) -> dict[str, Any]:
+        if not refresh:
+            raw, rsession = self._cached_veterans_account()
+            return self._roster_payload(raw, rsession)
+        with self._auth_lock:
+            raw, rsession = self._veterans_account(True)
+            return self._roster_payload(raw, rsession)
+
+    def _cached_veterans_account(self) -> tuple[dict[str, Any], str]:
         with self._lock:
             client = self._client
             raw_acc = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
+            rsession = self._roster_session
+        if client is None:
+            raise ValueError("Not logged in")
+        if raw_acc is None:
+            raise ValueError("No account data loaded")
+        return unwrap_data(raw_acc), rsession
+
+    def _roster_payload(self, raw: dict[str, Any], roster_session: str | None = None) -> dict[str, Any]:
+        protected = {}
+        for key, reason in (("team_data_array", "Team"), ("trained_chara_favorite_array", "Favorite")):
+            for entry in raw.get(key) or []:
+                protected[entry.get("trained_chara_id")] = reason
+        for tid in raw.get("room_match_entry_chara_id_array") or []:
+            protected[tid] = "Room match"
+        fields = ("card_id", "factor_id_array", "factor_info_array", "win_saddle_id_array", "position_id")
+        own = (*fields, "trained_chara_id", "rank_score", "scenario_id", "is_locked", "create_time",
+              "rank", "wins", "rarity", "fans", "support_card_list")
+        rows = []
+        for vet in raw.get("trained_chara_array", raw.get("trained_chara")) or []:
+            if not isinstance(vet, dict) or not vet.get("trained_chara_id"):
+                continue
+            row = {k: vet[k] for k in own if k in vet}
+            reason = protected.get(vet["trained_chara_id"])
+            if vet.get("is_locked") != 0:
+                reason = "Locked"
+            elif vet.get("use_type") != 0 or vet.get("is_saved") != 1:
+                reason = "Unavailable"
+            row["protected"] = reason
+            row["parents"] = [
+                {k: parent[k] for k in fields if k in parent}
+                for parent in vet.get("succession_chara_array") or []
+                if isinstance(parent, dict) and str(parent.get("position_id")) in ("10", "20")
+            ]
+            rows.append(row)
+        if roster_session is None:
+            with self._lock:
+                roster_session = self._roster_session
+        return {"ok": True, "veterans": rows, "roster_session": roster_session}
+
+    def transfer_veterans(self, body: dict[str, Any]) -> dict[str, Any]:
+        requested = body.get("veterans")
+        if body.get("confirmed") is not True or not isinstance(requested, list) or not requested:
+            raise ValueError("Select and confirm veterans first")
+        with self._auth_lock:
+            with self._lock:
+                client = self._client
+                rsession = self._roster_session
+            if not client or body.get("roster_session") != rsession:
+                raise ValueError("Account changed. Refresh your roster.")
+            if self.runner.running or self.dailies.running:
+                raise ValueError("Wait for the active run to finish")
+            raw_before, before_session = self._veterans_account(True)
+            before = self._roster_payload(raw_before, before_session)
+            current = {v["trained_chara_id"]: v for v in before["veterans"]}
+            ids = []
+            for item in requested:
+                tid = item.get("trained_chara_id") if isinstance(item, dict) else None
+                if type(tid) is not int or tid <= 0 or tid in ids or tid not in current:
+                    raise ValueError("Selection changed. Refresh your roster.")
+                v = current[tid]
+                if v["protected"] or any(v.get(k) != item.get(k) for k in ("card_id", "rank_score", "create_time")):
+                    raise ValueError("A selected veteran is protected or changed. Refresh your roster.")
+                ids.append(tid)
+            failure = None
+            try:
+                client.call("trained_chara/remove", {"trained_chara_id_array": ids},
+                            retry_208=0, retry_205=0, transport_retries=0, _ticket_refresh_budget=0,
+                            _app_version_retry_budget=0, _resource_version_retry_budget=0, _transient_rc_budget=0)
+            except Exception as exc:
+                failure = exc
+                non_ambiguous = not getattr(exc, "ambiguous", False) and (
+                    getattr(exc, "code", None) in (429, 101, 201, 203, 205, 501)
+                    or getattr(exc, "recovery", None) == "abort"
+                )
+                if non_ambiguous:
+                    raise
+            try:
+                raw_after, after_session = self._veterans_account(True)
+                after = self._roster_payload(raw_after, after_session)
+            except Exception as exc:
+                if failure is not None and not getattr(failure, "ambiguous", False):
+                    raise failure from exc
+                raise ValueError("Transfer status unknown. Refresh your roster before trying again.") from exc
+            remaining = {v["trained_chara_id"] for v in after["veterans"]}
+            if current.keys() - set(ids) - remaining:
+                raise ValueError("Transfer status unknown. Refresh your roster before trying again.")
+            after["transferred"] = [tid for tid in ids if tid not in remaining]
+            if failure is not None and not after["transferred"]:
+                raise ValueError("Transfer failed. All selected veterans are still on your roster.") from failure
+            return after
+
+    def _veterans_account(self, refresh: bool) -> tuple[dict[str, Any], str]:
+        with self._lock:
+            client = self._client
+            raw_acc = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
+            rsession = self._roster_session
         if client is None:
             raise ValueError("Not logged in")
         if refresh and not self.runner.running and not self.dailies.running:
             res = client.load_trained_charas()
             inner = unwrap_data(res)
-            if inner:
-                with self._lock:
-                    merged = dict(self._raw_account_data or {})
-                    if isinstance(inner.get("trained_chara_array"), list):
-                        merged["trained_chara_array"] = inner["trained_chara_array"]
-                    elif isinstance(inner.get("trained_chara"), list):
-                        merged["trained_chara_array"] = inner["trained_chara"]
-                    if isinstance(inner.get("trained_chara_favorite_array"), list):
-                        merged["trained_chara_favorite_array"] = inner["trained_chara_favorite_array"]
-                    self._raw_account_data = merged
-                    self._dashboard = self.catalog.format_account_status(merged)
-                    raw_acc = merged
+            updated = inner.get("trained_chara_array", inner.get("trained_chara"))
+            if not isinstance(updated, list):
+                raise ValueError("Could not verify roster")
+            ids = {row.get("trained_chara_id") for row in updated if isinstance(row, dict)}
+            if len(ids) != len(updated) or any(type(tid) is not int or tid <= 0 for tid in ids):
+                raise ValueError("Could not verify roster")
+            with self._lock:
+                if client is not self._client:
+                    raise ValueError("Account changed during refresh")
+                merged = dict(self._raw_account_data or {})
+                merged["trained_chara_array"] = updated
+                if "trained_chara" in merged:
+                    merged["trained_chara"] = updated
+                for key in ("team_data_array", "trained_chara_favorite_array", "room_match_entry_chara_id_array"):
+                    if isinstance(inner.get(key), list):
+                        merged[key] = inner[key]
+                self._raw_account_data = merged
+                raw_acc = merged
+                rsession = self._roster_session
         if raw_acc is None:
             raise ValueError("No account data loaded")
-        payload = build_veterans_export(raw_acc)
+        return unwrap_data(raw_acc), rsession
+
+    def veterans_export(self, *, refresh: bool = False) -> dict[str, Any]:
+        if not refresh:
+            raw, _ = self._cached_veterans_account()
+            payload = build_veterans_export(raw)
+        else:
+            with self._auth_lock:
+                raw, _ = self._veterans_account(True)
+                payload = build_veterans_export(raw)
         return {
             "ok": True,
             "json": payload,
@@ -1116,24 +1363,36 @@ class SweepyAppState:
             with self._lock:
                 client = self._client
                 raw_acc = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
+                loaded_at = self._raw_account_loaded_at
+                loaded_day = self._raw_account_utc_day
             if client is None:
                 raise ValueError("Not logged in")
             if self.runner.running:
-                raise ValueError("Stop the career runner before running Auto-Dailies")
+                raise ValueError("Stop the career before running Dailies")
             if self.dailies.running:
                 return {"ok": True, "already_running": True, "dailies": self.dailies.snapshot()}
+            tasks = body.get("tasks") if isinstance(body, dict) else None
+            effective_tasks = tasks if tasks is not None else "all"
+            if not normalize_tasks(effective_tasks):
+                raise ValueError("Select at least one daily task")
             patch = body.get("config") if isinstance(body.get("config"), dict) else None
             if patch is not None:
                 cfg = self.config.set_dailies_config(patch)
             else:
                 cfg = normalize_dailies_config(self.config.load_settings().get("dailies_config"))
-            tasks = body.get("tasks") if isinstance(body, dict) else None
+            today_utc = time.strftime("%Y-%m-%d", time.gmtime())
+            stale = (
+                raw_acc is None
+                or (loaded_at > 0.0 and (time.monotonic() - loaded_at) > 300.0)
+                or (bool(loaded_day) and loaded_day != today_utc)
+            )
             snap = self.dailies.start(
                 client,
-                tasks=tasks if tasks is not None else "all",
+                tasks=effective_tasks,
                 config=cfg,
                 raw_account=raw_acc,
-                on_account_refresh=self._merge_refreshed_account,
+                on_account_refresh=lambda data: self._merge_refreshed_account(data, source=client),
+                account_stale=stale,
             )
             return {"ok": True, "dailies": snap, "dailies_config": cfg}
 
@@ -1215,7 +1474,7 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
         def _send_file(self, path: Path | None) -> None:
             target = path if (path is not None and path.is_file()) else None
             if target is None:
-                self._send_json(404, {"ok": False, "error": "Not found", "detail": "Not found"})
+                self._send_json(404, {"ok": False, "error": "Not found"})
                 return
             ext = target.suffix.lower()
             ctype = _MIME_OVERRIDES.get(ext) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
@@ -1225,12 +1484,12 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
 
         def _send_subdir_file(self, subdir: str, fname: str, ext: str) -> None:
             if not fname or "/" in fname or "\\" in fname or ".." in fname or not fname.endswith(ext):
-                self._send_json(404, {"ok": False, "error": "Not found", "detail": "Not found"})
+                self._send_json(404, {"ok": False, "error": "Not found"})
                 return
             base = (app_state.public_dir / subdir).resolve()
             cand = (base / fname).resolve()
             if not cand.is_relative_to(base):
-                self._send_json(404, {"ok": False, "error": "Not found", "detail": "Not found"})
+                self._send_json(404, {"ok": False, "error": "Not found"})
                 return
             self._send_file(cand)
 
@@ -1267,6 +1526,16 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                 return
             if path == "/styles.css":
                 self._send_file(app_state.public_dir / "styles.css")
+                return
+            if path == "/uql.js" or path == "/api/uql" or path.startswith("/api/uql/"):
+                if not sweepy_config.UQL_ENABLED:
+                    self._send_json(403, {"ok": False, "error": "uql_sealed", "detail": "UQL is not available"})
+                    return
+                if path == "/uql.js":
+                    self._send_file(app_state.public_dir / "uql.js")
+                    return
+            if path in ("/veterans.js", "/data/lineage.json"):
+                self._send_file(app_state.public_dir / path[1:])
                 return
             if path == "/app.js":
                 self._send_file(app_state.public_dir / "app.js")
@@ -1332,6 +1601,16 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                         return
                     self._send_json(200, export)
                     return
+                if path == "/api/utilities/veterans":
+                    qs = parse_qs(target.query)
+                    if not sweepy_config.UQL_ENABLED and any(
+                        str(v).strip() for k in ("uql", "query") for v in qs.get(k, [])
+                    ):
+                        self._send_json(403, {"ok": False, "error": "uql_sealed", "detail": "UQL is not available"})
+                        return
+                    fresh = qs.get("fresh") == ["1"]
+                    self._send_json(200, app_state.veteran_roster(refresh=fresh))
+                    return
                 if path == "/api/account/summary":
                     fresh = parse_qs(target.query).get("fresh") == ["1"]
                     self._send_json(200, app_state.account_summary(refresh=fresh))
@@ -1371,7 +1650,8 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                 self._send_json(502, {"ok": False, "error": str(exc)})
                 return
             except Exception as exc:
-                self._send_json(400, {"ok": False, "error": str(exc)})
+                status = 429 if getattr(exc, "code", None) == 429 else 400
+                self._send_json(status, {"ok": False, "error": str(exc)})
                 return
 
             self._send_json(404, {"ok": False, "error": f"Unknown route: {path}"})
@@ -1389,6 +1669,9 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
             if not self._validate_local_request(is_post=True):
                 return
             path = urlsplit(self.path).path
+            if not sweepy_config.UQL_ENABLED and (path == "/api/uql" or path.startswith("/api/uql/")):
+                self._send_json(403, {"ok": False, "error": "uql_sealed", "detail": "UQL is not available"})
+                return
             try:
                 body = self._read_json_body()
                 if path == "/api/config/brain":
@@ -1439,6 +1722,14 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                 if path == "/api/career/runner/stop":
                     self._send_json(200, app_state.stop_runner())
                     return
+                if path == "/api/utilities/veterans/transfer":
+                    if not sweepy_config.UQL_ENABLED and any(
+                        str(body.get(k) or "").strip() for k in ("uql", "query")
+                    ):
+                        self._send_json(403, {"ok": False, "error": "uql_sealed", "detail": "UQL is not available"})
+                        return
+                    self._send_json(200, app_state.transfer_veterans(body))
+                    return
                 if path == "/api/utilities/dailies/config":
                     self._send_json(200, app_state.set_dailies_config(body))
                     return
@@ -1458,7 +1749,8 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
             except Exception as exc:
-                self._send_json(400, {"ok": False, "error": str(exc)})
+                status = 429 if getattr(exc, "code", None) == 429 else 400
+                self._send_json(status, {"ok": False, "error": str(exc)})
                 return
 
             self._send_json(404, {"ok": False, "error": f"Unknown route: {path}"})
@@ -1586,20 +1878,24 @@ def _reclaim_port(port: int) -> bool:
             _terminate(pid, force=True)
         if not _port_released(port, 2.0):
             return False
-    print("Sweepy killed", file=sys.stderr, flush=True)
+    print("Stopped existing Sweepy process", file=sys.stderr, flush=True)
     return True
+
+
+class _LocalThreadingHTTPServer(ThreadingHTTPServer):
+    block_on_close = False
 
 
 def _bind_local(host: str, port: int, handler_cls: type[BaseHTTPRequestHandler]) -> ThreadingHTTPServer:
     try:
-        return ThreadingHTTPServer((host, port), handler_cls)
+        return _LocalThreadingHTTPServer((host, port), handler_cls)
     except OSError as exc:
         if exc.errno != errno.EADDRINUSE:
             raise
         if not _reclaim_port(port):
             holders = ", ".join(str(pid) for pid in _listener_pids(port)) or "unknown"
             raise OSError(errno.EADDRINUSE, f"port {port} is held by another process (pid {holders})") from exc
-        return ThreadingHTTPServer((host, port), handler_cls)
+        return _LocalThreadingHTTPServer((host, port), handler_cls)
 
 
 class SweepyWebServer:
@@ -1617,6 +1913,8 @@ class SweepyWebServer:
         self.httpd = _bind_local(host, int(port), handler_cls)
         self.host = str(self.httpd.server_address[0])
         self.port = int(self.httpd.server_address[1])
+        self._close_lock = threading.Lock()
+        self._closed = False
 
     @property
     def url(self) -> str:
@@ -1625,7 +1923,21 @@ class SweepyWebServer:
     def serve_forever(self) -> None:
         self.httpd.serve_forever()
 
-    def shutdown(self) -> None:
+    def stop_serving(self) -> None:
         self.httpd.shutdown()
-        self.httpd.server_close()
-        self.state.close()
+
+    def close(self) -> None:
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            self.httpd.server_close()
+        finally:
+            self.state.close()
+
+    def shutdown(self) -> None:
+        try:
+            self.stop_serving()
+        finally:
+            self.close()

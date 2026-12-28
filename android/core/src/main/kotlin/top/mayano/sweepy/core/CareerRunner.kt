@@ -33,7 +33,7 @@ class CareerRunner(
         private set
     private var cmOptions: LinkedHashMap<String, Any?>? = null
     private var parentOptions: LinkedHashMap<String, Any?>? = null
-    private var scenarioId: Int = 3
+    private var scenarioId: Int = 5
     private var expectedScenarioId: Int? = null
     private var modelMode: String = DEFAULT_MODEL_MODE
 
@@ -152,6 +152,7 @@ class CareerRunner(
     }
 
     fun snapshot(): LinkedHashMap<String, Any?> = lock.withLock {
+        val light = JsonCodec.asMap(_latestAccountData?.get("single_mode_chara_light") ?: _latestAccountData?.get("single_mode_chara"))
         val elapsedSec = if (startedAtNano != null) {
             val endNs = endedAtNano ?: System.nanoTime()
             maxOf(0.0, (endNs - startedAtNano!!) / 1_000_000_000.0)
@@ -189,6 +190,7 @@ class CareerRunner(
             ),
             "aptitudes" to telemetryAptitudes?.let { LinkedHashMap(it) },
             "race_history" to telemetryRaceHistory.map { LinkedHashMap(it) },
+            "single_mode_chara_id" to JsonCodec.asLong(light?.get("single_mode_chara_id")),
             "card_id" to telemetryCardId,
             "support_card_ids" to telemetrySupportCardIds.toList(),
             "api_calls" to apiCalls,
@@ -242,10 +244,7 @@ class CareerRunner(
         val expectedScen = validateRequestedSelection(scenarioId, resolvedMode)
         val latch: CountDownLatch
         lock.withLock {
-            val t = workerThread
-            if (_running && t != null && t.isAlive) {
-                throw IllegalStateException("Runner already running")
-            }
+            if (_running) throw IllegalStateException("Runner already running")
             resetRunState(
                 burnClocks = burnClocks,
                 cmOptions = cmOptions,
@@ -274,11 +273,20 @@ class CareerRunner(
                 }
             },
             "sweepy-career-runner",
-        ).apply {
-            isDaemon = true
-            start()
-        }
+        ).apply { isDaemon = true }
         workerThread = t
+        try {
+            t.start()
+        } catch (exc: RuntimeException) {
+            lock.withLock {
+                _running = false
+                _status = "error"
+                endedAtNano = System.nanoTime()
+            }
+            latch.countDown()
+            onRunningChanged?.invoke(false)
+            throw exc
+        }
     }
 
     fun runSync(
@@ -372,7 +380,7 @@ class CareerRunner(
         this.cmOptions = cmOptions?.let { LinkedHashMap(it) }
         this.parentOptions = parentOptions?.let { LinkedHashMap(it) }
         this.expectedScenarioId = scenarioId
-        this.scenarioId = scenarioId ?: 3
+        this.scenarioId = scenarioId ?: 5
         this.modelMode = normalizeModelMode(mode, DEFAULT_MODEL_MODE)
         _finished = false
         _stopped = false
@@ -542,15 +550,24 @@ class CareerRunner(
     }
 
     private fun scenarioEp(op: String): String {
-        val prefix = SCENARIO_PREFIXES[scenarioId] ?: "single_mode_live"
+        val prefix = SCENARIO_PREFIXES[scenarioId] ?: "single_mode_venus"
         return "$prefix/$op"
     }
 
-    private fun loadCareer(scenarioId: Int? = null): LinkedHashMap<String, Any?> {
+    private fun loadCareer(expected: Map<String, Any?>?, clockCheck: Boolean = false): LinkedHashMap<String, Any?> {
         checkStop()
         lock.withLock { apiCalls += 1 }
         val c = client ?: throw IllegalStateException("Client not initialized")
-        return c.loadCareer(scenarioId ?: this.scenarioId)
+        val loaded = normalizeCareerState(unwrapEnvelope(c.loadCareer(scenarioId)))
+        val chara = JsonCodec.asMap(loaded["chara_info"]).orEmpty()
+        if (chara.isEmpty() && !clockCheck) throw IllegalStateException("Career load returned no active trainee")
+        val expectedId = JsonCodec.asLong(expected?.get("single_mode_chara_id"))
+        val actualId = JsonCodec.asLong(chara["single_mode_chara_id"])
+        val scenario = JsonCodec.asInt(chara["scenario_id"], scenarioId)
+        if ((expectedId > 0 && actualId > 0 && expectedId != actualId) || (scenario > 0 && scenario != scenarioId)) {
+            throw IllegalStateException("Active career changed. Refresh and resume the new career.")
+        }
+        return loaded
     }
 
     private fun recordHistory(turn: Int, kind: String, action: String, detail: String = "") {
@@ -860,7 +877,11 @@ class CareerRunner(
             val chara = JsonCodec.asMap(normalized["chara_info"]) ?: emptyMap()
             var inferredScen = JsonCodec.asInt(chara["scenario_id"], 0)
             if (inferredScen !in SCENARIO_PREFIXES) {
-                inferredScen = if (JsonCodec.asMap(normalized["venus_data_set"]) != null) 5 else 3
+                if (inferredScen == 0 && JsonCodec.asMap(normalized["venus_data_set"]) != null) {
+                    inferredScen = 5
+                } else if (!isScenarioSupported(inferredScen)) {
+                    throw IllegalStateException("Career scenario $inferredScen is not supported (only Grand Masters is supported)")
+                }
             }
             if (expectedScenarioId != null && inferredScen != expectedScenarioId) {
                 throw IllegalStateException(
@@ -899,9 +920,9 @@ class CareerRunner(
         }
         val activeLight = JsonCodec.asMap(acct["single_mode_chara_light"] ?: acct["single_mode_chara"])
         if (activeLight != null && JsonCodec.asLong(activeLight["single_mode_chara_id"], 0L) > 0L) {
-            val activeScen = JsonCodec.asInt(activeLight["scenario_id"], 3)
+            val activeScen = JsonCodec.asInt(activeLight["scenario_id"], 0)
             if (!isScenarioSupported(activeScen)) {
-                throw IllegalStateException("Career scenario $activeScen is not supported (expected Grand Live 3 or Grand Masters 5)")
+                throw IllegalStateException("Career scenario $activeScen is not supported (only Grand Masters is supported)")
             }
             if (expectedScenarioId != null && activeScen != expectedScenarioId) {
                 throw IllegalStateException(
@@ -914,7 +935,7 @@ class CareerRunner(
             scenarioId = activeScen
             client?.setScenario(activeScen)
             sleepEndpointPacing(scenarioEp("load"), allowDistraction = false)
-            val loaded = normalizeCareerState(unwrapEnvelope(loadCareer(activeScen)))
+            val loaded = loadCareer(activeLight)
             updateTelemetry(loaded)
             val turn = JsonCodec.asInt(JsonCodec.asMap(loaded["chara_info"])?.get("turn"), 1)
             recordHistory(turn, "Resume", "Resumed active ${scenarioLabel(activeScen)} career", "Turn $turn")
@@ -922,6 +943,18 @@ class CareerRunner(
         }
 
         throw IllegalStateException("no active career (start one in-game)")
+    }
+
+    private fun applyEventResult(state: LinkedHashMap<String, Any?>, result: Map<String, Any?>) {
+        val pending = JsonCodec.asList(state["unchecked_event_array"])
+        val turn = JsonCodec.asMap(state["chara_info"])?.get("turn")
+        mergeCareerState(state, unwrapEnvelope(result))
+        if (!pending.isNullOrEmpty() && state["unchecked_event_array"] == pending) {
+            reloadCareerState(state, updateTelemetryFlag = false)
+            if (state["unchecked_event_array"] == pending && JsonCodec.asMap(state["chara_info"])?.get("turn") == turn) {
+                throw IllegalStateException("Event queue unchanged after reload")
+            }
+        }
     }
 
     private fun drainSingleChoiceEvents(state: LinkedHashMap<String, Any?>): Boolean {
@@ -950,8 +983,8 @@ class CareerRunner(
                     "current_turn" to turn,
                 ),
             )
-            mergeCareerState(state, unwrapEnvelope(res))
             if (storyInt > 0) pendingDrainedStories.add(storyInt)
+            applyEventResult(state, res)
             updateTelemetry(state)
         }
         throw IllegalStateException("64 undrained single-choice events in a row")
@@ -1018,8 +1051,9 @@ class CareerRunner(
         for (attempt in retryCounts.indices) {
             checkStop()
             val charaNow = JsonCodec.asMap(state["chara_info"]) ?: chara
-            if (JsonCodec.asInt(charaNow["playing_state"], 0) != 6) return true
             val turnNow = JsonCodec.asInt(charaNow["turn"], turnInit).coerceAtLeast(1)
+            if (JsonCodec.asInt(charaNow["playing_state"]) != 6 || turnNow != turnInit ||
+                !JsonCodec.asList(state["unchecked_event_array"]).isNullOrEmpty()) return true
             val mgResult = buildCraneResult(charaNow, retryCounts[attempt])
             if (attempt == 0) {
                 sleepEndpointPacing(endpoint, itemCount = retryCounts[attempt])
@@ -1035,7 +1069,7 @@ class CareerRunner(
                     ),
                 )
             } catch (exc: StateRecoveryException) {
-                if (attempt + 1 >= retryCounts.size) throw exc
+                if (!exc.isActionRejection() || attempt + 1 >= retryCounts.size) throw exc
                 val gotTry = JsonCodec.asInt(mgResult["result_value"], 0)
                 val nextCount = retryCounts[attempt + 1]
                 recordHistory(
@@ -1049,6 +1083,10 @@ class CareerRunner(
                 continue
             }
             mergeCareerState(state, unwrapEnvelope(res))
+            if (JsonCodec.asInt(JsonCodec.asMap(state["chara_info"])?.get("playing_state")) == 6 &&
+                JsonCodec.asList(state["unchecked_event_array"]).isNullOrEmpty()) {
+                reloadCareerState(state, updateTelemetryFlag = false)
+            }
             updateTelemetry(state)
             val got = JsonCodec.asInt(mgResult["result_value"], 0)
             val label = if (got > 0) "Won claw machine ($got plushies)" else "Completed claw machine"
@@ -1119,14 +1157,51 @@ class CareerRunner(
         return totalAvail to minOf(freeClocks, totalAvail)
     }
 
-    private fun refreshHomeInfoForClock(state: LinkedHashMap<String, Any?>) {
+    internal fun applyContinue(state: LinkedHashMap<String, Any?>, data: Map<String, Any?>, contType: Int) {
+        val home = JsonCodec.asMap(state["home_info"]).orEmpty()
+        val before = alarmClockInventory.takeIf { alarmClockInventoryKnown }
+        lock.withLock { clocksUsed++ }
+        syncAlarmClockInventory(data)
+        if (contType == 2 && before != null) {
+            alarmClockInventory = minOf(alarmClockInventory, (before - 1).coerceAtLeast(0))
+        }
+        mergeCareerState(state, data)
+        val current = LinkedHashMap(JsonCodec.asMap(state["home_info"]).orEmpty())
+        for (key in listOf("available_continue_num", "available_free_continue_num")) {
+            val previous = JsonCodec.asLongOrNull(home[key]) ?: continue
+            val used = if (key == "available_continue_num" || contType == 1) 1 else 0
+            val remaining = (previous.toInt() - used).coerceAtLeast(0)
+            current[key] = JsonCodec.asInt(current[key], remaining).coerceIn(0, remaining)
+        }
+        if (current.isNotEmpty()) state["home_info"] = current
+    }
+
+    private fun refreshHomeInfoForClock(state: LinkedHashMap<String, Any?>): Boolean {
         val home = JsonCodec.asMap(state["home_info"]) ?: emptyMap()
         val rawAvail = home["available_continue_num"]
         val hasAvail = rawAvail != null && rawAvail !is Boolean && JsonCodec.asLongOrNull(rawAvail) != null
         if (!hasAvail || JsonCodec.asInt(rawAvail, 0) > 0) {
-            val fresh = normalizeCareerState(unwrapEnvelope(loadCareer(scenarioId)))
+            val current = JsonCodec.asMap(state["chara_info"]).orEmpty()
+            val fresh = loadCareer(current, clockCheck = true)
+            val chara = JsonCodec.asMap(fresh["chara_info"]).orEmpty()
+            val turn = JsonCodec.asInt(current["turn"])
+            val phase = JsonCodec.asInt(current["playing_state"])
+            if ((phase == 3 || phase == 14) &&
+                (JsonCodec.asInt(chara["turn"], turn) != turn || JsonCodec.asInt(chara["playing_state"], phase) != phase)) {
+                state.clear()
+                state.putAll(fresh)
+                updateTelemetry(state)
+                return false
+            }
             JsonCodec.asMap(fresh["home_info"])?.let { state["home_info"] = it }
         }
+        return true
+    }
+
+    private fun racePhaseAfterReload(state: Map<String, Any?>, turn: Int, expected: Int): Int {
+        val chara = JsonCodec.asMap(state["chara_info"])
+        if (JsonCodec.asInt(chara?.get("turn"), turn) != turn) return 0
+        return JsonCodec.asInt(chara?.get("playing_state"), expected)
     }
 
     private fun decodeRacePayload(
@@ -1163,7 +1238,7 @@ class CareerRunner(
         resetMasterSquare: Boolean = true,
         updateTelemetryFlag: Boolean = true,
     ): LinkedHashMap<String, Any?> {
-        val loaded = normalizeCareerState(unwrapEnvelope(loadCareer(scenarioId)))
+        val loaded = loadCareer(JsonCodec.asMap(state["chara_info"]))
         state.clear()
         state.putAll(loaded)
         if (clearReward) state.remove("race_reward_info")
@@ -1198,7 +1273,7 @@ class CareerRunner(
         val targetRank = if (rawTargetRank == null || rawTargetRank is Boolean) {
             18
         } else {
-            JsonCodec.asInt(rawTargetRank, 18).coerceAtMost(18)
+            JsonCodec.asInt(rawTargetRank, 18).coerceIn(0, 18)
         }
         var phase = (params["phase"] ?: "start").toString().ifBlank { "start" }
 
@@ -1274,7 +1349,7 @@ class CareerRunner(
             }
         }
 
-        var rank = 1
+        var rank = 0
         val smCid = JsonCodec.asLong(JsonCodec.asMap(state["chara_info"])?.get("single_mode_chara_id"), 0L)
 
         if (phase == "start") {
@@ -1287,7 +1362,12 @@ class CareerRunner(
                 } catch (exc: StateRecoveryException) {
                     when (exc.code) {
                         102 -> {
-                            startRes = linkedMapOf("data" to reloadCareerState(state))
+                            val loaded = reloadCareerState(state)
+                            when (racePhaseAfterReload(loaded, turn, 3)) {
+                                4 -> phase = "out"
+                                3 -> startRes = linkedMapOf("data" to loaded)
+                                else -> return
+                            }
                             break
                         }
                         1503 -> {
@@ -1351,162 +1431,163 @@ class CareerRunner(
                 if (pid <= 0 && decodedPid > 0) {
                     pid = decodedPid
                 }
+                phase = "end"
+            }
+        } else if (phase == "end") {
+            rank = decodeRacePayload(state, state, smCid, 0, allowStateScenario = true).first
+        }
 
-                val canClock: Boolean
-                val clockLimit: Int
-                if (scenarioId == 4 && burnClocks) {
-                    canClock = true
-                    clockLimit = 1
-                } else {
-                    canClock = mandatory && targetRank < 18
-                    clockLimit = targetRank
-                }
+        if (phase == "end" && rank > 0) {
+            val canClock: Boolean
+            val clockLimit: Int
+            if (scenarioId == 4 && burnClocks) {
+                canClock = true
+                clockLimit = 1
+            } else {
+                canClock = mandatory && targetRank < 18
+                clockLimit = targetRank
+            }
 
-                if (canClock && rank > clockLimit) {
-                    refreshHomeInfoForClock(state)
-                }
-                var (clocksAvailable, freeClocks) = clocksBudget(state)
-                var refusedOnce = false
-                var skipToOut = false
-                while (canClock && rank > clockLimit && clocksAvailable > 0) {
-                    val contType = if (freeClocks > 0) 1 else 2
-                    sleepEndpointPacing(scenarioEp("continue"))
-                    var needRaceRestart = false
-                    var contRes: LinkedHashMap<String, Any?>? = null
-                    try {
-                        contRes = rpc(
-                            scenarioEp("continue"),
-                            linkedMapOf("current_turn" to turn, "continue_type" to contType),
-                        )
-                    } catch (exc: StateRecoveryException) {
-                        when (exc.code) {
-                            1503 -> {
-                                reloginAndReload(state, "Date changed (1503) during clock retry")
-                                val curChara = JsonCodec.asMap(state["chara_info"]) ?: emptyMap()
-                                turn = JsonCodec.asInt(curChara["turn"], turn)
-                                val curPs = JsonCodec.asInt(curChara["playing_state"], 0)
-                                if (curPs == 4) {
-                                    skipToOut = true
-                                    break
-                                }
-                                if (curPs == 2) {
-                                    needRaceRestart = true
-                                } else if (state["race_start_info"] == null && curPs !in setOf(2, 3, 4)) {
-                                    return
-                                } else {
-                                    val nextBudget = clocksBudget(state)
-                                    clocksAvailable = nextBudget.first
-                                    freeClocks = nextBudget.second
-                                    if (refusedOnce || clocksAvailable <= 0) break
-                                    refusedOnce = true
-                                    continue
-                                }
+            if (canClock && rank > clockLimit && !refreshHomeInfoForClock(state)) return
+            var (clocksAvailable, freeClocks) = clocksBudget(state)
+            var refusedOnce = false
+            var skipToOut = false
+            while (canClock && rank > clockLimit && clocksAvailable > 0) {
+                val contType = if (freeClocks > 0) 1 else 2
+                sleepEndpointPacing(scenarioEp("continue"))
+                var needRaceRestart = false
+                var contRes: LinkedHashMap<String, Any?>? = null
+                try {
+                    contRes = rpc(
+                        scenarioEp("continue"),
+                        linkedMapOf("current_turn" to turn, "continue_type" to contType),
+                    )
+                } catch (exc: StateRecoveryException) {
+                    when (exc.code) {
+                        1503 -> {
+                            reloginAndReload(state, "Date changed (1503) during clock retry")
+                            val curChara = JsonCodec.asMap(state["chara_info"]) ?: emptyMap()
+                            turn = JsonCodec.asInt(curChara["turn"], turn)
+                            val curPs = JsonCodec.asInt(curChara["playing_state"], 0)
+                            if (curPs == 4) {
+                                skipToOut = true
+                                break
                             }
-                            102, 208 -> {
-                                sleepErrorRetry(if (exc.code == 208) "cooltime" else "dialog", 0)
-                                reloadCareerState(state)
-                                val curChara = JsonCodec.asMap(state["chara_info"]) ?: emptyMap()
-                                turn = JsonCodec.asInt(curChara["turn"], turn)
-                                val curPs = JsonCodec.asInt(curChara["playing_state"], 0)
-                                if (curPs == 4) {
-                                    skipToOut = true
-                                    break
-                                }
-                                if (curPs == 2) {
-                                    needRaceRestart = true
-                                } else if (state["race_start_info"] == null && curPs !in setOf(2, 3, 4)) {
-                                    return
-                                } else {
-                                    break
-                                }
+                            if (curPs == 2) {
+                                needRaceRestart = true
+                            } else if (state["race_start_info"] == null && curPs !in setOf(2, 3, 4)) {
+                                return
+                            } else {
+                                val nextBudget = clocksBudget(state)
+                                clocksAvailable = nextBudget.first
+                                freeClocks = nextBudget.second
+                                if (refusedOnce || clocksAvailable <= 0) break
+                                refusedOnce = true
+                                continue
                             }
-                            205 -> {
-                                reloadCareerState(state)
-                                val curChara = JsonCodec.asMap(state["chara_info"]) ?: emptyMap()
-                                val curTurn = JsonCodec.asInt(curChara["turn"], turn)
-                                val curPs = JsonCodec.asInt(curChara["playing_state"], 0)
-                                recordRejectedProgram(curTurn, pid)
-                                turn = curTurn
-                                if (curPs == 4) {
-                                    skipToOut = true
-                                    break
-                                }
-                                if (curPs == 2) {
-                                    needRaceRestart = true
-                                } else if (state["race_start_info"] == null) {
-                                    return
-                                } else {
-                                    val nextBudget = clocksBudget(state)
-                                    clocksAvailable = nextBudget.first
-                                    freeClocks = nextBudget.second
-                                    val nextContType = if (freeClocks > 0) 1 else 2
-                                    if (refusedOnce || clocksAvailable <= 0 || nextContType == contType) break
-                                    refusedOnce = true
-                                    sleepRetryPacing(650L, 1450L)
-                                    continue
-                                }
-                            }
-                            else -> throw exc
                         }
+                        102, 208 -> {
+                            sleepErrorRetry(if (exc.code == 208) "cooltime" else "dialog", 0)
+                            reloadCareerState(state)
+                            val curChara = JsonCodec.asMap(state["chara_info"]) ?: emptyMap()
+                            turn = JsonCodec.asInt(curChara["turn"], turn)
+                            val curPs = JsonCodec.asInt(curChara["playing_state"], 0)
+                            if (curPs == 4) {
+                                skipToOut = true
+                                break
+                            }
+                            if (curPs == 2) {
+                                needRaceRestart = true
+                            } else if (state["race_start_info"] == null && curPs !in setOf(2, 3, 4)) {
+                                return
+                            } else {
+                                break
+                            }
+                        }
+                        205 -> {
+                            reloadCareerState(state)
+                            val curChara = JsonCodec.asMap(state["chara_info"]) ?: emptyMap()
+                            val curTurn = JsonCodec.asInt(curChara["turn"], turn)
+                            val curPs = JsonCodec.asInt(curChara["playing_state"], 0)
+                            recordRejectedProgram(curTurn, pid)
+                            turn = curTurn
+                            if (curPs == 4) {
+                                skipToOut = true
+                                break
+                            }
+                            if (curPs == 2) {
+                                needRaceRestart = true
+                            } else if (state["race_start_info"] == null) {
+                                return
+                            } else {
+                                val nextBudget = clocksBudget(state)
+                                clocksAvailable = nextBudget.first
+                                freeClocks = nextBudget.second
+                                val nextContType = if (freeClocks > 0) 1 else 2
+                                if (refusedOnce || clocksAvailable <= 0 || nextContType == contType) break
+                                refusedOnce = true
+                                sleepRetryPacing(650L, 1450L)
+                                continue
+                            }
+                        }
+                        else -> throw exc
                     }
-                    if (!needRaceRestart && contRes != null) {
-                        lock.withLock { clocksUsed += 1 }
-                        if (contType == 1) {
-                            freeClocks = (freeClocks - 1).coerceAtLeast(0)
-                        } else {
-                            alarmClockInventory = (alarmClockInventory - 1).coerceAtLeast(0)
-                        }
-                        clocksAvailable = (clocksAvailable - 1).coerceAtLeast(0)
+                }
+                if (!needRaceRestart && contRes != null) {
+                    applyContinue(state, unwrapEnvelope(contRes), contType)
+                }
+                val remaining = clocksBudget(state)
+                clocksAvailable = minOf(clocksAvailable - 1, remaining.first)
+                freeClocks = minOf(freeClocks - (if (contType == 1) 1 else 0), remaining.second)
+                if (drainSingleChoiceEvents(state)) return
 
-                        val contData = unwrapEnvelope(contRes)
-                        syncAlarmClockInventory(contData)
-                        mergeCareerState(state, contData)
-                        if (JsonCodec.asMap(contData["home_info"]) != null || contData["user_item"] != null) {
-                            val refreshedBudget = clocksBudget(state)
-                            clocksAvailable = refreshedBudget.first
-                            freeClocks = refreshedBudget.second
-                        }
-
-                        if (drainSingleChoiceEvents(state)) return
-                    }
-
-                    sleepEndpointPacing(scenarioEp("race_start"), scale = 0.82)
-                    val retryRes: LinkedHashMap<String, Any?> = try {
-                        rpc(scenarioEp("race_start"), linkedMapOf("is_short" to 1, "current_turn" to turn))
-                    } catch (exc: StateRecoveryException) {
-                        when (exc.code) {
-                            102 -> linkedMapOf("data" to reloadCareerState(state))
-                            1503 -> linkedMapOf("data" to reloginAndReload(state, "Date changed (1503) during clock race restart"))
-                            in RACE_SIM_RETRY_CODES, 208 -> {
-                                sleepErrorRetry(if (exc.code == 208) "cooltime" else "dialog", 0)
-                                val reloaded = reloadCareerState(state)
-                                if (JsonCodec.asInt(JsonCodec.asMap(state["chara_info"])?.get("playing_state"), 0) == 2) {
-                                    rpc(scenarioEp("race_start"), linkedMapOf("is_short" to 1, "current_turn" to turn))
-                                } else {
-                                    linkedMapOf("data" to reloaded)
-                                }
-                            }
-                            205 -> {
-                                val reloaded = reloadCareerState(state)
-                                val curPs = JsonCodec.asInt(JsonCodec.asMap(state["chara_info"])?.get("playing_state"), 0)
-                                if (curPs == 4) {
+                sleepEndpointPacing(scenarioEp("race_start"), scale = 0.82)
+                val retryRes: LinkedHashMap<String, Any?> = try {
+                    rpc(scenarioEp("race_start"), linkedMapOf("is_short" to 1, "current_turn" to turn))
+                } catch (exc: StateRecoveryException) {
+                    when (exc.code) {
+                        102, 1503 -> {
+                            val loaded = if (exc.code == 1503) {
+                                reloginAndReload(state, "Date changed (1503) during clock race restart")
+                            } else reloadCareerState(state)
+                            when (racePhaseAfterReload(loaded, turn, 3)) {
+                                4 -> {
                                     skipToOut = true
                                     break
                                 }
-                                if (state["race_start_info"] == null && curPs !in setOf(2, 3, 4)) return
+                                3 -> loaded
+                                else -> return
+                            }
+                        }
+                        in RACE_SIM_RETRY_CODES, 208 -> {
+                            sleepErrorRetry(if (exc.code == 208) "cooltime" else "dialog", 0)
+                            val reloaded = reloadCareerState(state)
+                            if (JsonCodec.asInt(JsonCodec.asMap(state["chara_info"])?.get("playing_state"), 0) == 2) {
+                                rpc(scenarioEp("race_start"), linkedMapOf("is_short" to 1, "current_turn" to turn))
+                            } else {
                                 linkedMapOf("data" to reloaded)
                             }
-                            else -> throw exc
                         }
+                        205 -> {
+                            val reloaded = reloadCareerState(state)
+                            val curPs = JsonCodec.asInt(JsonCodec.asMap(state["chara_info"])?.get("playing_state"), 0)
+                            if (curPs == 4) {
+                                skipToOut = true
+                                break
+                            }
+                            if (state["race_start_info"] == null && curPs !in setOf(2, 3, 4)) return
+                            linkedMapOf("data" to reloaded)
+                        }
+                        else -> throw exc
                     }
-                    val retryData = unwrapEnvelope(retryRes)
-                    mergeCareerState(state, retryData)
-                    rank = decodeRacePayload(retryData, state, smCid, rank).first
-                    val curClocks = lock.withLock { clocksUsed }
-                    recordHistory(turn, "Race", "Clock used · retry $curClocks", "Program $pid · rank $rank")
                 }
-                phase = if (skipToOut) "out" else "end"
+                val retryData = unwrapEnvelope(retryRes)
+                mergeCareerState(state, retryData)
+                rank = decodeRacePayload(retryData, state, smCid, 0).first
+                val curClocks = lock.withLock { clocksUsed }
+                recordHistory(turn, "Race", "Clock used · retry $curClocks", if (rank > 0) "Program $pid · rank $rank" else "Program $pid")
             }
+            if (skipToOut) phase = "out"
         }
 
         var resultRank = rank
@@ -1574,6 +1655,7 @@ class CareerRunner(
                         throw exc
                     } else {
                         val loaded = reloadCareerState(state)
+                        if (racePhaseAfterReload(loaded, turn, 4) != 4) return
                         if (state["race_start_info"] == null && state["race_reward_info"] == null) {
                             val curTurn = JsonCodec.asInt(JsonCodec.asMap(state["chara_info"])?.get("turn"), turn)
                             recordRejectedProgram(curTurn, pid)
@@ -1627,7 +1709,7 @@ class CareerRunner(
             }
             state.remove("race_reward_info")
             recordRejectedProgram(turn, pid)
-            if (pid > 0) {
+            if (pid > 0 && resultRank > 0) {
                 pendingSettledRaces.add(
                     linkedMapOf(
                         "turn" to turn,
@@ -1636,7 +1718,11 @@ class CareerRunner(
                     )
                 )
             }
-            recordHistory(turn, "Race", "Program $pid finished P$resultRank", "Rank $resultRank")
+            recordHistory(
+                turn, "Race",
+                if (resultRank > 0) "Program $pid finished P$resultRank" else "Program $pid finished",
+                if (resultRank > 0) "Rank $resultRank" else "Rank unavailable",
+            )
             val hasMulti = drainSingleChoiceEvents(state)
             val postTurn = JsonCodec.asInt(JsonCodec.asMap(state["chara_info"])?.get("turn"), 0)
             if (!hasMulti && postTurn <= turn) {
@@ -1651,7 +1737,7 @@ class CareerRunner(
         val chara = JsonCodec.asMap(state["chara_info"]) ?: emptyMap()
         var turn = JsonCodec.asInt(chara["turn"], JsonCodec.asInt(params["current_turn"], 1))
         var phase = (params["phase"] ?: "entry").toString().ifBlank { "entry" }
-        var rank = 1
+        var rank = 0
         val smCid = JsonCodec.asLong(chara["single_mode_chara_id"], 0L)
 
         if (phase == "entry") {
@@ -1698,7 +1784,12 @@ class CareerRunner(
                 } catch (exc: StateRecoveryException) {
                     when (exc.code) {
                         102 -> {
-                            startRes = linkedMapOf("data" to reloadCareerState(state))
+                            val loaded = reloadCareerState(state)
+                            when (racePhaseAfterReload(loaded, turn, 14)) {
+                                15 -> phase = "out"
+                                14 -> startRes = linkedMapOf("data" to loaded)
+                                else -> return
+                            }
                             break
                         }
                         1503 -> {
@@ -1762,7 +1853,7 @@ class CareerRunner(
         }
 
         if (phase == "end" && burnClocks && rank > 1) {
-            refreshHomeInfoForClock(state)
+            if (!refreshHomeInfoForClock(state)) return
             var (clocksAvailable, freeClocks) = clocksBudget(state)
             var refusedOnce = false
             while (burnClocks && rank > 1 && clocksAvailable > 0) {
@@ -1800,10 +1891,10 @@ class CareerRunner(
                         )
                         val retryData = unwrapEnvelope(retryRes)
                         mergeCareerState(state, retryData)
-                        rank = decodeRacePayload(retryData, state, smCid, rank).first
+                        rank = decodeRacePayload(retryData, state, smCid, 0).first
                         val nextBudget = clocksBudget(state)
-                        clocksAvailable = nextBudget.first
-                        freeClocks = nextBudget.second
+                        clocksAvailable = minOf(clocksAvailable - 1, nextBudget.first)
+                        freeClocks = minOf(freeClocks - (if (contType == 1) 1 else 0), nextBudget.second)
                         continue
                     }
                     val nextBudget = clocksBudget(state)
@@ -1816,26 +1907,11 @@ class CareerRunner(
                     continue
                 }
 
-                val curClocks = lock.withLock {
-                    clocksUsed += 1
-                    clocksUsed
-                }
-                if (contType == 1) {
-                    freeClocks = (freeClocks - 1).coerceAtLeast(0)
-                } else {
-                    alarmClockInventory = (alarmClockInventory - 1).coerceAtLeast(0)
-                }
-                clocksAvailable = (clocksAvailable - 1).coerceAtLeast(0)
-
-                val contData = unwrapEnvelope(contRes)
-                syncAlarmClockInventory(contData)
-                mergeCareerState(state, contData)
-                if (JsonCodec.asMap(contData["home_info"]) != null || contData["user_item"] != null) {
-                    val refreshedBudget = clocksBudget(state)
-                    clocksAvailable = refreshedBudget.first
-                    freeClocks = refreshedBudget.second
-                }
-
+                applyContinue(state, unwrapEnvelope(contRes), contType)
+                val curClocks = lock.withLock { clocksUsed }
+                val remaining = clocksBudget(state)
+                clocksAvailable = minOf(clocksAvailable - 1, remaining.first)
+                freeClocks = remaining.second
                 if (drainSingleChoiceEvents(state)) return
 
                 sleepEndpointPacing("single_mode_venus/venus_race_start", scale = 0.82)
@@ -1846,8 +1922,19 @@ class CareerRunner(
                     )
                 } catch (exc: StateRecoveryException) {
                     when (exc.code) {
-                        102 -> linkedMapOf("data" to reloadCareerState(state))
-                        1503 -> linkedMapOf("data" to reloginAndReload(state, "Date changed (1503) during GM clock restart"))
+                        102, 1503 -> {
+                            val loaded = if (exc.code == 1503) {
+                                reloginAndReload(state, "Date changed (1503) during GM clock restart")
+                            } else reloadCareerState(state)
+                            when (racePhaseAfterReload(loaded, turn, 14)) {
+                                15 -> {
+                                    phase = "out"
+                                    break
+                                }
+                                14 -> loaded
+                                else -> return
+                            }
+                        }
                         in RACE_SIM_RETRY_CODES, 208 -> {
                             sleepErrorRetry(if (exc.code == 208) "cooltime" else "dialog", 0)
                             val reloaded = reloadCareerState(state)
@@ -1872,8 +1959,8 @@ class CareerRunner(
                 }
                 val retryData = unwrapEnvelope(retryRes)
                 mergeCareerState(state, retryData)
-                rank = decodeRacePayload(retryData, state, smCid, rank).first
-                recordHistory(turn, "GM Race", "Clock used · retry $curClocks", "Grand Masters race · rank $rank")
+                rank = decodeRacePayload(retryData, state, smCid, 0).first
+                recordHistory(turn, "GM Race", "Clock used · retry $curClocks", if (rank > 0) "Grand Masters race · rank $rank" else "Grand Masters race")
             }
         }
 
@@ -1912,7 +1999,11 @@ class CareerRunner(
                             if (curPs == 15) linkedMapOf("data" to loaded)
                             else return
                         }
-                        102 -> linkedMapOf("data" to reloadCareerState(state))
+                        102 -> {
+                            val loaded = reloadCareerState(state)
+                            if (racePhaseAfterReload(loaded, turn, 15) != 15) return
+                            loaded
+                        }
                         else -> throw exc
                     }
                 }
@@ -1953,13 +2044,20 @@ class CareerRunner(
                 }
             }
             if (outRes == null) return
-            mergeCareerState(state, unwrapEnvelope(outRes), clearRace = true)
+            val outData = unwrapEnvelope(outRes)
+            mergeCareerState(state, outData, clearRace = true)
+            val venus = JsonCodec.asMap(state["venus_data_set"])
+            val reward = JsonCodec.asMap(outData["race_reward_info"])
+                ?: JsonCodec.asMap(JsonCodec.asMap(outData["venus_data_set"])?.get("race_reward_info"))
+                ?: if (resultRank == 0) JsonCodec.asMap(state["race_reward_info"] ?: venus?.get("race_reward_info")) else null
+            resultRank = JsonCodec.asInt(reward?.get("result_rank"), resultRank)
             state.remove("race_reward_info")
+            if (venus != null) state["venus_data_set"] = venus - setOf("race_start_info", "race_scenario", "race_reward_info")
             recordHistory(
                 turn,
                 "GM Race",
-                "Grand Masters race finished P$resultRank",
-                "Rank $resultRank",
+                if (resultRank > 0) "Grand Masters race finished P$resultRank" else "Grand Masters race finished",
+                if (resultRank > 0) "Rank $resultRank" else "Rank unavailable",
             )
             val hasMulti = drainSingleChoiceEvents(state)
             val postTurn = JsonCodec.asInt(JsonCodec.asMap(state["chara_info"])?.get("turn"), 0)
@@ -1970,6 +2068,9 @@ class CareerRunner(
             }
         }
     }
+
+    private fun StateRecoveryException.isActionRejection() =
+        !ambiguous && recovery != "abort" && code in setOf(102, 205, 2501)
 
     private fun executeRpcStep(params: Map<String, Any?>, state: LinkedHashMap<String, Any?>) {
         val endpoint = (params["endpoint"] ?: "").toString().trim()
@@ -2045,7 +2146,7 @@ class CareerRunner(
             val res = try {
                 rpc(endpoint, payload)
             } catch (exc: StateRecoveryException) {
-                if (exc.code !in setOf(102, 205, 2501)) throw exc
+                if (!exc.isActionRejection()) throw exc
                 rejectedWisdom = true
                 rejectedTurn = turn
                 reloadCareerState(state)
@@ -2067,6 +2168,7 @@ class CareerRunner(
             val reqTurn = JsonCodec.asInt(payload["current_turn"], turn)
             val rawSkillIds = JsonCodec.asList(payload["skill_id_array"])
             val skillIds = rawSkillIds?.mapNotNull { JsonCodec.asLongOrNull(it)?.toInt() }
+            var evCnt = skillIds?.size ?: 0
             val c = client ?: throw IllegalStateException("Client not initialized")
             sleepEndpointPacing(endpoint)
             val res: LinkedHashMap<String, Any?> = try {
@@ -2074,7 +2176,7 @@ class CareerRunner(
                 lock.withLock { apiCalls += 1 }
                 c.factorSelect(skillIdArray = skillIds, currentTurn = reqTurn)
             } catch (exc: StateRecoveryException) {
-                if (exc.code !in setOf(102, 205, 2501)) throw exc
+                if (!exc.isActionRejection()) throw exc
                 if (skillIds != null && skillIds.size > 1) {
                     var fallbackRes: LinkedHashMap<String, Any?>? = null
                     for (candSid in skillIds) {
@@ -2082,14 +2184,16 @@ class CareerRunner(
                             checkStop()
                             lock.withLock { apiCalls += 1 }
                             fallbackRes = c.factorSelect(skillIdArray = listOf(candSid), currentTurn = reqTurn)
+                            evCnt = 1
                             break
-                        } catch (_: StateRecoveryException) {
-                            continue
+                        } catch (rejected: StateRecoveryException) {
+                            if (!rejected.isActionRejection()) throw rejected
                         }
                     }
                     fallbackRes ?: run {
                         checkStop()
                         lock.withLock { apiCalls += 1 }
+                        evCnt = 0
                         c.factorSelect(skillIdArray = null, currentTurn = reqTurn)
                     }
                 } else {
@@ -2099,7 +2203,6 @@ class CareerRunner(
             }
             mergeCareerState(state, unwrapEnvelope(res))
             updateTelemetry(state)
-            val evCnt = skillIds?.size ?: 0
             recordHistory(turn, "Evolution", "Evolved $evCnt skill(s)", "Turn $turn")
             return
         }
@@ -2143,7 +2246,7 @@ class CareerRunner(
                 lock.withLock { apiCalls += 1 }
                 c.gainSkills(skillItems, reqTurn)
             } catch (exc: StateRecoveryException) {
-                if (exc.code !in setOf(102, 205, 2501)) throw exc
+                if (!exc.isActionRejection()) throw exc
                 if (skillItems.size > 1) {
                     var boughtAny = false
                     for ((skIdx, item) in skillItems.withIndex()) {
@@ -2161,7 +2264,7 @@ class CareerRunner(
                             mergeCareerState(state, unwrapEnvelope(resI))
                             boughtAny = true
                         } catch (excI: StateRecoveryException) {
-                            if (excI.code !in setOf(102, 205, 2501)) throw excI
+                            if (!excI.isActionRejection()) throw excI
                             val sid = JsonCodec.asInt(item["skill_id"], 0)
                             if (sid > 0 && sid !in rejectedSkills) {
                                 rejectedSkills.add(sid)
@@ -2212,12 +2315,14 @@ class CareerRunner(
             val partners = mutableListOf<Int>()
             var cmdType = 0
             val cmdArray = JsonCodec.asList(JsonCodec.asMap(state["home_info"])?.get("command_info_array"))
+                ?.takeIf { it.isNotEmpty() }
                 ?: JsonCodec.asList(JsonCodec.asMap(state["live_data_set"])?.get("command_info_array"))
                 ?: emptyList()
             for (item in cmdArray) {
                 val row = JsonCodec.asMap(item) ?: continue
-                val rowCid = JsonCodec.asInt(row["command_id"], -1)
-                if (rowCid == rawCmdId || rowCid == effCmdId) {
+                val rowCid = JsonCodec.asInt(row["command_id"]).takeIf { it > 0 }
+                    ?: JsonCodec.asInt(row["command_group_id"])
+                if (rowCid > 0 && rowCid == effCmdId) {
                     val pList = JsonCodec.asList(row["training_partner_array"]) ?: emptyList()
                     for (p in pList) {
                         JsonCodec.asLongOrNull(p)?.let { partners.add(it.toInt()) }
@@ -2240,7 +2345,7 @@ class CareerRunner(
                 rpc(endpoint, payload)
             } catch (exc: StateRecoveryException) {
                 val code = exc.code
-                if (code != 205 && code != 2501) throw exc
+                if (code == 102 || !exc.isActionRejection()) throw exc
                 val sameTurnCount = commandAttempts.count { it[0] == turn }
                 if (sameTurnCount >= 3) throw exc
                 commandAttempts.add(listOf(turn, effCmdId))
@@ -2255,22 +2360,24 @@ class CareerRunner(
                 return
             }
             val resData = unwrapEnvelope(res)
-            val cmdRes = JsonCodec.asMap(resData["command_result"]) ?: emptyMap()
+            val responseState = normalizeCareerState(resData)
+            val cmdRes = JsonCodec.asMap(responseState["command_result"]) ?: emptyMap()
             lastCommand = linkedMapOf(
                 "turn" to turn,
-                "command_id" to JsonCodec.asInt(cmdRes["command_id"], effCmdId),
+                "command_id" to (JsonCodec.asInt(cmdRes["command_id"]).takeIf { it > 0 }
+                    ?: JsonCodec.asInt(cmdRes["command_group_id"]).takeIf { it > 0 }
+                    ?: effCmdId),
                 "result_state" to JsonCodec.asInt(cmdRes["result_state"], 0),
                 "partners" to partners,
             )
             mergeCareerState(state, resData)
-            if (JsonCodec.asMap(state["home_info"]) == null || JsonCodec.asMap(state["chara_info"]) == null) {
+            if (JsonCodec.asMap(responseState["home_info"]) == null || JsonCodec.asMap(responseState["chara_info"]) == null) {
                 reloadCareerState(state, updateTelemetryFlag = false)
             }
             prevEndpointWasMasterSquare = false
             updateTelemetry(state)
             val (postTurn, postSum, postSp) = statSumAndSp(state["chara_info"])
             val trainingFailed = isTraining &&
-                JsonCodec.asMap(resData["chara_info"]) != null &&
                 preSum > 0 &&
                 postTurn > preTurn &&
                 (postSum < preSum || (postSum == preSum && postSp <= preSp))
@@ -2308,7 +2415,11 @@ class CareerRunner(
                 }
             }
             val res = rpc(endpoint, reqPayload)
-            mergeCareerState(state, unwrapEnvelope(res))
+            if (endpoint.endsWith("/check_event")) {
+                applyEventResult(state, res)
+            } else {
+                mergeCareerState(state, unwrapEnvelope(res))
+            }
             updateTelemetry(state)
             when {
                 endpoint.endsWith("/check_event") -> {
@@ -2357,9 +2468,7 @@ class CareerRunner(
                 recordHistory(curTurn, "Recovery", "$endpoint refused (205)", "Reloaded")
                 return
             }
-            val contData = unwrapEnvelope(res)
-            syncAlarmClockInventory(contData)
-            mergeCareerState(state, contData)
+            applyContinue(state, unwrapEnvelope(res), JsonCodec.asInt(payload["continue_type"]))
             updateTelemetry(state)
             recordHistory(turn, "RPC", endpoint, "Turn $turn")
             return
@@ -2378,6 +2487,7 @@ class CareerRunner(
         var statResets = 0
         var transientRetries = 0
         while (true) {
+            checkStop()
             syncRejectedSquares(state)
             val stripped = StateStripper.stripCareerState(state, scenarioId = scenarioId)
             val delta = linkedMapOf<String, Any?>(
@@ -2411,7 +2521,6 @@ class CareerRunner(
                     options.putAll(buildParentBrainOptions(defaultParentConfigMap()))
                 }
             }
-            resumePending = false
 
             val onGmWait: ((Map<String, Any?>) -> Unit)? = if (scenarioId == 5) {
                 { info ->
@@ -2472,6 +2581,8 @@ class CareerRunner(
                 turn = lock.withLock { telemetryTurn }
                 continue
             }
+            checkStop()
+            resumePending = false
             pendingDrainedStories.clear()
             pendingSettledRaces.clear()
             lastCommand = null
@@ -2497,8 +2608,9 @@ class CareerRunner(
     ) {
         this.client = umaClient
         this.brain = brainClient
-        umaClient.timing?.beginRun("career")
         try {
+            umaClient.timing?.beginRun("career")
+            checkStop()
             setViewerHash(umaClient)
             val state = bootstrapOrResumeState(initialState, accountData)
             resumePending = true
@@ -2608,41 +2720,50 @@ class CareerRunner(
                         throw IllegalStateException("6 consecutive recovery failures: ${exc.message}", exc)
                     }
 
-                    val retryKind = when {
-                        code == 1503 -> "day_change"
-                        code in RELOGIN_RECOVERY_CODES || mode in setOf("rebootstrap_and_reconcile", "replace_identity_and_rebootstrap") -> "session"
-                        code in setOf(205, 208, 2501, 2502) -> "cooltime"
-                        else -> "dialog"
-                    }
-                    sleepErrorRetry(retryKind, consecutiveRecoveries - 1)
-                    val needRelogin = mode in setOf("rebootstrap_and_reconcile", "replace_identity_and_rebootstrap") ||
-                        code in RELOGIN_RECOVERY_CODES ||
-                        consecutiveRecoveries >= 2
-                    try {
-                        if (needRelogin) {
-                            lock.withLock { apiCalls += 1 }
-                            val loginRes = umaClient.login(readInfo = false)
-                            syncAlarmClockInventory(unwrapEnvelope(loginRes))
-                            setViewerHash(umaClient)
+                    var recoveryCode = code
+                    var recoveryMode = mode
+                    while (true) {
+                        checkStop()
+                        val retryKind = when {
+                            recoveryCode == 1503 -> "day_change"
+                            recoveryCode in RELOGIN_RECOVERY_CODES || recoveryMode in setOf("rebootstrap_and_reconcile", "replace_identity_and_rebootstrap") -> "session"
+                            recoveryCode in setOf(205, 208, 2501, 2502) -> "cooltime"
+                            else -> "dialog"
                         }
-                        reloadCareerState(state, updateTelemetryFlag = false)
-                        reconcileRejectedSquare(exc, state)
-                        updateTelemetry(state)
-                    } catch (recExc: StateRecoveryException) {
-                        val recMode = recExc.recovery?.takeIf { it.isNotBlank() } ?: "reconcile"
-                        if (recMode == "abort" || recExc.code in TERMINAL_RECOVERY_CODES) {
-                            throw IllegalStateException("Unrecoverable game error during recovery: ${recExc.message}", recExc)
+                        sleepErrorRetry(retryKind, consecutiveRecoveries - 1)
+                        val needRelogin = recoveryMode in setOf("rebootstrap_and_reconcile", "replace_identity_and_rebootstrap") ||
+                            recoveryCode in RELOGIN_RECOVERY_CODES ||
+                            consecutiveRecoveries >= 2
+                        try {
+                            if (needRelogin) {
+                                lock.withLock { apiCalls += 1 }
+                                val loginRes = umaClient.login(readInfo = false)
+                                syncAlarmClockInventory(unwrapEnvelope(loginRes))
+                                setViewerHash(umaClient)
+                            }
+                            reloadCareerState(state, updateTelemetryFlag = false)
+                            reconcileRejectedSquare(exc, state)
+                            updateTelemetry(state)
+                        } catch (recExc: StateRecoveryException) {
+                            val recMode = recExc.recovery?.takeIf { it.isNotBlank() } ?: "reconcile"
+                            if (recMode == "abort" || recExc.code in TERMINAL_RECOVERY_CODES) {
+                                throw IllegalStateException("Unrecoverable game error during recovery: ${recExc.message}", recExc)
+                            }
+                            if (consecutiveRecoveries >= 6) {
+                                throw IllegalStateException("6 consecutive recovery failures: ${recExc.message}", recExc)
+                            }
+                            recordHistory(
+                                lock.withLock { telemetryTurn },
+                                "Recovery",
+                                "Recovery retry ($consecutiveRecoveries/6): ${recExc.message}",
+                                "retry",
+                            )
+                            consecutiveRecoveries++
+                            recoveryCode = recExc.code
+                            recoveryMode = recMode
+                            continue
                         }
-                        if (consecutiveRecoveries >= 6) {
-                            throw IllegalStateException("6 consecutive recovery failures: ${recExc.message}", recExc)
-                        }
-                        recordHistory(
-                            lock.withLock { telemetryTurn },
-                            "Recovery",
-                            "Recovery retry ($consecutiveRecoveries/6): ${recExc.message}",
-                            "retry",
-                        )
-                        continue
+                        break
                     }
                     val turn = JsonCodec.asInt(JsonCodec.asMap(state["chara_info"])?.get("turn"), 0)
                     recordHistory(turn, "Recovery", "State reconciled ($consecutiveRecoveries/6)", mode)
@@ -2691,7 +2812,6 @@ class CareerRunner(
         private const val LEGACY_STORY_ID = 400005105
         private val ON_VALUES = setOf("1", "true", "on", "yes", "enabled")
         private val SCENARIO_PREFIXES = mapOf(
-            3 to "single_mode_live",
             5 to "single_mode_venus",
         )
         private val GODDESS_LABELS = mapOf(
@@ -2706,6 +2826,9 @@ class CareerRunner(
         private val TRANSIENT_RECOVERY_CODES = setOf(100, 102, 103, 105, 106, 200, 208, 429, 500, 502, 503, 504, 2000, 2001, 2002, 2003)
         private val COMMON_WRAPPERS = listOf("single_mode_start_common", "single_mode_load_common")
         private val ENVELOPE_DATA_MARKERS = setOf(
+            "home_info",
+            "command_result",
+            "unchecked_event_array",
             "chara_info",
             "single_mode_start_common",
             "single_mode_load_common",
@@ -2722,6 +2845,8 @@ class CareerRunner(
             "user_info",
         )
         private val LIFT_KEYS = listOf(
+            "live_data_set",
+            "command_result",
             "chara_info",
             "home_info",
             "unchecked_event_array",

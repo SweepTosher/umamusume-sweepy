@@ -129,8 +129,9 @@ object DeviceIdentity {
         if (!STEAM_HASH_RE.matches(normHash)) {
             throw HeadlessAuthException("steam_id_hash must be 64 lowercase hex chars")
         }
-        val rawRv = (raw["resource_version"] ?: DEFAULT_RES_VER).toString().trim()
-        val normRv = if (RES_VER_RE.matches(rawRv) && (rawRv.toLongOrNull() ?: 0L) > 0L) rawRv else DEFAULT_RES_VER
+        val rawRv = (raw["resource_version"] ?: "").toString().trim()
+        val validRv = RES_VER_RE.matches(rawRv) && (rawRv.toLongOrNull() ?: 0L) > 0L
+        val normRv = if (validRv) rawRv else DEFAULT_RES_VER
         return DeviceStateRecord(
             udid = normUdid,
             deviceId = normDeviceId,
@@ -138,7 +139,7 @@ object DeviceIdentity {
             authKeyHex = normAuth,
             steamIdHash = normHash,
             resourceVersion = normRv,
-            resourceVersionKnown = rawRv == normRv,
+            resourceVersionKnown = validRv,
         )
     }
 
@@ -148,7 +149,7 @@ object DeviceIdentity {
             throw HeadlessAuthException("headless_device.json is not a regular file")
         }
         val parsed = try {
-            JsonCodec.decodeMap(Files.readString(path, Charsets.UTF_8))
+            JsonCodec.decodeMap(Files.readAllBytes(path).toString(Charsets.UTF_8))
         } catch (exc: Exception) {
             throw HeadlessAuthException("headless_device.json contains malformed JSON", cause = exc)
         }

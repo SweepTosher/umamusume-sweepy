@@ -533,6 +533,20 @@ object ProtoWire {
         }.toByteArray()
     }
 
+    fun encodeEmptyAuthList(
+        tokensLeft: Int,
+        lastReqSeq: Int,
+        lastServerSeq: Int,
+        appId: Int,
+        msgSeq: Int,
+    ): ByteArray = ByteArrayOutputStream().apply {
+        writeUint32Field(1, tokensLeft, this)
+        writeUint32Field(2, lastReqSeq, this)
+        writeUint32Field(3, lastServerSeq, this)
+        writeUint32Field(5, appId, this)
+        writeUint32Field(6, msgSeq, this)
+    }.toByteArray()
+
     data class AuthListAck(val ticketCrcs: List<Long>, val messageSequence: Int) {
         companion object {
             fun decode(data: ByteArray): AuthListAck {

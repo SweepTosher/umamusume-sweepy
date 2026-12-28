@@ -1,14 +1,25 @@
 package top.mayano.sweepy.core
 
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.Closeable
+import java.nio.file.Path
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeFormatterBuilder
+import java.util.Collections
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+import kotlin.math.ceil
 
 class StateRecoveryException(
     message: String,
@@ -41,10 +52,23 @@ class UmaClient(
     @Volatile var steamTicket: String,
     @Volatile var appVer: String,
     @Volatile var resVer: String,
-    val provider: SteamTicketProvider?,
+    @Volatile var provider: SteamTicketProvider?,
     val timing: TimingDna?,
 ) : Closeable {
     private val callLock = ReentrantLock()
+    private val closeLock = Object()
+    @Volatile private var closed: Boolean = false
+    private var activeCall: Call? = null
+    @Volatile private var retryNotBeforeSec = Double.NEGATIVE_INFINITY
+    @Volatile private var lastResponseMonoMs: Long = 0L
+    @Volatile private var serverTimeSec: Double = 0.0
+    @Volatile private var serverTimeMonoSec: Double = 0.0
+    private var consecutiveLoginFailures: Int = 0
+    private var consecutiveLoginRcFailures: Int = 0
+    private var lastLoginFailureSec: Double = 0.0
+    private var inLogin: Boolean = false
+    var onDeviceStateUpdated: ((DeviceStateRecord) -> Unit)? = null
+    private var deviceStatePath: Path? = null
     private val rpcHttp: OkHttpClient = http.newBuilder()
         .callTimeout(30, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
@@ -66,20 +90,86 @@ class UmaClient(
     val cachedLoadData = LinkedHashMap<String, Any?>()
     val tpInfo = LinkedHashMap<String, Any?>()
     val coinInfo = LinkedHashMap<String, Any?>()
-    val itemMap = LinkedHashMap<Int, Int>()
+    val itemMap: MutableMap<Int, Int> = Collections.synchronizedMap(LinkedHashMap<Int, Int>())
+
+    fun retryAfterSeconds(): Double {
+        val rem = retryNotBeforeSec - System.nanoTime() / 1e9
+        return if (rem > 0.0) rem else 0.0
+    }
+
+    fun serverTimeNow(): Double {
+        val base = serverTimeSec
+        val mono = serverTimeMonoSec
+        if (base > 0.0 && mono > 0.0) {
+            val elapsed = maxOf(0.0, System.nanoTime() / 1e9 - mono)
+            return base + elapsed
+        }
+        return System.currentTimeMillis() / 1000.0
+    }
+
+    private fun updateServerTime(dh: Map<String, Any?>) {
+        val raw = dh["servertime"] ?: return
+        if (raw is Boolean) return
+        val ts = when (raw) {
+            is Number -> raw.toDouble()
+            is String -> raw.trim().toDoubleOrNull()
+            else -> null
+        } ?: return
+        if (ts.isFinite() && ts > 0.0) {
+            serverTimeSec = ts
+            serverTimeMonoSec = System.nanoTime() / 1e9
+        }
+    }
+
+    private fun syncDeviceStateFields() {
+        val cur = deviceState ?: return
+        val nextVid = if (viewerId > 0L) viewerId.toString() else cur.viewerId
+        val nextAuth = authKeyHex.ifEmpty { cur.authKeyHex }
+        val nextRv = resVer.ifEmpty { cur.resourceVersion }
+        if (nextVid == cur.viewerId && nextAuth == cur.authKeyHex && nextRv == cur.resourceVersion) return
+        val updated = cur.copy(
+            viewerId = nextVid,
+            authKeyHex = nextAuth,
+            resourceVersion = nextRv,
+            resourceVersionKnown = true,
+        )
+        deviceState = updated
+        deviceStatePath?.let { path ->
+            runCatching { DeviceIdentity.writeDeviceState(path, updated) }
+        }
+        onDeviceStateUpdated?.invoke(updated)
+    }
+
+    private fun sleepInterruptible(waitMs: Long, endpoint: String? = null) {
+        if (waitMs <= 0L) return
+        val endNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
+        synchronized(closeLock) {
+            while (!closed) {
+                val remMs = (endNs - System.nanoTime() + 999_999L) / 1_000_000L
+                if (remMs <= 0L) return
+                try {
+                    closeLock.wait(remMs)
+                } catch (exc: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw StateRecoveryException("UMA client interrupted", endpoint = endpoint, recovery = "abort", cause = exc)
+                }
+            }
+        }
+        throw StateRecoveryException("UMA client closed", endpoint = endpoint, recovery = "abort")
+    }
 
     fun regenSid() = callLock.withLock {
         sid = UmaCrypto.makeSid(viewerId.toString(), udidStr)
     }
 
     fun setScenario(scenarioId: Int) {
-        val prefix = SCENARIO_API_PREFIXES[scenarioId] ?: "single_mode_live"
+        val prefix = SCENARIO_API_PREFIXES[scenarioId] ?: "single_mode_venus"
         currentScenarioId = scenarioId
         apiPrefix = prefix
     }
 
     fun scenarioEndpoint(op: String): String {
-        val prefix = apiPrefix ?: SCENARIO_API_PREFIXES[currentScenarioId ?: 3] ?: "single_mode_live"
+        val prefix = apiPrefix ?: SCENARIO_API_PREFIXES[currentScenarioId ?: 5] ?: "single_mode_venus"
         return "$prefix/${op.trimStart('/')}"
     }
 
@@ -87,26 +177,22 @@ class UmaClient(
         if (authKeyHex.isEmpty()) ByteArray(0) else UmaCrypto.hexToBytes(authKeyHex)
 
     private fun currentSteamCredentials(): Pair<String, String> {
-        if (provider == null) return steamId to steamTicket
+        if (closed) throw StateRecoveryException("UMA client closed", recovery = "abort")
+        val prov = provider ?: return steamId to steamTicket
         try {
-            val fresh = provider.ensureLease()
+            val fresh = prov.ensureLease()
             if (fresh.isNotEmpty()) {
-                steamId = provider.steamId
+                steamId = prov.steamId
                 steamTicket = fresh
                 return steamId to steamTicket
             }
-        } catch (_: SteamTicketException) {
-            steamTicket = ""
-        }
-        try {
-            val refreshed = provider.refresh()
-            steamId = provider.steamId
-            steamTicket = refreshed
-            return steamId to steamTicket
+            throw SteamTicketException("Empty Steam session ticket", stage = "lease")
         } catch (exc: SteamTicketException) {
+            steamTicket = ""
+            val closedErr = closed || (exc.message ?: "").contains("closed", ignoreCase = true)
             throw StateRecoveryException(
                 "Steam ticket lease recovery failed: ${exc.message}",
-                recovery = "refresh_ticket_and_reconcile",
+                recovery = if (closedErr) "abort" else "refresh_ticket_and_reconcile",
                 cause = exc,
             )
         }
@@ -134,7 +220,7 @@ class UmaClient(
         )
     }
 
-    fun refreshCachedAccountState(data: Map<String, Any?>?) {
+    fun refreshCachedAccountState(data: Map<String, Any?>?, replaceItems: Boolean = false) {
         if (data == null) return
         cachedLoadData.putAll(data)
         JsonCodec.asMap(data["tp_info"])?.let { tp ->
@@ -145,25 +231,40 @@ class UmaClient(
             coinInfo.clear()
             coinInfo.putAll(coin)
         }
-        for (key in listOf("user_item", "user_item_array", "item_list", "item_info_array", "update_item_array", "current_item_data_array")) {
-            val single = JsonCodec.asMap(data[key])
-            if (single != null) {
-                val iid = JsonCodec.asLongOrNull(single["item_id"])?.toInt()
-                val num = JsonCodec.asLongOrNull(single["number"])?.toInt()
-                if (iid != null && num != null) itemMap[iid] = num
-                continue
+        val fullItemList = if (replaceItems) JsonCodec.asList(data["item_list"]) else null
+        synchronized(itemMap) {
+            if (fullItemList != null) {
+                val nextItems = LinkedHashMap<Int, Int>()
+                for (item in fullItemList) {
+                    val entry = JsonCodec.asMap(item) ?: continue
+                    val iid = JsonCodec.asLongOrNull(entry["item_id"])?.toInt() ?: continue
+                    val num = JsonCodec.asLongOrNull(entry["number"])?.toInt() ?: continue
+                    nextItems[iid] = num
+                }
+                itemMap.clear()
+                itemMap.putAll(nextItems)
             }
-            val items = JsonCodec.asList(data[key]) ?: continue
-            for (item in items) {
-                val entry = JsonCodec.asMap(item) ?: continue
-                val iid = JsonCodec.asLongOrNull(entry["item_id"])?.toInt() ?: continue
-                val num = JsonCodec.asLongOrNull(entry["number"])?.toInt() ?: continue
-                itemMap[iid] = num
+            for (key in listOf("user_item", "user_item_array", "item_list", "item_info_array", "update_item_array", "current_item_data_array")) {
+                if (fullItemList != null && key == "item_list") continue
+                val single = JsonCodec.asMap(data[key])
+                if (single != null) {
+                    val iid = JsonCodec.asLongOrNull(single["item_id"])?.toInt()
+                    val num = JsonCodec.asLongOrNull(single["number"])?.toInt()
+                    if (iid != null && num != null) itemMap[iid] = num
+                    continue
+                }
+                val items = JsonCodec.asList(data[key]) ?: continue
+                for (item in items) {
+                    val entry = JsonCodec.asMap(item) ?: continue
+                    val iid = JsonCodec.asLongOrNull(entry["item_id"])?.toInt() ?: continue
+                    val num = JsonCodec.asLongOrNull(entry["number"])?.toInt() ?: continue
+                    itemMap[iid] = num
+                }
             }
         }
     }
 
-    private fun enforceCallFloor() {
+    private fun enforceCallFloor(endpoint: String? = null) {
         val nowMs = System.nanoTime() / 1_000_000L
         val waitMs = timing?.enforceFloorWaitMs(lastRawCallMonoMs, nowMs)
             ?: if (lastRawCallMonoMs > 0L) {
@@ -172,7 +273,12 @@ class UmaClient(
             } else {
                 0L
             }
-        if (waitMs > 0L) Thread.sleep(waitMs)
+        if (waitMs > 0L) sleepInterruptible(waitMs, endpoint)
+        if (lastRawCallMonoMs > 0L && lastResponseMonoMs > 0L) {
+            val postNowMs = System.nanoTime() / 1_000_000L
+            val respRem = ((TimingDna.HARD_CALL_FLOOR_SECONDS - (postNowMs - lastResponseMonoMs) / 1000.0) * 1000.0).toLong()
+            if (respRem > 0L) sleepInterruptible(respRem, endpoint)
+        }
         lastRawCallMonoMs = System.nanoTime() / 1_000_000L
     }
 
@@ -181,10 +287,8 @@ class UmaClient(
         val savedViewer = viewerId
         val savedHeader = lastResponseHeader
         val probe = LinkedHashMap<String, Any?>().apply {
-            put("attestation_type", 0)
             put("button_info", "")
             put("carrier", "")
-            put("device_token", null)
             put("dmm_onetime_token", null)
             put("dmm_viewer_id", null)
             put("device", 4)
@@ -195,9 +299,11 @@ class UmaClient(
             put("platform_os_version", platformOs)
             put("keychain", 0)
             put("locale", locale)
+            put("steam_id", steamId)
+            put("steam_session_ticket", steamTicket)
             if (payload != null) {
                 for (k in listOf(
-                    "attestation_type", "button_info", "carrier", "device_token", "dmm_onetime_token",
+                    "button_info", "carrier", "dmm_onetime_token",
                     "dmm_viewer_id", "device", "device_id", "device_name", "graphics_device_name",
                     "ip_address", "platform_os_version", "keychain", "locale", "steam_id", "steam_session_ticket"
                 )) {
@@ -216,7 +322,10 @@ class UmaClient(
                 appVersionRetryBudget = 1,
                 resourceVersionRetryBudget = 0,
             )
-            extractResourceVersion(res)?.let { rv -> resVer = rv }
+            extractResourceVersion(res)?.let { rv ->
+                resVer = rv
+                syncDeviceStateFields()
+            }
             res
         } finally {
             sid = savedSid
@@ -246,6 +355,7 @@ class UmaClient(
         val validHint = hint?.trim()?.takeIf { RES_VER_RE.matches(it) && (it.toLongOrNull() ?: 0L) > 0L }
         if (validHint != null && validHint != resVer) {
             resVer = validHint
+            syncDeviceStateFields()
             return
         }
         val probeRes = try {
@@ -253,6 +363,7 @@ class UmaClient(
         } catch (exc: Exception) {
             if (validHint != null) {
                 resVer = validHint
+                syncDeviceStateFields()
                 return
             }
             throw StateRecoveryException("Resource-version heal failed", cause = exc)
@@ -260,11 +371,41 @@ class UmaClient(
         val refreshed = extractResourceVersion(probeRes)
         if (refreshed != null) {
             resVer = refreshed
+            syncDeviceStateFields()
         } else if (validHint != null) {
             resVer = validHint
+            syncDeviceStateFields()
         } else {
             throw StateRecoveryException("Resource-version heal: no valid version")
         }
+    }
+
+    private fun parseRetryAfter(header: String?): Double? {
+        val text = header?.trim() ?: return null
+        if (text.isEmpty()) return null
+        val direct = text.toDoubleOrNull()
+        val value = direct ?: run {
+            val nowSec = System.currentTimeMillis() / 1000.0
+            val epoch = runCatching {
+                ZonedDateTime.parse(text, DateTimeFormatter.RFC_1123_DATE_TIME).toEpochSecond()
+            }.getOrNull() ?: runCatching {
+                ZonedDateTime.parse(text.replace(Regex("\\s+UTC$"), " GMT"), DateTimeFormatter.RFC_1123_DATE_TIME).toEpochSecond()
+            }.getOrNull() ?: runCatching {
+                ZonedDateTime.parse(text, RFC_850_DATE_TIME).toEpochSecond()
+            }.getOrNull() ?: runCatching {
+                LocalDateTime.parse(text, ASCTIME_DATE_TIME).toEpochSecond(ZoneOffset.UTC)
+            }.getOrNull()
+            epoch?.let { it - nowSec }
+        }
+        return value?.takeIf { it.isFinite() && it > 0.0 }?.let { minOf(it, MAX_RETRY_AFTER_SECONDS) }
+    }
+
+    private fun checkCooldown(endpoint: String) {
+        val remaining = retryNotBeforeSec - System.nanoTime() / 1e9
+        if (remaining > 0) throw StateRecoveryException(
+            "Game server busy. Try again in ${ceil(remaining).toLong()}s.",
+            code = 429, endpoint = endpoint, recovery = "abort",
+        )
     }
 
     private fun sleepErrorRetry(kind: String = "dialog", attempt: Int = 0, retryAfterSec: Double? = null) {
@@ -277,17 +418,16 @@ class UmaClient(
                     "version", "ticket" -> 1.1
                     else -> minOf(16.0, 2.1 * Math.pow(1.65, minOf(idx, 4).toDouble()))
                 }
-                val withRa = if (retryAfterSec != null && retryAfterSec > 0.0) maxOf(baseSec, minOf(28.0, retryAfterSec)) else baseSec
-                (withRa * 1000.0).toLong()
+                ceil(maxOf(baseSec, retryAfterSec ?: 0.0) * 1000.0).toLong()
             }
-        if (waitMs > 0L) Thread.sleep(waitMs)
+        if (waitMs > 0L) sleepInterruptible(waitMs)
     }
 
     fun call(
         ep: String,
         args: Map<String, Any?> = emptyMap(),
-        retry208: Int = 6,
-        retry205: Int = 3,
+        retry208: Int = 2,
+        retry205: Int = 0,
         transportRetries: Int? = null,
         ticketRefreshBudget: Int = 1,
         payloadOverride: Map<String, Any?>? = null,
@@ -301,11 +441,14 @@ class UmaClient(
         transientRcBudget: Int = 2,
     ): LinkedHashMap<String, Any?> = callLock.withLock {
         val cleanEp = ep.trim()
+        if (closed) throw StateRecoveryException("UMA client closed", endpoint = cleanEp, recovery = "abort")
         if (!API_ENDPOINT_RE.matches(cleanEp)) {
             throw StateRecoveryException("Invalid API endpoint: $cleanEp")
         }
         val apiUrl = BASE_URL + cleanEp
-        enforceCallFloor()
+        checkCooldown(cleanEp)
+        enforceCallFloor(cleanEp)
+        if (closed) throw StateRecoveryException("UMA client closed", endpoint = cleanEp, recovery = "abort")
 
         val payload = if (payloadOverride != null) {
             LinkedHashMap(payloadOverride)
@@ -365,13 +508,30 @@ class UmaClient(
             }
 
             var retryAfterSec: Double? = null
+            var rawRetryAfter: String? = null
+            val call = rpcHttp.newCall(reqBuilder.build())
+            synchronized(closeLock) {
+                if (closed) throw StateRecoveryException("UMA client closed", endpoint = cleanEp, recovery = "abort")
+                activeCall = call
+            }
             try {
-                rpcHttp.newCall(reqBuilder.build()).execute().use { r ->
+                call.execute().use { r ->
                     httpStatus = r.code
-                    respBytes = r.body.bytes()
-                    retryAfterSec = r.header("Retry-After")?.trim()?.toDoubleOrNull()?.takeIf { it > 0.0 }
+                    rawRetryAfter = r.header("Retry-After")?.trim()?.takeIf { it.isNotEmpty() }
+                    retryAfterSec = parseRetryAfter(rawRetryAfter)
+                    if (httpStatus == 200 || (httpStatus != 429 && retryAfterSec == null)) {
+                        respBytes = r.body.bytes()
+                    }
                 }
             } catch (exc: Exception) {
+                if (closed) {
+                    throw StateRecoveryException(
+                        "UMA client closed",
+                        endpoint = cleanEp,
+                        recovery = "abort",
+                        cause = exc,
+                    )
+                }
                 if (attempt < maxAttempts - 1) {
                     sleepErrorRetry("dialog", attempt)
                     continue
@@ -383,8 +543,26 @@ class UmaClient(
                     recovery = if (stateChanging) "reconcile" else "retry_read_only",
                     cause = exc,
                 )
+            } finally {
+                lastResponseMonoMs = System.nanoTime() / 1_000_000L
+                synchronized(closeLock) {
+                    if (activeCall === call) activeCall = null
+                }
             }
-            if (httpStatus in RETRYABLE_HTTP_STATUSES && attempt < maxAttempts - 1) {
+            val canRetry = httpStatus in RETRYABLE_HTTP_STATUSES && attempt < maxAttempts - 1
+            val hold = retryAfterSec
+            if (httpStatus == 429 || (httpStatus != 200 && hold != null && (!canRetry || hold > 28.0))) {
+                val wait = hold ?: 30.0
+                retryNotBeforeSec = System.nanoTime() / 1e9 + wait
+                throw StateRecoveryException(
+                    "Game server busy. Try again in ${ceil(wait).toLong()}s.",
+                    code = httpStatus,
+                    endpoint = cleanEp,
+                    ambiguous = stateChanging && httpStatus != 429,
+                    recovery = "abort",
+                )
+            }
+            if (canRetry) {
                 sleepErrorRetry("dialog", attempt, retryAfterSec)
                 continue
             }
@@ -393,9 +571,7 @@ class UmaClient(
 
         if (httpStatus != 200) {
             val preview = respBytes.toString(Charsets.UTF_8).take(500)
-            val (appIssue0, resIssue0) = versionIssue(preview)
-            val appIssue = appIssue0 || httpStatus == 202
-            val resIssue = resIssue0 || httpStatus == 202
+            val (appIssue, resIssue) = versionIssue(preview)
             if ((appIssue && appVersionRetryBudget > 0) || (resIssue && !versionProbe && resourceVersionRetryBudget > 0)) {
                 var nextApp = appVersionRetryBudget
                 var nextRes = resourceVersionRetryBudget
@@ -413,12 +589,18 @@ class UmaClient(
                     nextApp, nextRes, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon, transientRcBudget
                 )
             }
+            val nonRetryable4xx = httpStatus in 400..499 && httpStatus != 408 && httpStatus != 429
+            val httpRecovery = when {
+                nonRetryable4xx -> "abort"
+                stateChanging || httpStatus in RETRYABLE_HTTP_STATUSES -> "reconcile"
+                else -> "raise"
+            }
             throw StateRecoveryException(
                 "HTTP $httpStatus on $cleanEp: $preview",
                 code = httpStatus,
                 endpoint = cleanEp,
-                ambiguous = stateChanging,
-                recovery = if (stateChanging || httpStatus in RETRYABLE_HTTP_STATUSES) "reconcile" else "raise",
+                ambiguous = stateChanging && !nonRetryable4xx,
+                recovery = httpRecovery,
             )
         }
 
@@ -439,12 +621,22 @@ class UmaClient(
         val rc = extractResponseCode(res)
         val dh = JsonCodec.asMap(res["data_headers"]) ?: emptyMap()
         val data = JsonCodec.asMap(res["data"]) ?: emptyMap()
+        val normalizedEp = cleanEp.trimEnd('/')
 
-        if (cleanEp in setOf(PRE_DOWNLOAD_RESOURCE_VERSION_ENDPOINT, "tool/start_session", "load/index") && rc == 1) {
-            extractResourceVersion(res)?.let { resVer = it }
+        updateServerTime(dh)
+
+        if (normalizedEp in setOf(PRE_DOWNLOAD_RESOURCE_VERSION_ENDPOINT, "tool/start_session", "load/index") && rc == 1) {
+            val rvField = findResourceVersionField(res)
+            if (rvField.first) {
+                val validRv = rvField.second?.toString()?.trim()
+                    ?.takeIf { RES_VER_RE.matches(it) && (it.toLongOrNull() ?: 0L) > 0L }
+                    ?: throw StateRecoveryException("bad resource_version from $cleanEp", endpoint = cleanEp)
+                resVer = validRv
+                syncDeviceStateFields()
+            }
         }
         if (data.isNotEmpty()) {
-            refreshCachedAccountState(data)
+            refreshCachedAccountState(data, replaceItems = (normalizedEp == "load/index"))
             JsonCodec.asMap(data["chara_info"])?.let { ci ->
                 val sc = JsonCodec.asInt(ci["scenario_id"], -1)
                 if (sc in SCENARIO_API_PREFIXES) setScenario(sc)
@@ -468,9 +660,7 @@ class UmaClient(
             )
         }
 
-        val (appIssue0, resIssue0) = versionIssue(res)
-        val appIssue = appIssue0 || rc == 202
-        val resIssue = resIssue0 || rc == 202
+        val (appIssue, resIssue) = versionIssue(res)
         if ((appIssue && appVersionRetryBudget > 0) || (resIssue && !versionProbe && resourceVersionRetryBudget > 0)) {
             var nextApp = appVersionRetryBudget
             var nextRes = resourceVersionRetryBudget
@@ -489,12 +679,23 @@ class UmaClient(
             )
         }
 
-        if (rc in setOf(394, 501) && ticketRefreshBudget > 0 && provider != null &&
-            !(rc == 501 && cleanEp == "circle_item_request/donate")) {
+        val prov = provider
+        val canTicketRefresh = ticketRefreshBudget > 0 && prov != null && (
+            (rc == 394 && (!stateChanging || normalizedEp in AUTH_TICKET_REFRESH_ENDPOINTS)) ||
+                (rc == 501 && normalizedEp in AUTH_TICKET_REFRESH_ENDPOINTS)
+            )
+        if (canTicketRefresh) {
             val refreshed = try {
-                provider.refresh()
+                prov.refresh()
             } catch (exc: Exception) {
-                throw StateRecoveryException("Steam session ticket refresh failed on $cleanEp: ${exc.message}", code = rc, endpoint = cleanEp, recovery = "refresh_ticket_and_reconcile", cause = exc)
+                val closedErr = closed || (exc.message ?: "").contains("closed", ignoreCase = true)
+                throw StateRecoveryException(
+                    "Steam session ticket refresh failed on $cleanEp: ${exc.message}",
+                    code = rc,
+                    endpoint = cleanEp,
+                    recovery = if (closedErr) "abort" else "refresh_ticket_and_reconcile",
+                    cause = exc,
+                )
             }
             steamTicket = refreshed
             val retryPayload = LinkedHashMap(payload)
@@ -515,19 +716,17 @@ class UmaClient(
         if (rc == null) throw StateRecoveryException("Missing or contradictory result_code on $cleanEp", endpoint = cleanEp)
 
         if (rc == 709) {
-            extractViewerId(res)?.toLongOrNull()?.let { nv ->
-                if (nv > 0L && nv != viewerId) {
-                    viewerId = nv
-                    regenSid()
-                }
-            }
-            throw StateRecoveryException("Viewer identity mismatch (rc=709) on $cleanEp", code = 709, endpoint = cleanEp, recovery = "replace_identity_and_rebootstrap")
+            throw StateRecoveryException(
+                "Steam account linked to different user data (rc=709) on $cleanEp",
+                code = 709,
+                endpoint = cleanEp,
+                recovery = "abort",
+            )
         }
 
         if (rc != 1) {
             val eid = JsonCodec.asLongOrNull(payload["event_id"]) ?: 0L
             if (rc == 205 && cleanEp.endsWith("/check_event") && eid == 0L) return res
-            val normalizedEp = cleanEp.trimEnd('/')
             if (
                 !stateChanging &&
                 maxAttempts > 1 &&
@@ -538,21 +737,34 @@ class UmaClient(
                 return call(cleanEp, args, retry208, retry205, transportRetries, ticketRefreshBudget, payload, appVersionRetryBudget, resourceVersionRetryBudget, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon, transientRcBudget - 1)
             }
             if (rc == 205 && retry205 > 0 && !stateChanging) {
-                sleepErrorRetry("cooltime", maxOf(0, 3 - retry205))
+                sleepErrorRetry("cooltime", maxOf(0, 1 - retry205))
                 return call(cleanEp, args, retry208, retry205 - 1, transportRetries, ticketRefreshBudget, payload, appVersionRetryBudget, resourceVersionRetryBudget, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon, transientRcBudget)
             }
-            if (rc == 208 && retry208 > 0 && (cleanEp in GLOBAL_208_RETRY_ENDPOINTS || !stateChanging)) {
-                sleepErrorRetry("cooltime", maxOf(0, 6 - retry208))
-                return call(cleanEp, args, retry208 - 1, retry205, transportRetries, ticketRefreshBudget, payload, appVersionRetryBudget, resourceVersionRetryBudget, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon, transientRcBudget)
+            if (rc == 208 && retry208 > 0 && !stateChanging) {
+                val limit = 2
+                val remaining = minOf(retry208, limit)
+                sleepErrorRetry("cooltime", limit - remaining)
+                return call(cleanEp, args, remaining - 1, retry205, transportRetries, ticketRefreshBudget, payload, appVersionRetryBudget, resourceVersionRetryBudget, versionProbe, anonymous, authOverride, viewerHeaderOverride, skipCommon, transientRcBudget)
             }
             val errMsg = (dh["error_message"] ?: data["error_message"] ?: "").toString()
             val policy = RECOVERY_POLICIES[rc]
+            val rec = when {
+                rc == 202 && normalizedEp == "tool/start_session" -> "abort"
+                rc == 501 && normalizedEp in AUTH_TICKET_REFRESH_ENDPOINTS -> "abort"
+                policy != null -> policy.recovery
+                rc in FEATURE_MAINTENANCE_RESULT_CODES || rc in TERMINAL_RESULT_CODES -> "abort"
+                else -> "reconcile"
+            }
             throw StateRecoveryException(
                 "UMA API error rc=$rc on $cleanEp" + if (errMsg.isNotEmpty()) " ($errMsg)" else "",
                 code = rc,
                 endpoint = cleanEp,
-                recovery = policy?.recovery ?: "reconcile",
+                recovery = rec,
             )
+        }
+        if (!inLogin && normalizedEp != "tool/start_session") {
+            consecutiveLoginFailures = 0
+            consecutiveLoginRcFailures = 0
         }
         return res
     }
@@ -565,43 +777,123 @@ class UmaClient(
             "add_home_poster_data_array" to emptyList<Any?>(),
             "add_tutorial_guide_data_array" to emptyList<Any?>(),
             "add_released_episode_data_array" to emptyList<Any?>(),
-            "add_talk_gallery_data_array" to emptyList<Any?>(),
             "add_home_banner_data_array" to emptyList<Any?>(),
+            "add_campaign_walking_data" to null,
+            "add_viewed_story_array" to emptyList<Any?>(),
         ),
     )
 
-    fun login(maxRetries: Int = 3, readInfo: Boolean = true): LinkedHashMap<String, Any?> {
+    fun refreshAccount(): LinkedHashMap<String, Any?> = callLock.withLock {
+        try {
+            call("load/index", mapOf("adid" to ""))
+        } catch (exc: StateRecoveryException) {
+            if (exc.recovery == "abort" || exc.code !in setOf(201, 202, 217, 1503)) throw exc
+            sleepErrorRetry(if (exc.code == 1503) "day_change" else "session")
+            login(maxRetries = 0, readInfo = false)
+        }
+    }
+
+    fun loadTrainedCharas(): LinkedHashMap<String, Any?> = callLock.withLock {
+        try {
+            call("trained_chara/load", emptyMap())
+        } catch (exc: StateRecoveryException) {
+            if (exc.recovery == "abort" || exc.code !in setOf(201, 202, 217, 1503)) throw exc
+            sleepErrorRetry(if (exc.code == 1503) "day_change" else "session")
+            login(maxRetries = 0, readInfo = false)
+            call("trained_chara/load", emptyMap())
+        }
+    }
+
+    private fun adoptSessionIdentity(res: Map<String, Any?>) {
+        val rotatedAuth = extractServerAuth(this, res)
+        val returnedVid = extractViewerId(res)
+        var changed = false
+        if (rotatedAuth != null && rotatedAuth.size == 48) {
+            val newHex = UmaCrypto.bytesToHex(rotatedAuth)
+            if (newHex != authKeyHex) {
+                authKeyHex = newHex
+                changed = true
+            }
+        }
+        returnedVid?.toLongOrNull()?.let { newVid ->
+            if (newVid > 0L && newVid != viewerId) {
+                viewerId = newVid
+                changed = true
+            }
+        }
+        if (changed) syncDeviceStateFields()
+    }
+
+    fun login(maxRetries: Int = 0, readInfo: Boolean = false): LinkedHashMap<String, Any?> = callLock.withLock {
+        if (closed) throw StateRecoveryException("UMA client closed", endpoint = "tool/start_session", recovery = "abort")
+        checkCooldown("tool/start_session")
         if (viewerId <= 0L || authKeyHex.isEmpty()) {
             throw HeadlessAuthException("Login needs viewer_id and auth_key")
         }
-        for (attempt in 0..maxRetries) {
-            try {
-                regenSid()
-                call("tool/start_session", mapOf("attestation_type" to 0, "device_token" to null))
-                val res = call("load/index", mapOf("adid" to ""))
-                refreshCachedAccountState(JsonCodec.asMap(res["data"]))
-                if (readInfo) {
-                    try {
-                        readInfo()
-                    } catch (exc: StateRecoveryException) {
-                        if (exc.code != 102 || exc.endpoint != "read_info/index") throw exc
-                    }
-                }
-                return res
-            } catch (exc: StateRecoveryException) {
-                val code = exc.code
-                if (code in TERMINAL_RESULT_CODES || exc.recovery == "abort") throw exc
-                val retryable = code in setOf(100, 102, 103, 105, 106, 200, 201, 202, 208, 217, 709, 1503) ||
-                    code in RETRYABLE_HTTP_STATUSES ||
-                    code == null
-                if (retryable && attempt < maxRetries) {
-                    sleepErrorRetry(if (code == 1503) "day_change" else "session", attempt)
-                    continue
-                }
-                throw exc
-            }
+        val nowSec = System.nanoTime() / 1e9
+        if (lastLoginFailureSec > 0.0 && (nowSec - lastLoginFailureSec) > 120.0) {
+            consecutiveLoginFailures = 0
+            consecutiveLoginRcFailures = 0
         }
-        throw StateRecoveryException("Login retries exhausted", endpoint = "load/index")
+        if (consecutiveLoginRcFailures >= 2 || consecutiveLoginFailures >= 3) {
+            throw StateRecoveryException(
+                "Repeated login failures; wait before retrying",
+                endpoint = "tool/start_session",
+                recovery = "abort",
+            )
+        }
+        val prevInLogin = inLogin
+        inLogin = true
+        try {
+            for (attempt in 0..maxRetries) {
+                try {
+                    regenSid()
+                    val startRes = call("tool/start_session", mapOf("attestation_type" to 0, "device_token" to null))
+                    adoptSessionIdentity(startRes)
+                    val res = call("load/index", mapOf("adid" to ""))
+                    adoptSessionIdentity(res)
+                    refreshCachedAccountState(JsonCodec.asMap(res["data"]), replaceItems = true)
+                    if (readInfo) {
+                        try {
+                            readInfo()
+                        } catch (exc: StateRecoveryException) {
+                            if (exc.code != 102 || exc.endpoint != "read_info/index") throw exc
+                        }
+                    }
+                    consecutiveLoginFailures = 0
+                    consecutiveLoginRcFailures = 0
+                    lastLoginFailureSec = 0.0
+                    return res
+                } catch (exc: StateRecoveryException) {
+                    val code = exc.code
+                    if (code in TERMINAL_RESULT_CODES || exc.recovery == "abort") throw exc
+                    val retryable = code in setOf(201, 202, 217, 1503)
+                    if (retryable && attempt < maxRetries) {
+                        sleepErrorRetry(if (code == 1503) "day_change" else "session", attempt)
+                        continue
+                    }
+                    consecutiveLoginFailures += 1
+                    if (code != null && code !in RETRYABLE_HTTP_STATUSES) {
+                        consecutiveLoginRcFailures += 1
+                    }
+                    lastLoginFailureSec = System.nanoTime() / 1e9
+                    if (consecutiveLoginRcFailures >= 2 || consecutiveLoginFailures >= 3) {
+                        throw StateRecoveryException(
+                            exc.message ?: "Login failed repeatedly",
+                            code = exc.code,
+                            endpoint = exc.endpoint,
+                            ambiguous = exc.ambiguous,
+                            recovery = "abort",
+                            cause = exc,
+                        )
+                    }
+                    throw exc
+                }
+            }
+            throw StateRecoveryException("Login retries exhausted", endpoint = "load/index", recovery = "abort")
+        } finally {
+            inLogin = prevInLogin
+        }
     }
 
     fun loadCareer(scenarioId: Int? = null): LinkedHashMap<String, Any?> {
@@ -683,7 +975,18 @@ class UmaClient(
         )
 
     override fun close() {
-        provider?.close()
+        val callToCancel: Call?
+        val provToClose: SteamTicketProvider?
+        synchronized(closeLock) {
+            closed = true
+            callToCancel = activeCall
+            activeCall = null
+            provToClose = provider
+            provider = null
+            closeLock.notifyAll()
+        }
+        callToCancel?.cancel()
+        provToClose?.close()
     }
 
     companion object {
@@ -692,6 +995,18 @@ class UmaClient(
         const val DEFAULT_APP_VER = "1.36.0"
         const val DEFAULT_UNITY_VER = "2022.3.62f2"
         const val PRE_DOWNLOAD_RESOURCE_VERSION_ENDPOINT = "tool/get_pre_download_resource_version"
+        const val MAX_RETRY_AFTER_SECONDS = 3600.0
+
+        private val RFC_850_DATE_TIME: DateTimeFormatter = DateTimeFormatterBuilder()
+            .parseCaseInsensitive()
+            .appendPattern("EEEE, dd-MMM-yy HH:mm:ss zzz")
+            .toFormatter(Locale.US)
+        private val ASCTIME_DATE_TIME: DateTimeFormatter = DateTimeFormatterBuilder()
+            .parseCaseInsensitive()
+            .appendPattern("EEE MMM ")
+            .padNext(2)
+            .appendPattern("d HH:mm:ss yyyy")
+            .toFormatter(Locale.US)
 
         val SCENARIO_API_PREFIXES = mapOf(
             1 to "single_mode",
@@ -712,6 +1027,7 @@ class UmaClient(
             "single_mode/load", "single_mode_team/load", "single_mode_live/load", "single_mode_free/load",
             "single_mode_venus/load",
             "single_mode_live/get_choice_reward", "single_mode/get_choice_reward",
+            "single_mode_team/get_choice_reward", "single_mode_free/get_choice_reward",
             "single_mode_venus/get_choice_reward", "single_mode_venus/spirit_history",
             "pre_single_mode/index", "account/get_by_social_account", "tool/pre_signup",
             "trained_chara/load", "present/index", "mission/index",
@@ -719,8 +1035,21 @@ class UmaClient(
             "circle_item_request/get_request_data",
             PRE_DOWNLOAD_RESOURCE_VERSION_ENDPOINT,
         )
-        val GLOBAL_208_RETRY_ENDPOINTS = setOf("single_mode_live/master_square", "single_mode_free/master_square")
-        val TERMINAL_RESULT_CODES = setOf(101, 104, 203, 212, 215, 917, 2505, 2512)
+        val GLOBAL_208_RETRY_ENDPOINTS = emptySet<String>()
+        val AUTH_TICKET_REFRESH_ENDPOINTS = setOf(
+            "tool/start_session",
+            "account/get_by_social_account",
+            "tool/pre_signup",
+            "tool/signup",
+            "load/index",
+        )
+        val FEATURE_MAINTENANCE_RESULT_CODES = (900..967).toSet()
+        val TERMINAL_RESULT_CODES = setOf(
+            101, 104, 203, 206, 209, 210, 211, 212, 215, 216, 338,
+            703, 704, 705, 706, 708, 709, 917,
+            1203, 1204, 1205, 1206, 1207, 2004, 2505, 2512,
+            7001, 8001, 90001, 90002, 99999,
+        )
         val TRANSIENT_SERVER_RESULT_CODES = setOf(100, 103, 105, 106)
         val RACE_SIMULATOR_RETRY_CODES = setOf(2000, 2001, 2002, 2003)
         val RETRYABLE_HTTP_STATUSES = setOf(429, 500, 502, 503, 504)
@@ -729,6 +1058,7 @@ class UmaClient(
             "single_mode/load", "single_mode_team/load", "single_mode_live/load", "single_mode_free/load",
             "single_mode_venus/load",
             "single_mode_live/get_choice_reward", "single_mode/get_choice_reward",
+            "single_mode_team/get_choice_reward", "single_mode_free/get_choice_reward",
             "single_mode_venus/get_choice_reward", "single_mode_venus/spirit_history",
             "pre_single_mode/index",
             "trained_chara/load", "present/index", "mission/index",
@@ -742,28 +1072,62 @@ class UmaClient(
             104 to RecoveryPolicy(recovery = "abort"),
             105 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 2),
             106 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 2),
-            200 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 2),
+            200 to RecoveryPolicy(recovery = "reconcile"),
             201 to RecoveryPolicy(recovery = "rebootstrap_and_reconcile"),
             202 to RecoveryPolicy(recovery = "rebootstrap_and_reconcile"),
             203 to RecoveryPolicy(recovery = "abort"),
-            205 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 3),
-            208 to RecoveryPolicy(retryReadOnly = true, retryEndpoints = GLOBAL_208_RETRY_ENDPOINTS, recovery = "reconcile", maxRetries = 6),
+            204 to RecoveryPolicy(recovery = "abort"),
+            205 to RecoveryPolicy(recovery = "reconcile", maxRetries = 0),
+            206 to RecoveryPolicy(recovery = "abort"),
+            207 to RecoveryPolicy(recovery = "abort"),
+            208 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 2),
+            209 to RecoveryPolicy(recovery = "abort"),
+            210 to RecoveryPolicy(recovery = "abort"),
+            211 to RecoveryPolicy(recovery = "abort"),
             212 to RecoveryPolicy(recovery = "abort"),
+            213 to RecoveryPolicy(recovery = "reconcile"),
+            214 to RecoveryPolicy(recovery = "abort"),
             215 to RecoveryPolicy(recovery = "abort"),
+            216 to RecoveryPolicy(recovery = "abort"),
             217 to RecoveryPolicy(recovery = "rebootstrap_and_reconcile"),
+            338 to RecoveryPolicy(recovery = "abort"),
             394 to RecoveryPolicy(retryReadOnly = true, ticketRefresh = true, recovery = "refresh_ticket_and_reconcile", maxRetries = 1),
-            501 to RecoveryPolicy(retryReadOnly = true, ticketRefresh = true, recovery = "refresh_ticket_and_reconcile", maxRetries = 1),
-            709 to RecoveryPolicy(recovery = "replace_identity_and_rebootstrap"),
+            500 to RecoveryPolicy(recovery = "abort"),
+            501 to RecoveryPolicy(recovery = "reconcile"),
+            703 to RecoveryPolicy(recovery = "abort"),
+            704 to RecoveryPolicy(recovery = "abort"),
+            705 to RecoveryPolicy(recovery = "abort"),
+            706 to RecoveryPolicy(recovery = "abort"),
+            708 to RecoveryPolicy(recovery = "abort"),
+            709 to RecoveryPolicy(recovery = "abort"),
             917 to RecoveryPolicy(recovery = "abort"),
+            918 to RecoveryPolicy(recovery = "abort"),
+            919 to RecoveryPolicy(recovery = "abort"),
+            920 to RecoveryPolicy(recovery = "abort"),
+            958 to RecoveryPolicy(recovery = "abort"),
+            1203 to RecoveryPolicy(recovery = "abort"),
+            1204 to RecoveryPolicy(recovery = "abort"),
+            1205 to RecoveryPolicy(recovery = "abort"),
+            1206 to RecoveryPolicy(recovery = "abort"),
+            1207 to RecoveryPolicy(recovery = "abort"),
             1503 to RecoveryPolicy(recovery = "rebootstrap_and_reconcile"),
             2000 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 2),
             2001 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 2),
             2002 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 2),
             2003 to RecoveryPolicy(retryReadOnly = true, recovery = "reconcile", maxRetries = 2),
+            2004 to RecoveryPolicy(recovery = "abort"),
+            2101 to RecoveryPolicy(recovery = "reconcile"),
             2501 to RecoveryPolicy(recovery = "reconcile"),
             2502 to RecoveryPolicy(recovery = "reconcile"),
             2505 to RecoveryPolicy(recovery = "abort"),
             2512 to RecoveryPolicy(recovery = "abort"),
+            2800 to RecoveryPolicy(recovery = "reconcile"),
+            2801 to RecoveryPolicy(recovery = "reconcile"),
+            7001 to RecoveryPolicy(recovery = "abort"),
+            8001 to RecoveryPolicy(recovery = "abort"),
+            90001 to RecoveryPolicy(recovery = "abort"),
+            90002 to RecoveryPolicy(recovery = "abort"),
+            99999 to RecoveryPolicy(recovery = "abort"),
         )
 
         @Volatile private var cachedAppVer: String? = null
@@ -821,26 +1185,38 @@ class UmaClient(
             return if (vals.size == 1) vals.first() else null
         }
 
-        private fun extractResourceVersion(value: Any?, depth: Int = 0): String? {
-            if (depth > 4) return null
+        private fun findResourceVersionField(value: Any?, depth: Int = 0): Pair<Boolean, Any?> {
+            if (depth > 4) return false to null
             when (value) {
                 is Map<*, *> -> {
                     for ((k, v) in value) {
                         val norm = NON_ALNUM.replace((k ?: "").toString().lowercase(), "")
                         if (norm in setOf("resourceversion", "resversion", "resver")) {
-                            val rv = v?.toString()?.trim() ?: return null
-                            return rv.takeIf { RES_VER_RE.matches(it) && (it.toLongOrNull() ?: 0L) > 0L }
+                            return true to v
                         }
                     }
                     for (sub in listOf("data_headers", "data", "result", "payload")) {
-                        if (value.containsKey(sub)) extractResourceVersion(value[sub], depth + 1)?.let { return it }
+                        if (value.containsKey(sub)) {
+                            val subFound = findResourceVersionField(value[sub], depth + 1)
+                            if (subFound.first) return subFound
+                        }
                     }
                 }
                 is List<*> -> {
-                    for (item in value.take(32)) extractResourceVersion(item, depth + 1)?.let { return it }
+                    for (item in value.take(32)) {
+                        val subFound = findResourceVersionField(item, depth + 1)
+                        if (subFound.first) return subFound
+                    }
                 }
             }
-            return null
+            return false to null
+        }
+
+        private fun extractResourceVersion(value: Any?, depth: Int = 0): String? {
+            val (found, raw) = findResourceVersionField(value, depth)
+            if (!found) return null
+            val rv = raw?.toString()?.trim() ?: return null
+            return rv.takeIf { RES_VER_RE.matches(it) && (it.toLongOrNull() ?: 0L) > 0L }
         }
 
         private fun extractAppVersionHint(value: Any?, depth: Int = 0): String? {
@@ -940,7 +1316,7 @@ class UmaClient(
         ): Pair<UmaClient, LinkedHashMap<String, Any?>> {
             val steamIdHash = DeviceIdentity.computeSteamIdHash(steamId)
             val stable = deviceState?.takeIf { it.steamIdHash == steamIdHash }
-                ?: DeviceIdentity.readDeviceState(store.deviceFile, expectedSteamIdHash = steamIdHash)
+                ?: runCatching { DeviceIdentity.readDeviceState(store.deviceFile, expectedSteamIdHash = steamIdHash) }.getOrNull()
 
             val timing = TimingDna(store.timingSeedFile)
             val freshIdentity = stable == null
@@ -1003,8 +1379,15 @@ class UmaClient(
                             skipCommon = true,
                         )
                         extractViewerId(socialRes)
-                    } catch (_: StateRecoveryException) {
-                        null
+                    } catch (exc: StateRecoveryException) {
+                        if (exc.code == 708) null else {
+                            throw HeadlessAuthException(
+                                "Social account lookup failed: ${exc.message}",
+                                code = exc.code,
+                                endpoint = "account/get_by_social_account",
+                                cause = exc,
+                            )
+                        }
                     }
                     if (socialViewer != null) {
                         client.sid = UmaCrypto.makeSid(socialViewer, udid)
@@ -1013,13 +1396,22 @@ class UmaClient(
                             put("attestation_type", 0)
                             put("device_token", null)
                         }
-                        val startRes = client.call(
-                            "tool/start_session",
-                            startPayload,
-                            authOverride = ByteArray(0),
-                            viewerHeaderOverride = socialViewer,
-                            skipCommon = true,
-                        )
+                        val startRes = try {
+                            client.call(
+                                "tool/start_session",
+                                startPayload,
+                                authOverride = ByteArray(0),
+                                viewerHeaderOverride = socialViewer,
+                                skipCommon = true,
+                            )
+                        } catch (exc: StateRecoveryException) {
+                            throw HeadlessAuthException(
+                                "Fresh start_session failed: ${exc.message}",
+                                code = exc.code,
+                                endpoint = "tool/start_session",
+                                cause = exc,
+                            )
+                        }
                         requireNonTutorialStart(startRes)
                         issuedAuth = extractServerAuth(client, startRes)?.takeIf { it.size == 48 }
                             ?: throw HeadlessAuthException("start_session: no 164-byte auth_key", code = 1, endpoint = "tool/start_session")
@@ -1103,10 +1495,19 @@ class UmaClient(
                         client.viewerId = signupViewer.toLong()
                         client.authKeyHex = UmaCrypto.bytesToHex(signupAuth)
                         client.sid = UmaCrypto.makeSid(signupViewer, udid)
-                        val startRes = client.call(
-                            "tool/start_session",
-                            mapOf("attestation_type" to 0, "device_token" to null),
-                        )
+                        val startRes = try {
+                            client.call(
+                                "tool/start_session",
+                                mapOf("attestation_type" to 0, "device_token" to null),
+                            )
+                        } catch (exc: StateRecoveryException) {
+                            throw HeadlessAuthException(
+                                "Post-signup start_session failed: ${exc.message}",
+                                code = exc.code,
+                                endpoint = "tool/start_session",
+                                cause = exc,
+                            )
+                        }
                         requireNonTutorialStart(startRes)
                         val rotated = extractServerAuth(client, startRes)?.takeIf { it.size == 48 }
                         issuedAuth = rotated ?: signupAuth
@@ -1116,7 +1517,16 @@ class UmaClient(
                     client.viewerId = stableViewer!!.toLong()
                     client.authKeyHex = UmaCrypto.bytesToHex(stableAuth)
                     client.regenSid()
-                    val startRes = client.call("tool/start_session", mapOf("attestation_type" to 0, "device_token" to null))
+                    val startRes = try {
+                        client.call("tool/start_session", mapOf("attestation_type" to 0, "device_token" to null))
+                    } catch (exc: StateRecoveryException) {
+                        throw HeadlessAuthException(
+                            "start_session failed: ${exc.message}",
+                            code = exc.code,
+                            endpoint = "tool/start_session",
+                            cause = exc,
+                        )
+                    }
                     val returnedVid = extractViewerId(startRes)
                     val rotatedAuth = extractServerAuth(client, startRes)
                     if (returnedVid != null && returnedVid != stableViewer) {
@@ -1141,32 +1551,49 @@ class UmaClient(
                         loadRes = client.call("load/index", mapOf("adid" to ""))
                         break
                     } catch (exc: StateRecoveryException) {
-                        if (!rebootstrapDone && exc.code == 709 && !freshIdentity && provider != null) {
-                            rebootstrapDone = true
-                            client.steamTicket = provider.refresh()
-                            client.regenSid()
-                            val s2 = client.call("tool/start_session", mapOf("attestation_type" to 0, "device_token" to null))
-                            requireNonTutorialStart(s2)
-                            val a2 = extractServerAuth(client, s2)?.takeIf { it.size == 48 && !it.contentEquals(issuedAuth) }
-                                ?: throw HeadlessAuthException("709 rebootstrap: no fresh 48-byte auth_key", code = 709)
-                            issuedViewer = extractViewerId(s2) ?: client.viewerId.toString()
-                            issuedAuth = a2
-                            client.viewerId = issuedViewer.toLong()
-                            client.authKeyHex = UmaCrypto.bytesToHex(issuedAuth)
-                            continue
+                        if (exc.code == 709) {
+                            throw HeadlessAuthException(
+                                "Steam account linked to different user data (rc=709): ${exc.message}",
+                                code = 709,
+                                endpoint = "load/index",
+                                cause = exc,
+                            )
                         }
                         if (!rebootstrapDone && exc.code == 217) {
                             rebootstrapDone = true
                             client.regenSid()
-                            val s2 = client.call("tool/start_session", mapOf("attestation_type" to 0, "device_token" to null))
-                            extractServerAuth(client, s2)?.takeIf { it.size == 48 }?.let {
-                                issuedAuth = it
-                                client.authKeyHex = UmaCrypto.bytesToHex(it)
+                            val s2 = try {
+                                client.call("tool/start_session", mapOf("attestation_type" to 0, "device_token" to null))
+                            } catch (startExc: StateRecoveryException) {
+                                throw HeadlessAuthException(
+                                    "217 start_session retry failed: ${startExc.message}",
+                                    code = startExc.code,
+                                    endpoint = "tool/start_session",
+                                    cause = startExc,
+                                )
+                            }
+                            requireNonTutorialStart(s2)
+                            val a2 = extractServerAuth(client, s2)
+                            val v2 = extractViewerId(s2)
+                            if (v2 != null && v2 != issuedViewer) {
+                                if (a2 == null || a2.size != 48) {
+                                    throw HeadlessAuthException("viewer_id changed without fresh auth_key", code = 1, endpoint = "tool/start_session")
+                                }
+                                issuedViewer = v2
+                                client.viewerId = issuedViewer.toLong()
+                            }
+                            if (a2 != null && a2.size == 48) {
+                                issuedAuth = a2
+                                client.authKeyHex = UmaCrypto.bytesToHex(a2)
                             }
                             continue
                         }
                         throw HeadlessAuthException("load/index failed: ${exc.message}", code = exc.code, endpoint = "load/index", cause = exc)
                     }
+                }
+
+                if (freshIdentity || rebootstrapDone) {
+                    requireValidLoadIndex(loadRes)
                 }
 
                 val loadAuth = extractServerAuth(client, loadRes)
@@ -1183,7 +1610,7 @@ class UmaClient(
 
                 client.viewerId = issuedViewer.toLong()
                 client.authKeyHex = UmaCrypto.bytesToHex(issuedAuth)
-                client.refreshCachedAccountState(JsonCodec.asMap(loadRes["data"]))
+                client.refreshCachedAccountState(JsonCodec.asMap(loadRes["data"]), replaceItems = true)
 
                 val record = DeviceStateRecord(
                     udid = udid,
@@ -1195,12 +1622,18 @@ class UmaClient(
                 )
                 if (persistDevice) {
                     DeviceIdentity.writeDeviceState(store.deviceFile, record)
+                    client.deviceStatePath = store.deviceFile
+                } else {
+                    client.deviceStatePath = null
                 }
                 client.deviceState = record
                 succeeded = true
                 return client to loadRes
             } finally {
-                if (!succeeded) client.close()
+                if (!succeeded) {
+                    client.provider = null
+                    client.close()
+                }
             }
         }
 
@@ -1211,6 +1644,17 @@ class UmaClient(
                 ?: throw HeadlessAuthException("start_session: is_tutorial not boolean", code = 1, endpoint = "tool/start_session")
             if (isTut) {
                 throw HeadlessAuthException("start_session: tutorial not initialized", code = 1, endpoint = "tool/start_session")
+            }
+        }
+
+        private fun requireValidLoadIndex(res: Map<String, Any?>) {
+            val data = JsonCodec.asMap(res["data"])
+                ?: throw HeadlessAuthException("load/index: no data", code = 1, endpoint = "load/index")
+            val userInfo = JsonCodec.asMap(data["user_info"])
+                ?: throw HeadlessAuthException("load/index: no user_info", code = 1, endpoint = "load/index")
+            val tutStep = userInfo["tutorial_step"]
+            if (tutStep == null || tutStep is Boolean || JsonCodec.asLongOrNull(tutStep) == null) {
+                throw HeadlessAuthException("load/index: tutorial_step not an integer", code = 1, endpoint = "load/index")
             }
         }
     }

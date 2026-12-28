@@ -1,13 +1,50 @@
 package top.mayano.sweepy.core
 
 import java.nio.file.Files
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import okhttp3.ResponseBody.Companion.toResponseBody
 import kotlin.math.ln
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class TimingDnaTest {
+    @Test fun rateLimitStopsRefreshAndSubsequentLogin() {
+        for (truncated in listOf(false, true)) {
+            var sends = 0
+            val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+                sends++
+                check(sends == 1)
+                val date = ZonedDateTime.now(java.time.ZoneOffset.UTC).plusSeconds(120)
+                val header = if (truncated) date.format(DateTimeFormatter.RFC_1123_DATE_TIME) else "120"
+                val body = if (truncated) object : okhttp3.ResponseBody() {
+                    private val bytes = okio.Buffer().writeUtf8("busy")
+                    override fun contentLength() = 100L
+                    override fun contentType() = null
+                    override fun source() = bytes
+                } else "busy".toResponseBody()
+                okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(429).message("Too many requests").header("Retry-After", header)
+                    .body(body).build()
+            }.build()
+            UmaClient(
+                http, "11223344-5566-7788-99aa-bbccddeeff00", "device", "test", "gpu",
+                "192.0.2.5", "test", 1L, "11".repeat(48), "1", "", "1.36.0", "1", null, null,
+            ).use { client ->
+                val failure = assertFailsWith<StateRecoveryException> { client.refreshAccount() }
+                assertEquals(429, failure.code)
+                assertEquals("abort", failure.recovery)
+                assertTrue(failure.message.orEmpty().contains("120s") || failure.message.orEmpty().contains("119s"))
+                assertFailsWith<StateRecoveryException> { client.login() }
+                assertFailsWith<StateRecoveryException> { client.call("team_stadium/index") }
+                assertEquals(1, sends)
+            }
+        }
+    }
+
     private fun lag1Autocorr(xs: List<Double>): Double {
         if (xs.size < 3) return 0.0
         val mean = xs.average()
@@ -142,6 +179,10 @@ class TimingDnaTest {
 
             val ra = dna.sampleErrorRetryDelayMs("dialog", 0, retryAfterSec = 5.0)
             assertTrue(ra >= 5500L)
+            for (disabled in listOf(true, false)) {
+                dna.disabled = disabled
+                assertTrue(dna.sampleErrorRetryDelayMs("dialog", 0, retryAfterSec = 120.0) >= 120_000L)
+            }
 
             assertEquals("rebootstrap_and_reconcile", UmaClient.RECOVERY_POLICIES[1503]?.recovery)
             assertEquals("abort", UmaClient.RECOVERY_POLICIES[101]?.recovery)
@@ -173,5 +214,235 @@ class TimingDnaTest {
         } finally {
             dir.toFile().deleteRecursively()
         }
+    }
+
+    @Test
+    fun recoveryPoliciesProtocolParityRetryAfterAndInterruptibleClose() {
+        assertEquals("abort", UmaClient.RECOVERY_POLICIES[500]?.recovery)
+        assertTrue(500 !in UmaClient.TERMINAL_RESULT_CODES)
+        assertEquals("reconcile", UmaClient.RECOVERY_POLICIES[501]?.recovery)
+        assertEquals("abort", UmaClient.RECOVERY_POLICIES[709]?.recovery)
+        assertTrue(709 in UmaClient.TERMINAL_RESULT_CODES)
+        assertTrue(UmaClient.GLOBAL_208_RETRY_ENDPOINTS.isEmpty())
+
+        val udid = "11223344-5566-7788-99aa-bbccddeeff00"
+        val rawUdid = UmaCrypto.getRawUdid(udid)
+        val authBytes = ByteArray(48) { 0x11.toByte() }
+        val rotatedAuth = ByteArray(48) { (it + 1).toByte() }
+
+        fun packResp(payload: Map<String, Any?>, auth: ByteArray = ByteArray(0)): ByteArray =
+            UmaCrypto.pack(UmaCrypto.makeSid("1", udid), rawUdid, auth, payload, udid)
+
+        val seenUrls = mutableListOf<String>()
+        var mode = "rc709"
+        val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            val ep = url.substringAfter("/umamusume/")
+            seenUrls.add(ep)
+            when (mode) {
+                "rc709" -> okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200).message("OK")
+                    .body(packResp(mapOf("response_code" to 709, "data_headers" to mapOf("result_code" to 709, "viewer_id" to 987654321L, "sid" to "s709"), "data" to emptyMap<String, Any?>())).toResponseBody())
+                    .build()
+                "rc202" -> okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200).message("OK")
+                    .body(packResp(mapOf("response_code" to 202, "data_headers" to mapOf("result_code" to 202, "sid" to "s202"), "data" to emptyMap<String, Any?>())).toResponseBody())
+                    .build()
+                "http500" -> okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(500).message("Server Error").body("err".toResponseBody()).build()
+                "rc500" -> okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200).message("OK")
+                    .body(packResp(mapOf("response_code" to 500, "data_headers" to mapOf("result_code" to 500), "data" to emptyMap<String, Any?>())).toResponseBody())
+                    .build()
+                "rc501" -> okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200).message("OK")
+                    .body(packResp(mapOf("response_code" to 501, "data_headers" to mapOf("result_code" to 501), "data" to emptyMap<String, Any?>())).toResponseBody())
+                    .build()
+                "login_rot" -> {
+                    val body = when (ep) {
+                        "tool/start_session" -> packResp(
+                            mapOf("response_code" to 1, "data_headers" to mapOf("result_code" to 1, "viewer_id" to 222333444L, "sid" to "s_rot"), "data" to emptyMap<String, Any?>()),
+                            auth = rotatedAuth,
+                        )
+                        "load/index" -> {
+                            val items = if (seenUrls.count { it == "load/index" } == 1) {
+                                listOf(mapOf("item_id" to 96, "number" to 3), mapOf("item_id" to 95, "number" to 2))
+                            } else {
+                                listOf(mapOf("item_id" to 96, "number" to 1))
+                            }
+                            packResp(mapOf("response_code" to 1, "data_headers" to mapOf("result_code" to 1, "sid" to "s_ld"), "data" to mapOf("item_list" to items)))
+                        }
+                        else -> error("Unexpected endpoint $ep")
+                    }
+                    okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200).message("OK").body(body.toResponseBody()).build()
+                }
+                "rc201_cb" -> okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200).message("OK")
+                    .body(packResp(mapOf("response_code" to 201, "data_headers" to mapOf("result_code" to 201), "data" to emptyMap<String, Any?>())).toResponseBody())
+                    .build()
+                "http503_ra" -> okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(503).message("Unavailable").header("Retry-After", "999999").body("busy".toResponseBody()).build()
+                "rc208_block" -> okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200).message("OK")
+                    .body(packResp(mapOf("response_code" to 208, "data_headers" to mapOf("result_code" to 208), "data" to emptyMap<String, Any?>())).toResponseBody())
+                    .build()
+                else -> error("Unknown mode $mode")
+            }
+        }.build()
+
+        fun makeClient() = UmaClient(
+            http = http, udidStr = udid, deviceId = "22".repeat(20), deviceName = "Windows PC",
+            graphicsDevice = "Direct3D 11", ipAddress = "127.0.0.1", platformOs = "Windows 10",
+            viewerId = 123456789L, authKeyHex = UmaCrypto.bytesToHex(authBytes), steamId = "76561198000000001",
+            steamTicket = "AA".repeat(32), appVer = "1.36.0", resVer = "10008200", provider = null, timing = null,
+        )
+
+        makeClient().use { c ->
+            mode = "rc709"
+            val ex = assertFailsWith<StateRecoveryException> { c.call("load/index") }
+            assertEquals(709, ex.code)
+            assertEquals("abort", ex.recovery)
+            assertEquals(123456789L, c.viewerId)
+
+            seenUrls.clear()
+            mode = "rc202"
+            val ex202 = assertFailsWith<StateRecoveryException> { c.call("load/index") }
+            assertEquals(202, ex202.code)
+            assertEquals("rebootstrap_and_reconcile", ex202.recovery)
+            assertEquals(listOf("load/index"), seenUrls)
+
+            mode = "http500"
+            val exH500 = assertFailsWith<StateRecoveryException> { c.call("single_mode_venus/exec_command", transportRetries = 0) }
+            assertEquals(500, exH500.code)
+            assertEquals("reconcile", exH500.recovery)
+
+            mode = "rc500"
+            val exRc500 = assertFailsWith<StateRecoveryException> { c.call("single_mode_venus/exec_command", transportRetries = 0) }
+            assertEquals(500, exRc500.code)
+            assertEquals("abort", exRc500.recovery)
+
+            mode = "rc501"
+            val exGame501 = assertFailsWith<StateRecoveryException> { c.call("single_mode_venus/exec_command", transportRetries = 0) }
+            assertEquals("reconcile", exGame501.recovery)
+            val exAuth501 = assertFailsWith<StateRecoveryException> { c.call("tool/start_session", ticketRefreshBudget = 0, transportRetries = 0) }
+            assertEquals("abort", exAuth501.recovery)
+        }
+
+        makeClient().use { c ->
+            seenUrls.clear()
+            mode = "login_rot"
+            val updated = mutableListOf<DeviceStateRecord>()
+            c.deviceState = DeviceStateRecord(
+                udid = udid, deviceId = "22".repeat(20), viewerId = "123456789",
+                authKeyHex = UmaCrypto.bytesToHex(authBytes), steamIdHash = "a".repeat(64),
+            )
+            c.onDeviceStateUpdated = { updated.add(it) }
+            c.login()
+            assertEquals(listOf("tool/start_session", "load/index"), seenUrls)
+            assertEquals(222333444L, c.viewerId)
+            assertEquals(UmaCrypto.bytesToHex(rotatedAuth), c.authKeyHex)
+            assertTrue(updated.isNotEmpty() && updated.last().authKeyHex == UmaCrypto.bytesToHex(rotatedAuth))
+            assertEquals(mapOf(96 to 3, 95 to 2), c.itemMap.toMap())
+            c.refreshCachedAccountState(mapOf("item_list" to listOf(mapOf("item_id" to 96, "number" to 0))), replaceItems = false)
+            assertEquals(mapOf(96 to 0, 95 to 2), c.itemMap.toMap())
+            c.refreshAccount()
+            assertEquals(mapOf(96 to 1), c.itemMap.toMap())
+        }
+
+        makeClient().use { c ->
+            seenUrls.clear()
+            mode = "rc201_cb"
+            assertFailsWith<StateRecoveryException> { c.login() }
+            assertFailsWith<StateRecoveryException> { c.login() }
+            val opened = assertFailsWith<StateRecoveryException> { c.login() }
+            assertEquals("abort", opened.recovery)
+            assertEquals(2, seenUrls.size)
+        }
+
+        makeClient().use { c ->
+            mode = "http503_ra"
+            val ex = assertFailsWith<StateRecoveryException> { c.call("load/index", transportRetries = 0) }
+            assertEquals(503, ex.code)
+            assertEquals("abort", ex.recovery)
+            assertTrue(c.retryAfterSeconds() in 3500.0..3600.5)
+        }
+
+        val http429Mut = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(429).message("Too Many Requests").header("Retry-After", "30").body("busy".toResponseBody()).build()
+        }.build()
+        UmaClient(
+            http = http429Mut, udidStr = udid, deviceId = "22".repeat(20), deviceName = "Windows PC",
+            graphicsDevice = "Direct3D 11", ipAddress = "127.0.0.1", platformOs = "Windows 10",
+            viewerId = 123456789L, authKeyHex = UmaCrypto.bytesToHex(authBytes), steamId = "76561198000000001",
+            steamTicket = "AA".repeat(32), appVer = "1.36.0", resVer = "10008200", provider = null, timing = null,
+        ).use { c ->
+            val ex = assertFailsWith<StateRecoveryException> {
+                c.call("trained_chara/remove", mapOf("trained_chara_id_array" to listOf(1L)), transportRetries = 0)
+            }
+            assertEquals(429, ex.code)
+            assertEquals(false, ex.ambiguous)
+        }
+
+        val missingRv = DeviceIdentity.recordFromMap(
+            mapOf(
+                "udid" to udid,
+                "device_id" to "22".repeat(20),
+                "viewer_id" to "123456789",
+                "auth_key" to UmaCrypto.bytesToHex(authBytes),
+                "steam_id_hash" to "a".repeat(64),
+            )
+        )
+        assertEquals(false, missingRv.resourceVersionKnown)
+
+        var pollAttempts = 0
+        val brain503Http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            val url = chain.request().url.toString()
+            if (url.endsWith("/gm/decide")) {
+                okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(202).message("Accepted").body("""{"job_id":"j503","status":"queued"}""".toResponseBody()).build()
+            } else {
+                pollAttempts += 1
+                throw java.io.IOException("conn reset")
+            }
+        }.build()
+        BrainClient("https://brain.test.invalid/sweepy", "k", brain503Http).use { b ->
+            val bErr = assertFailsWith<BrainApiException> {
+                b.decide("h", emptyMap(), emptyMap(), emptyMap())
+            }
+            assertEquals(5, pollAttempts)
+            assertTrue(bErr.message.orEmpty().startsWith("job poll failed ("))
+        }
+
+        val closeClient = makeClient()
+        mode = "rc208_block"
+        val startNs = System.nanoTime()
+        Thread {
+            Thread.sleep(80)
+            closeClient.close()
+        }.start()
+        val closeEx = assertFailsWith<StateRecoveryException> { closeClient.call("load/index", retry208 = 2) }
+        assertEquals("abort", closeEx.recovery)
+        assertTrue((System.nanoTime() - startNs) < 2_000_000_000L)
+
+        val brainHttp = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(202).message("Accepted")
+                .body("""{"job_id":"j1","status":"queued"}""".toResponseBody())
+                .build()
+        }.build()
+        val brain = BrainClient("https://brain.test.invalid/sweepy", "k", brainHttp)
+        val bStart = System.nanoTime()
+        Thread {
+            Thread.sleep(80)
+            brain.close()
+        }.start()
+        val bEx = assertFailsWith<BrainApiException> {
+            brain.decide("h", emptyMap(), emptyMap(), emptyMap())
+        }
+        assertEquals("cancelled", bEx.code)
+        assertTrue((System.nanoTime() - bStart) < 2_000_000_000L)
     }
 }

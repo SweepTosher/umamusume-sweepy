@@ -2,9 +2,12 @@ package top.mayano.sweepy.core
 
 import java.io.File
 import java.net.URI
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.SecureRandom
 import kotlin.math.max
@@ -13,6 +16,7 @@ import kotlin.math.round
 
 object AppConstants {
     const val CM_ENABLED = false
+    const val UQL_ENABLED = false
     const val DEFAULT_SCENARIO_ID = 5
     const val DEFAULT_MODEL_MODE = "scoremaxxer"
 }
@@ -23,41 +27,26 @@ const val DEFAULT_MODEL_MODE = AppConstants.DEFAULT_MODEL_MODE
 val MODEL_MODES: List<String> = listOf("scoremaxxer", "parent_farmer", "ace_factory")
 
 data class ModelMeta(
-    val code: String,
     val label: String,
-    val description: String,
 )
 
 val MODEL_METADATA: Map<String, ModelMeta> = linkedMapOf(
-    "scoremaxxer" to ModelMeta("01", "Scoremaxxer", "Highest final rank score"),
-    "parent_farmer" to ModelMeta("02", "Parent Farmer", "Sparks, affinity & white factors"),
-    "ace_factory" to ModelMeta("03", "Ace Factory", "Champions Meeting specialist"),
+    "scoremaxxer" to ModelMeta("Scoremaxxer"),
+    "parent_farmer" to ModelMeta("Parent Farmer"),
+    "ace_factory" to ModelMeta("Ace Factory"),
 )
 
 data class ScenarioSpec(
     val id: Int,
     val slug: String,
-    val roman: String,
     val label: String,
     val models: Map<String, Boolean>,
 )
 
 val SCENARIO_REGISTRY: Map<Int, ScenarioSpec> = linkedMapOf(
-    3 to ScenarioSpec(
-        id = 3,
-        slug = "grand_live",
-        roman = "I",
-        label = "Grand Live",
-        models = linkedMapOf(
-            "scoremaxxer" to true,
-            "parent_farmer" to false,
-            "ace_factory" to false,
-        ),
-    ),
     5 to ScenarioSpec(
         id = 5,
         slug = "grand_masters",
-        roman = "II",
         label = "Grand Masters",
         models = linkedMapOf(
             "scoremaxxer" to true,
@@ -68,11 +57,6 @@ val SCENARIO_REGISTRY: Map<Int, ScenarioSpec> = linkedMapOf(
 )
 
 private val SCENARIO_ALIASES: Map<String, Int> = mapOf(
-    "3" to 3,
-    "gl" to 3,
-    "grand_live" to 3,
-    "grand-live" to 3,
-    "grandlive" to 3,
     "5" to 5,
     "gm" to 5,
     "venus" to 5,
@@ -170,10 +154,7 @@ fun scenarioCapabilities(): List<LinkedHashMap<String, Any?>> {
             val meta = MODEL_METADATA[modeId]!!
             linkedMapOf<String, Any?>(
                 "id" to modeId,
-                "code" to meta.code,
-                "index" to meta.code,
                 "label" to meta.label,
-                "description" to meta.description,
                 "unlocked" to isModelUnlocked(sid, modeId),
             )
         }
@@ -182,7 +163,6 @@ fun scenarioCapabilities(): List<LinkedHashMap<String, Any?>> {
                 "id" to entry.id,
                 "scenario_id" to entry.id,
                 "slug" to entry.slug,
-                "roman" to entry.roman,
                 "label" to entry.label,
                 "models" to modelsOut,
             )
@@ -321,7 +301,7 @@ fun normalizeCmConfig(raw: Any?): LinkedHashMap<String, Any?> {
     val rawIds = JsonCodec.asList(src["mate_ids"])
     if (rawIds != null) {
         for (i in 0 until min(2, rawIds.size)) {
-            mateIds[i] = JsonCodec.asLongOrNull(rawIds[i])?.toInt()
+            mateIds[i] = JsonCodec.asLongOrNull(rawIds[i])
         }
     }
     val mateRoles = mutableListOf("auto", "auto")
@@ -414,7 +394,7 @@ fun validateBrainUrl(apiUrl: String?): String {
         throw IllegalArgumentException("api_url has a query or fragment")
     }
     if (scheme == "http" && host !in LOOPBACK_HOSTS) {
-        throw IllegalArgumentException("http api_url is only allowed for loopback brains; use https otherwise")
+        throw IllegalArgumentException("Use https for non-local api_url")
     }
     return cleaned
 }
@@ -438,7 +418,13 @@ object PrivateFiles {
             runCatching {
                 Files.setPosixFilePermissions(tmp, PosixFilePermissions.fromString("rw-------"))
             }
-            Files.write(tmp, bytes)
+            FileChannel.open(tmp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING).use { ch ->
+                val buf = ByteBuffer.wrap(bytes)
+                while (buf.hasRemaining()) {
+                    ch.write(buf)
+                }
+                ch.force(true)
+            }
             try {
                 Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
             } catch (_: Exception) {
@@ -466,6 +452,24 @@ object PrivateFiles {
 
 internal const val DEFAULT_LEGEND = 10026
 
+fun normalizeDailyConfig(raw: Any?): LinkedHashMap<String, Any?> {
+    val src = JsonCodec.asMap(raw) ?: emptyMap()
+    val dailyRaceId = JsonCodec.asInt(src["daily_race_id"], 4).coerceIn(1, 8)
+    val legendId = JsonCodec.asInt(src["daily_legend_race_id"]).takeIf { it > 0 } ?: DEFAULT_LEGEND
+    val humanize = JsonCodec.asBool(src["humanize_timings"], true)
+    val shoeId = JsonCodec.asInt(src["club_shoe_id"]).takeIf { it in setOf(1, 4, 7, 10, 13) } ?: 1
+    val ttStrength = JsonCodec.asInt(src["tt_opponent_strength"], 2).coerceIn(1, 3)
+    val runningStyle = JsonCodec.asInt(src["running_style"], 0).coerceIn(0, 4)
+    return linkedMapOf(
+        "daily_race_id" to dailyRaceId,
+        "daily_legend_race_id" to legendId,
+        "humanize_timings" to humanize,
+        "club_shoe_id" to shoeId,
+        "tt_opponent_strength" to ttStrength,
+        "running_style" to runningStyle,
+    )
+}
+
 data class RuntimeSettings(
     val apiUrl: String,
     val apiKey: String,
@@ -475,7 +479,7 @@ data class RuntimeSettings(
     val selectedMode: String = DEFAULT_MODEL_MODE,
     val cmConfig: LinkedHashMap<String, Any?>,
     val parentConfig: LinkedHashMap<String, Any?> = defaultParentConfigMap(),
-    val dailyConfig: Map<String, Any?> = mapOf("daily_legend_race_id" to DEFAULT_LEGEND),
+    val dailyConfig: Map<String, Any?> = normalizeDailyConfig(null),
 )
 
 val PARENT_FILTER_ROW_WIDTHS: List<Int> = listOf(14, 4, 2, 4, 2, 4, 4, 4, 2)
@@ -663,6 +667,8 @@ class RuntimeStore(runtimeDir: Path) {
 
     private val lock = Any()
     private var memoryApiKey: String = ""
+    private var apiKeySeedPending: Boolean = false
+    private var apiKeyRotated: Boolean = false
 
     init {
         synchronized(lock) {
@@ -695,7 +701,7 @@ class RuntimeStore(runtimeDir: Path) {
         "selected_mode" to normalizeModelMode(settings.selectedMode),
         "cm_config" to normalizeCmConfig(settings.cmConfig),
         "parent_config" to normalizeParentConfig(settings.parentConfig),
-        "dailies_config" to settings.dailyConfig,
+        "dailies_config" to normalizeDailyConfig(settings.dailyConfig),
     )
 
     private fun ensureDefaults() {
@@ -708,21 +714,26 @@ class RuntimeStore(runtimeDir: Path) {
         val envKey = (System.getenv("SWEEPY_API_KEY") ?: "").trim()
         if (envKey.isNotEmpty()) {
             memoryApiKey = envKey
+            apiKeySeedPending = true
             return
         }
         if (Files.isRegularFile(apiKeyFile)) {
             runCatching {
-                val disk = Files.readString(apiKeyFile, Charsets.UTF_8).trim()
-                if (disk.isNotEmpty()) memoryApiKey = disk
+                val disk = Files.readAllBytes(apiKeyFile).toString(Charsets.UTF_8).trim()
+                if (disk.isNotEmpty()) {
+                    memoryApiKey = disk
+                    apiKeySeedPending = true
+                }
             }
         }
         runCatching {
-            val raw = JsonCodec.decodeMap(Files.readString(settingsFile, Charsets.UTF_8))
+            val raw = JsonCodec.decodeMap(Files.readAllBytes(settingsFile).toString(Charsets.UTF_8))
             if ("api_key" in raw) {
                 val legacy = (raw.remove("api_key") ?: "").toString().trim()
                 PrivateFiles.atomicWriteUtf8(settingsFile, JsonCodec.encodePretty(raw))
                 if (legacy.isNotEmpty() && memoryApiKey.isEmpty()) {
                     memoryApiKey = legacy
+                    apiKeySeedPending = true
                     PrivateFiles.atomicWriteUtf8(apiKeyFile, "$legacy\n")
                 }
             }
@@ -742,7 +753,7 @@ class RuntimeStore(runtimeDir: Path) {
             return defaults
         }
         val raw = try {
-            JsonCodec.decodeMap(Files.readString(settingsFile, Charsets.UTF_8))
+            JsonCodec.decodeMap(Files.readAllBytes(settingsFile).toString(Charsets.UTF_8))
         } catch (_: Exception) {
             return backupCorruptSettings()
         }
@@ -762,9 +773,7 @@ class RuntimeStore(runtimeDir: Path) {
             selectedMode = selMode,
             cmConfig = normalizeCmConfig(raw["cm_config"]),
             parentConfig = normalizeParentConfig(raw["parent_config"]),
-            dailyConfig = JsonCodec.asMap(raw["dailies_config"]).orEmpty().toMutableMap().apply {
-                if (JsonCodec.asInt(get("daily_legend_race_id")) <= 0) put("daily_legend_race_id", DEFAULT_LEGEND)
-            },
+            dailyConfig = normalizeDailyConfig(raw["dailies_config"]),
         )
     }
 
@@ -785,10 +794,12 @@ class RuntimeStore(runtimeDir: Path) {
             selectedMode = selMode,
             cmConfig = normalizeCmConfig(settings.cmConfig),
             parentConfig = normalizeParentConfig(settings.parentConfig),
-            dailyConfig = settings.dailyConfig,
+            dailyConfig = normalizeDailyConfig(settings.dailyConfig),
         )
         memoryApiKey = cleanKey
         if (persistApiKey) {
+            apiKeySeedPending = false
+            apiKeyRotated = false
             if (cleanKey.isNotEmpty()) {
                 PrivateFiles.atomicWriteUtf8(apiKeyFile, "$cleanKey\n")
             } else {
@@ -812,11 +823,33 @@ class RuntimeStore(runtimeDir: Path) {
     fun setApiKey(apiKey: String) = synchronized(lock) {
         val clean = apiKey.trim()
         memoryApiKey = clean
+        apiKeySeedPending = false
+        apiKeyRotated = false
         if (clean.isNotEmpty()) {
             PrivateFiles.atomicWriteUtf8(apiKeyFile, "$clean\n")
         } else {
             Files.deleteIfExists(apiKeyFile)
         }
+    }
+
+    fun setRotatedApiKey(apiKey: String) {
+        synchronized(lock) {
+            val clean = apiKey.trim()
+            if (clean.isEmpty()) return
+            memoryApiKey = clean
+            apiKeySeedPending = true
+            apiKeyRotated = true
+            PrivateFiles.atomicWriteUtf8(apiKeyFile, "$clean\n")
+        }
+    }
+
+    fun consumeApiKeySeedInfo(): Pair<String, Boolean> = synchronized(lock) {
+        if (!apiKeySeedPending || memoryApiKey.isEmpty()) return "" to false
+        val seed = memoryApiKey
+        val rotated = apiKeyRotated
+        apiKeySeedPending = false
+        apiKeyRotated = false
+        seed to rotated
     }
 
     fun setTurnDelay(minVal: Double, maxVal: Double, disabled: Boolean): TurnDelayConfig = synchronized(lock) {
@@ -861,14 +894,9 @@ class RuntimeStore(runtimeDir: Path) {
 
     fun setDailyConfig(body: Map<String, Any?>): Map<String, Any?> = synchronized(lock) {
         val cur = loadSettings()
-        val config = JsonCodec.asMap(body["config"]) ?: return cur.dailyConfig
-        val next = mapOf(
-            "daily_race_id" to JsonCodec.asInt(config["daily_race_id"], 4).coerceIn(1, 8),
-            "daily_legend_race_id" to (JsonCodec.asInt(config["daily_legend_race_id"]).takeIf { it > 0 } ?: DEFAULT_LEGEND),
-            "humanize_timings" to (config["humanize_timings"] != false),
-            "club_shoe_id" to JsonCodec.asInt(config["club_shoe_id"]).takeIf { it in listOf(1, 4, 7, 10, 13) }.let { it ?: 1 },
-            "tt_opponent_strength" to JsonCodec.asInt(config["tt_opponent_strength"], 2).coerceIn(1, 3),
-        )
+        val patch = JsonCodec.asMap(body["config"]) ?: body
+        val config = LinkedHashMap<String, Any?>(cur.dailyConfig).apply { putAll(patch) }
+        val next = normalizeDailyConfig(config)
         saveSettings(cur.copy(dailyConfig = next), persistApiKey = false).dailyConfig
     }
 
@@ -898,7 +926,7 @@ class RuntimeStore(runtimeDir: Path) {
             throw IllegalArgumentException("Unsupported model mode: $mode")
         }
         if (!isModelUnlocked(normScen, normMode)) {
-            throw ModeSealedException("${modelLabel(normMode)} is sealed for ${scenarioLabel(normScen)}")
+            throw ModeSealedException("${modelLabel(normMode)} is not available for ${scenarioLabel(normScen)}")
         }
         val cur = loadSettings()
         val saved = saveSettings(cur.copy(selectedScenario = normScen, selectedMode = normMode))
@@ -912,7 +940,7 @@ class RuntimeStore(runtimeDir: Path) {
         val envSalt = (System.getenv("SWEEPY_ACCOUNT_SALT") ?: "").trim()
         if (envSalt.length >= 32) return envSalt
         if (Files.isRegularFile(saltFile)) {
-            val existing = runCatching { Files.readString(saltFile, Charsets.UTF_8).trim() }.getOrDefault("")
+            val existing = runCatching { Files.readAllBytes(saltFile).toString(Charsets.UTF_8).trim() }.getOrDefault("")
             if (existing.length >= 32) return existing
         }
         val salt = PrivateFiles.randomHex(32)
@@ -922,7 +950,7 @@ class RuntimeStore(runtimeDir: Path) {
 
     fun loadOrCreatePersistentDeviceId(): String = synchronized(lock) {
         if (Files.isRegularFile(generatedDeviceIdFile)) {
-            val existing = runCatching { Files.readString(generatedDeviceIdFile, Charsets.UTF_8).trim().lowercase() }
+            val existing = runCatching { Files.readAllBytes(generatedDeviceIdFile).toString(Charsets.UTF_8).trim().lowercase() }
                 .getOrDefault("")
             if (DeviceIdentity.isValidDeviceId(existing)) return existing
         }
@@ -937,7 +965,7 @@ class RuntimeStore(runtimeDir: Path) {
 
     fun readRefreshToken(): String? = synchronized(lock) {
         if (!Files.isRegularFile(refreshFile)) return null
-        val text = Files.readString(refreshFile, Charsets.UTF_8).trim()
+        val text = Files.readAllBytes(refreshFile).toString(Charsets.UTF_8).trim()
         text.ifEmpty { null }
     }
 
@@ -946,6 +974,8 @@ class RuntimeStore(runtimeDir: Path) {
         Files.deleteIfExists(deviceFile)
         if (forgetApiKey) {
             memoryApiKey = ""
+            apiKeySeedPending = false
+            apiKeyRotated = false
             Files.deleteIfExists(apiKeyFile)
         }
     }

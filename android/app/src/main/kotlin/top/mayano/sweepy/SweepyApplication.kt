@@ -13,6 +13,7 @@ import top.mayano.sweepy.core.LocalHttpServer
 import top.mayano.sweepy.core.RuntimeStore
 import top.mayano.sweepy.core.SweepyEngine
 import java.io.Closeable
+import java.net.BindException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -22,6 +23,11 @@ private class AssetManagerSource(private val assets: AssetManager) : AssetSource
         assets.open(relativePath.trimStart('/')).use { it.readBytes() }
     }.getOrNull()
 }
+
+data class PendingExport(
+    val name: String,
+    val bytes: ByteArray,
+)
 
 class SweepyRuntime(private val appContext: Context) : Closeable {
     val store = RuntimeStore(appContext.filesDir.toPath().resolve("uma_runtime"))
@@ -34,11 +40,16 @@ class SweepyRuntime(private val appContext: Context) : Closeable {
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
+    @Volatile var pendingExport: PendingExport? = null
     private val mainHandler = Handler(Looper.getMainLooper())
-    val engine: SweepyEngine = SweepyEngine(store, AssetManagerSource(appContext.assets), http) { active ->
-        mainHandler.post { SweepyForegroundService.syncState(appContext, active) }
+    val engine: SweepyEngine = SweepyEngine(store, AssetManagerSource(appContext.assets), http) { _ ->
+        mainHandler.post { SweepyForegroundService.syncState(appContext) }
     }
-    val server = LocalHttpServer(engine, requestedPort = 0)
+    val server: LocalHttpServer = try {
+        LocalHttpServer(engine, requestedPort = PREFERRED_LOCAL_PORT)
+    } catch (_: BindException) {
+        LocalHttpServer(engine, requestedPort = 0)
+    }
 
     override fun close() {
         runCatching { server.close() }
@@ -46,6 +57,10 @@ class SweepyRuntime(private val appContext: Context) : Closeable {
         ioExecutor.shutdownNow()
         http.dispatcher.executorService.shutdown()
         http.connectionPool.evictAll()
+    }
+
+    companion object {
+        const val PREFERRED_LOCAL_PORT = 18765
     }
 }
 

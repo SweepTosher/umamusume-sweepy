@@ -2246,22 +2246,11 @@ const veteranDesk = (() => {
                         });
                     }
                 }
-                const nlStarters = cleanup
-                    ? ["1* blue sparks with fewer than 4 whites", "weak rank under A with under 10 wins"]
-                    : ranked
-                    ? ["high affinity mile parents with groundwork", "3+ medium corner skills min 2 stars each"]
-                    : ["9* speed mile parents with groundwork", "high affinity parents for xmas oguri without oguri", "parents with 3+ medium corner skills min 2 stars"];
-                addGroup("Examples");
-                for (const promptText of nlStarters) {
-                    addChoice(promptText, () => {
-                        code.value = promptText;
-                        hints.hidden = true;
-                        translateUql(promptText, "");
-                    });
-                }
                 hints.hidden = !hints.childElementCount;
                 return;
             }
+            const activeAi = aiStates[modeName()];
+            if (!activeAi || !activeAi.rawEditing) return;
             const menu=uql.suggest(code.value.slice(0,end),cleanup,ranked);
             if (!menu?.values.length) return;
             const fragment=code.value.slice(menu.from,end).trim().toLowerCase();

@@ -2,7 +2,8 @@
 <resources>
     <style name="Base.V31.Theme.Sweepy.Splash" parent="Base.V29.Theme.Sweepy.Splash">
         <item name="android:windowSplashScreenBackground">@color/sweepy_splash</item>
-        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher_foreground</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_empty</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">@android:color/transparent</item>
     </style>
 
     <style name="Theme.Sweepy.Splash" parent="Base.V31.Theme.Sweepy.Splash" />

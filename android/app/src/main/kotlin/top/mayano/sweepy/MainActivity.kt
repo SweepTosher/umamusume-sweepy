@@ -74,6 +74,9 @@ class MainActivity : ComponentActivity() {
         splashScreen.setKeepOnScreenCondition {
             !firstPaintReady && (SystemClock.uptimeMillis() - splashStartMs) < SPLASH_MAX_HOLD_MS
         }
+        splashScreen.setOnExitAnimationListener { provider ->
+            provider.remove()
+        }
         configureEdgeToEdgeChrome()
         super.onCreate(savedInstanceState)
 

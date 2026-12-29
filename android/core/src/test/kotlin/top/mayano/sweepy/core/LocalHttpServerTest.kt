@@ -1818,9 +1818,8 @@ class LocalHttpServerTest {
     }
 
     @Test
-    fun `transferVeterans protects game-locked veterans chunks multi-delete and adopts remove response`() {
-        val dir = Files.createTempDirectory("sweepy-vet-transfer-test").toFile()
-        val store = RuntimeStore(dir)
+    fun `transferVeterans protects game-locked veterans chunks multi-delete and adopts remove response`(@TempDir tempDir: Path) {
+        val store = RuntimeStore(tempDir)
         val udid = "00112233-4455-6677-8899-aabbccddeeff"
         val udidRaw = UmaCrypto.getRawUdid(udid)
         val authHex = "cd".repeat(48)
@@ -1925,10 +1924,10 @@ class LocalHttpServerTest {
             assertEquals("Champions", byId[3L]?.get("protected"))
             assertEquals("Heroes", byId[4L]?.get("protected"))
             assertEquals("Daily Race", byId[5L]?.get("protected"))
-            assertNull(byId[6L]?.get("protected"))
+            assertEquals(null, byId[6L]?.get("protected"))
 
             val rsession = refreshed["roster_session"].toString()
-            assertFailsWith<IllegalStateException> {
+            assertThrows(IllegalStateException::class.java) {
                 engine.transferVeterans(mapOf("confirmed" to true, "roster_session" to rsession, "veterans" to listOf(byId[1L])))
             }
 

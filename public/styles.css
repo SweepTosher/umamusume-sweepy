@@ -9275,7 +9275,7 @@ body:has(#parent-turn-modal:not([hidden])) {
   flex: 1;
   min-width: 0;
   display: grid;
-  grid-template-columns: 48px minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 0 12px;
   padding-right: 16px;
@@ -9284,11 +9284,13 @@ body:has(#parent-turn-modal:not([hidden])) {
 
 #vet-editor label[for="vet-code"] {
   white-space: nowrap;
+  text-transform: none;
+  letter-spacing: 0.04em;
   color: var(--ink-umber);
 }
 
 #vet-editor.is-sealed {
-  grid-template-columns: 48px auto minmax(0, 1fr) auto;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
   flex: 0 1 340px;
   max-width: 340px;
   padding-right: 12px;
@@ -14668,7 +14670,7 @@ textarea,
   #vet-editor.is-sealed {
     grid-column: 1 / -1;
     grid-row: 3;
-    grid-template-columns: 44px minmax(0, 1fr) auto;
+    grid-template-columns: auto minmax(0, 1fr) auto;
     gap: 0 8px;
     max-width: none;
     padding: 4px 0;
@@ -14678,7 +14680,7 @@ textarea,
   }
 
   #vet-editor.is-sealed {
-    grid-template-columns: 44px auto minmax(0, 1fr) auto;
+    grid-template-columns: auto auto minmax(0, 1fr) auto;
   }
 
   #vet-editor.is-sealed #vet-code::placeholder {

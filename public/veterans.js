@@ -2801,11 +2801,7 @@ const veteranDesk = (() => {
                     get("hints").replaceChildren();
                 }
             }
-            code.placeholder = cleanup
-                ? "e.g. Main blue stars <= 2, Copies > 1"
-                : ranked
-                ? "e.g. Affinity >= 200, Speed >= 12"
-                : "e.g. 9★ Speed, Mile, Groundwork";
+            code.placeholder = "Main parent with rod and gw, full tree has at least 2 late game accel";
         }
         const plan = section.querySelector(".vet-plan");
         const desk = section.querySelector(".vet-desk");

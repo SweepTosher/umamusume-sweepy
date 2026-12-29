@@ -24,8 +24,8 @@ class SweepyForegroundService : Service() {
 
     private val refreshTick = object : Runnable {
         override fun run() {
-            val runtime = SweepyApplication.runtime(this@SweepyForegroundService)
-            if (!runtime.engine.automationRunning) {
+            val runtime = SweepyApplication.runtimeIfReady(this@SweepyForegroundService)
+            if (runtime == null || !runtime.engine.automationRunning) {
                 if (pendingStarts == 0) shutdownService()
                 return
             }
@@ -88,10 +88,12 @@ class SweepyForegroundService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        val runtime = SweepyApplication.runtime(this)
-        runtime.ioExecutor.execute {
-            runCatching { runtime.engine.stopDailyRaces() }
-            runCatching { runtime.engine.stopRunner() }
+        val runtime = SweepyApplication.runtimeIfReady(this)
+        if (runtime != null) {
+            runtime.ioExecutor.execute {
+                runCatching { runtime.engine.stopDailyRaces() }
+                runCatching { runtime.engine.stopRunner() }
+            }
         }
         shutdownService()
     }
@@ -105,8 +107,8 @@ class SweepyForegroundService : Service() {
     }
 
     private fun refreshNow() {
-        val runtime = SweepyApplication.runtime(this)
-        if (!runtime.engine.automationRunning) {
+        val runtime = SweepyApplication.runtimeIfReady(this)
+        if (runtime == null || !runtime.engine.automationRunning) {
             if (pendingStarts == 0) shutdownService()
             return
         }
@@ -199,7 +201,8 @@ class SweepyForegroundService : Service() {
                 mainLooperHandler.post { syncState(appCtx) }
                 return
             }
-            val active = SweepyApplication.runtime(appCtx).engine.automationRunning
+            val runtime = SweepyApplication.runtimeIfReady(appCtx) ?: return
+            val active = runtime.engine.automationRunning
             if (active) {
                 val running = runningInstance
                 if (running != null && running.activeForeground && pendingStarts == 0) {

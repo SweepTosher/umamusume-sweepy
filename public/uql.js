@@ -51,21 +51,29 @@ function createVeteranUql(db, roster) {
     const special = new RegExp("(?<![a-z0-9])(?:"+[...complex,...ranks.filter(x=>x.endsWith("+"))]
         .sort((a,b)=>b.length-a.length).map(s=>escape(s).replaceAll(" ","\\s+")).join("|")+")(?![a-z0-9])","gi");
     const colors = {blue:[1],pink:[2],red:[2],green:[3],white:[4,5,6,7],common:[4],race:[5],scenario:[6]};
+    const unavailable = Symbol("missing field");
     const ops = {
         "=":(a,b)=>a===b,"==":(a,b)=>a===b,"!=":(a,b)=>a!==b,"<>":(a,b)=>a!==b,
         ">":(a,b)=>a>b,"<":(a,b)=>a<b,">=":(a,b)=>a>=b,"<=":(a,b)=>a<=b,
-        "+":(a,b)=>a+b,"-":(a,b)=>a-b,"*":(a,b)=>a*b,"/":(a,b)=>Math.trunc(a/b),
-        "%":(a,b)=>a%b,mod:(a,b)=>a%b
+        "+":(a,b)=>a+b,"-":(a,b)=>a-b,"*":(a,b)=>a*b,
+        "/":(a,b)=>{ if (!b) throw unavailable; return Math.trunc(a/b); },
+        "%":(a,b)=>{ if (!b) throw unavailable; return a%b; },
+        mod:(a,b)=>{ if (!b) throw unavailable; return a%b; }
     };
-    const unavailable = Symbol("missing field");
     const sum = (xs,fn) => xs.reduce((s,x)=>s+fn(x),0);
     const scoped = name => norm(name)
         .replace(/^(?:grand ?parent|great parent) ([12])\b/,"gp$1")
         .replace(/^(?:any )?(?:grand parent|grandparent|great parent)s?\b/,"gp")
         .replace(/^(left|right) parent\b/,"$1")
+        .replace(/^parent (left|right) id$/,"$1 character")
+        .replace(/^(left|right) parent id$/,"$1 character")
+        .replace(/^main parent id$/,"main character")
+        .replace(/^(main|left|right) chara id$/,"$1 character")
         .replace(/^runners?$/,"main character")
         .replace(/^training scenario$/,"scenario")
-        .replace(/^legacy affinity$/,"affinity")
+        .replace(/^parent (rank|rarity)$/,"$1")
+        .replace(/^(?:legacy affinity|affinity score)$/,"affinity")
+        .replace(/^computed race affinity$/,"race affinity")
         .replace(/\bunique skills?$/,"green sparks")
         .replace(/\bskill white\b/,"common white")
         .replace(/\b(common|scenario|race) (?:whites|spark|factor) (count|stars)$/,"$1 white $2")
@@ -86,20 +94,35 @@ function createVeteranUql(db, roster) {
         const hide = (_,v) => "§"+(literals.push(v)-1)+"§";
         if (text.includes("§")) fail("Unexpected character");
         let input = text.trim().replace(/^where\s+/i,"")
-            .replace(/(?<![\p{L}\d])'((?:[^']|'')*)'|"([^"]*)"/gu,(_,a,b)=>hide(_,a?.replaceAll("''","'") ?? b))
+            .replace(/(?<![\p{L}\d])'((?:[^']|'')*)'|"([^"]*)"/gu,(_,a,b)=>hide(_,a != null ? a.replaceAll("''","'") : b))
             .replace(/([=,(]\s*)\[((?:[^\[\]]|\[[^\]]*\])*)\]/g,(_,sep,v)=>sep+hide(_,v));
         if (!input || /^where$/i.test(input)) fail("Expected a condition");
         if (input.includes('"') || /(^|\s)'/.test(input)) fail("Unclosed quote");
         input = input.replace(special,s=>hide(s,s)).replace(/;$/,"").trim();
         if (!input) fail("Expected a condition");
-        const parts = input.split(/(>=|<=|<>|==|!=|[=<>(),+*/%]|(?<![a-z])-|-(?![a-z])|\b(?:and|or|not|between|has|contains|in|does|have|like|ilike|mod)\b)/i)
-            .map(x=>x.trim()).filter(Boolean).map(x=>x.replace(/§(\d+)§/g,(_,i)=>literals[i] ?? ""));
+        const parts = input.split(/(>=|<=|<>|==|!=|[=<>(),+*/%]|(?<![a-z])-|-(?![a-z])|\bsort\s+by\b|\b(?:and|or|not|between|has|contains|in|does|have|like|ilike|mod)\b)/i)
+            .map(x=>x.trim()).filter(Boolean).map(x=>x.replace(/§(\d+)§/g,(_,idx)=>literals[idx] != null ? literals[idx] : ""));
         let legacy, order, requiresTarget=false, explicitTarget=false;
         const groups = new Set(), scores=[], tokens=[];
         let depth=0;
         for (let k=0;k<parts.length;) {
             const key = norm(parts[k]);
-            if (!depth && (!k || norm(parts[k-1])==="and") && /^(target|(?:(?:my|your|owned) )?legacy|sort by)$/.test(key)) {
+            if (!depth && key==="sort by") {
+                if (order) fail("Use one sort field");
+                if (tokens.length && norm(tokens[tokens.length-1])==="and") tokens.pop();
+                k++;
+                if (k<parts.length && ["=","=="].includes(parts[k])) k++;
+                if (!parts[k]) fail("Expected value after sort by");
+                const value=parts[k++], label=norm(value);
+                order=scoped(label).replace(/^total /,"").replace("white skills amount","white count");
+                if (k<parts.length) {
+                    if (norm(parts[k])!=="and") fail("Use AND after sort by");
+                    if (!parts[k+1]) fail("Expected another condition");
+                    k++;
+                }
+                continue;
+            }
+            if (!depth && (!k || norm(parts[k-1])==="and") && /^(target|(?:(?:my|your|owned) )?legacy)$/.test(key)) {
                 if (!["=","=="].includes(parts[k+1]) || !parts[k+2]) fail("Expected value after "+key);
                 const value=parts[k+2], label=norm(value);
                 if (key==="target") {
@@ -108,9 +131,6 @@ function createVeteranUql(db, roster) {
                     target=characters.get(label)?.[0] || Number(label);
                     if (!db.base[target] && !db.names[target]) fail("Unknown trainee · "+value);
                     if (target>9999 && !db.aptitudes[target]) target=Math.floor(target/100);
-                } else if (key==="sort by") {
-                    if (order) fail("Use one sort field");
-                    order=scoped(label).replace(/^total /,"").replace("white skills amount","white count");
                 } else {
                     if (legacy) fail("Only one legacy allowed");
                     const matches=roster.filter(v=>[String(v.tid),"#"+v.tid,norm(v.name),norm(v.name+" #"+v.tid)].includes(label));
@@ -118,11 +138,11 @@ function createVeteranUql(db, roster) {
                     legacy=matches[0];
                 }
                 k+=3;
-                if (k<parts.length && norm(parts[k])!=="and") fail("Use AND after "+key);
-                if (k<parts.length) {
+                if (k<parts.length && norm(parts[k])!=="and" && norm(parts[k])!=="sort by") fail("Use AND after "+key);
+                if (k<parts.length && norm(parts[k])==="and") {
                     if (!parts[k+1]) fail("Expected another condition");
                     k++;
-                } else if (norm(tokens.at(-1))==="and") tokens.pop();
+                } else if (k>=parts.length && tokens.length && norm(tokens[tokens.length-1])==="and") tokens.pop();
                 continue;
             }
             if (key==="(") depth++;
@@ -131,17 +151,42 @@ function createVeteranUql(db, roster) {
         }
         if (depth) fail(depth>0 ? "Missing )" : "Unexpected )");
         let i=0;
-        const peek=()=>norm(tokens[i] ?? "");
+        const peek=()=>norm(tokens[i] != null ? tokens[i] : "");
         const take=key=>peek()===key && (++i>0);
         const need=key=>take(key) || fail("Expected "+key);
         const read=()=>tokens[i++] || fail("Expected a value");
         const comparison=()=>/^(?:[<>]=?|==?|!=|<>)$/.test(peek());
-        const factorIds=name=>{
-            const ids=factors.get(norm(name)) || (/^\d+$/.test(name) && db.factors[name] ? [+name] : null);
-            if (!ids) fail("Unknown spark · "+name);
-            for (const id of ids) groups.add(id);
-            return ids;
-        };
+        function factorInfo(name, allowFutureNumeric) {
+            const byName=factors.get(norm(name));
+            if (byName) {
+                for (const id of byName) groups.add(id);
+                return {ids:byName, star:null, known:true};
+            }
+            if (/^\d+$/.test(name)) {
+                const n=+name;
+                if (db.factors[n]) {
+                    groups.add(n);
+                    return {ids:[n], star:null, known:true};
+                }
+                if (n%10===0 && db.factors[n/10]) {
+                    const g=n/10;
+                    groups.add(g);
+                    return {ids:[g], star:null, known:true};
+                }
+                const gRaw=Math.floor(n/100);
+                const sRaw=n%100;
+                if (n>=100 && sRaw>=1 && sRaw<=9 && db.factors[gRaw]) {
+                    groups.add(gRaw);
+                    return {ids:[gRaw], star:sRaw, known:true};
+                }
+                if (allowFutureNumeric && n>=10000) {
+                    const gFuture=n%10===0 ? n/10 : Math.floor(n/100);
+                    return {ids:[gFuture], star:null, known:false};
+                }
+            }
+            fail("Unknown spark · "+name);
+        }
+        const factorIds=(name, allowFutureNumeric)=>factorInfo(name, allowFutureNumeric).ids;
         function sparkValue(scope,ids) {
             const levels=row=>slots(row,scope).map(m=>sum(m.sparks,f=>ids.includes(f.group) ? f.stars : 0));
             const fn=row=>scope ? Math.max(0,...levels(row)) : sum(levels(row),x=>x);
@@ -153,8 +198,11 @@ function createVeteranUql(db, roster) {
             const raw=scoped(field).replace(/ stars sum$/," stars").replace(/^total /,"");
             const scope=raw.match(scopePattern)?.[1];
             const name=raw.replace(scopePattern,"").replace(/^(blue|red|green|pink|white) (?:spark|factor) (count|stars)$/,"$1 $2");
+            if (/^(follower num|followers|trainer name|account id|trainer id|inheritance id)$/.test(raw)) {
+                fail("Borrow-only field (uma.moe only) · "+field);
+            }
             if (factors.has(name)) {
-                const ids=factorIds(name);
+                const ids=factorIds(name,false);
                 return sparkValue(scope,ids);
             }
             const color=name.match(/^(blue|pink|red|green|white|common|scenario|race)(?: white)? (count|stars|skills amount|sparks?|factors?)$/);
@@ -172,20 +220,21 @@ function createVeteranUql(db, roster) {
             }
             switch(name) {
                 case "rating": case "score": case "rank score": return r=>sum(r.heads,v=>v.score);
-                case "rank": return r=>Math.max(...r.heads.map(v=>v.raw.rank ?? NaN));
-                case "rarity":return r=>Math.max(...r.heads.map(v=>v.raw.rarity ?? NaN));
-                case "fans":return r=>sum(r.heads,v=>v.raw.fans ?? NaN);
-                case "wins": case "win count":return r=>sum(r.heads,v=>v.raw.wins ?? NaN);
-                case "g1": case "g1 wins":return r=>sum(slots(r,scope || "main"),m=>m.wins.length);
-                case "affinity": requiresTarget=true; return r=>r.affinity ?? NaN;
-                case "race affinity":return r=>r.raceBonus;
-                case "copies":return r=>Math.max(...r.heads.map(v=>v.copies));
-                case "locked": case "protected":return r=>Number(r.heads.some(v=>v[name]));
+                case "rank": return r=>Math.max(...r.heads.map(v=>v.raw.rank != null ? v.raw.rank : NaN));
+                case "rarity": return r=>Math.max(...r.heads.map(v=>v.raw.rarity != null ? v.raw.rarity : NaN));
+                case "fans": return r=>sum(r.heads,v=>v.raw.fans != null ? v.raw.fans : NaN);
+                case "wins": case "win count": return r=>sum(r.heads,v=>v.raw.wins != null ? v.raw.wins : NaN);
+                case "g1": case "g1 wins": return r=>sum(slots(r,scope || "main"),m=>m.wins.length);
+                case "affinity": requiresTarget=true; return r=>r.affinity != null ? r.affinity : NaN;
+                case "race affinity": return r=>r.raceBonus;
+                case "copies": return r=>Math.max(...r.heads.map(v=>v.copies));
+                case "locked": case "protected": return r=>Number(r.heads.some(v=>v[name]));
                 case "lb": case "limit break": case "limitbreak": case "limit break count": case "limitbreak count": case "min lb": case "minimum lb":
                     return r=>Math.max(...r.heads.flatMap(v=>(v.raw.support_card_list || []).map(c=>c.limit_break_count)));
-                case "support card count":return r=>sum(r.heads,v=>v.raw.support_card_list?.length ?? NaN);
-                case "id": case "trained chara id":return r=>r.heads[0].tid;
-                default:fail("Unknown field · "+field);
+                case "support card count": case "support cards count":
+                    return r=>sum(r.heads,v=>v.raw.support_card_list ? v.raw.support_card_list.length : NaN);
+                case "id": case "trained chara id": return r=>r.heads[0].tid;
+                default: fail("Unknown field · "+field);
             }
         }
         function testValue(fn) {
@@ -223,10 +272,28 @@ function createVeteranUql(db, roster) {
                 return op(left,right);
             };
         }
+        function parseSparkSum() {
+            const rawField=scoped(read());
+            const scope=rawField.match(scopePattern)?.[1];
+            const rest=rawField.replace(scopePattern,"");
+            const colorMatch=rest.match(/^(blue|pink|red|green|white)\s+(?:sparks?|factors?)$/);
+            if (!colorMatch) fail("Expected spark field in spark_sum · "+rawField);
+            need(",");
+            const targetVal=read();
+            need(")");
+            const info=factorInfo(targetVal,true);
+            const allowed=colors[colorMatch[1]];
+            if (info.known && allowed && !info.ids.some(id=>db.factors[id] && allowed.includes(db.factors[id][1]))) {
+                fail("Wrong spark color · "+targetVal);
+            }
+            const ids=info.ids;
+            return row=>sum(slots(row,scope),m=>sum(m.sparks,f=>ids.includes(f.group) ? f.stars : 0));
+        }
         function atom() {
             if (take("(")) { const fn=expression(); need(")"); return fn; }
             if (take("-")) { const value=atom(); return r=>-value(r); }
             const field=read();
+            if (norm(field)==="spark sum" && take("(")) return parseSparkSum();
             if (/^\d+(\.\d+)?$/.test(field)) return ()=>Number(field);
             if (/^(true|false)$/i.test(field)) return ()=>Number(norm(field)==="true");
             return numeric(field);
@@ -251,12 +318,12 @@ function createVeteranUql(db, roster) {
         function preference(key) {
             const lineage=key.startsWith("lineage");
             const weights={priority:0,weight:1,...(lineage ? {stack_weight:1000,base:110,decay:50,occurrence_weight:0} :
-                {type_weight:100,level_weight:1,match_weight:0})};
+                {type_weight:100,level_weight:1,match_weight:0,proc_weight:0,proc_kind:3,affinity:0})};
             const skills=[];
             take("in") || take("=");
             list(()=>{
                 if (peek()==="(") {
-                    list(()=>skills.push(factorIds(read())));
+                    list(()=>skills.push(factorIds(read(),true)));
                     return;
                 }
                 const skill=read();
@@ -268,7 +335,7 @@ function createVeteranUql(db, roster) {
                     const n=Number(read())*sign;
                     if (!Number.isFinite(n)) fail("Expected a number");
                     weights[param]=param==="priority" ? Math.max(0,n) : n;
-                } else skills.push(factorIds(skill));
+                } else skills.push(factorIds(skill,true));
             });
             if (!skills.length) fail("Expected at least one skill");
             const score=r=>{
@@ -290,17 +357,86 @@ function createVeteranUql(db, roster) {
             scores.push({priority:weights.priority,fn:r=>score(r)*weights.weight});
             return r=>lineage || skills.some(ids=>(key.includes("main") ? r.heads.flatMap(m=>m.sparks) : r.line).some(f=>ids.includes(f.group)));
         }
+        function parsePrefixSetOp(fnKey) {
+            i++;
+            need("(");
+            const rawField=scoped(read());
+            need(",");
+            const scope=rawField.match(scopePattern)?.[1];
+            const fieldName=rawField.replace(scopePattern,"");
+            const isRace=/^(race wins|win saddles|race results)$/.test(fieldName);
+            const colorMatch=fieldName.match(/^(blue|pink|red|green|white)\s+(?:sparks?|factors?)$/);
+            if (!isRace && !colorMatch) fail("Unsupported field in "+fnKey+" · "+rawField);
+            const all=fnKey==="has all" || fnKey==="contains all" || fnKey==="all";
+            const tests=list(()=>{
+                const value=read(), v=norm(value);
+                if (isRace) {
+                    const ids=races.get(v) || (/^\d+$/.test(v) ? [+v] : null);
+                    if (!ids) fail("Unknown race · "+value);
+                    return r=>slots(r,scope || "main").some(m=>m.saddles.some(id=>ids.includes(id)));
+                }
+                const info=factorInfo(value,true);
+                const allowed=colors[colorMatch[1]];
+                if (info.known && allowed && !info.ids.some(id=>db.factors[id] && allowed.includes(db.factors[id][1]))) {
+                    fail("Wrong spark color · "+value);
+                }
+                const totalFn=row=>sum(slots(row,scope),m=>sum(m.sparks,f=>info.ids.includes(f.group) ? f.stars : 0));
+                if (info.star!=null) {
+                    return scope ? row=>slots(row,scope).some(m=>sum(m.sparks,f=>info.ids.includes(f.group) ? f.stars : 0)===info.star)
+                        : row=>totalFn(row)===info.star;
+                }
+                return row=>totalFn(row)>0;
+            });
+            need(")");
+            return r=>all ? tests.every(t=>t(r)) : tests.some(t=>t(r));
+        }
+        function parseSupportCall() {
+            const conds=[];
+            do {
+                const raw=read(), key=norm(raw);
+                if (/^(id|support card id|card id)$/.test(key) && comparison()) {
+                    const op=ops[read()], val=read(), v=norm(val);
+                    const ids=supports.get(v) || (/^\d+$/.test(v) ? [+v] : null);
+                    if (!ids) fail("Unknown support · "+val);
+                    conds.push(card=>ids.some(id=>op(card.support_card_id,id)));
+                } else if (/^(lb|limitbreak|limit break|limit ?break count|min lb|minimum lb)$/.test(key) && comparison()) {
+                    const op=ops[read()], n=Number(read());
+                    if (!Number.isFinite(n)) fail("Expected a limit break number");
+                    conds.push(card=>op(card.limit_break_count,n));
+                } else if (/^(exp|experience)$/.test(key) && comparison()) {
+                    read();
+                    const n=Number(read());
+                    if (!Number.isFinite(n)) fail("Expected a number");
+                } else {
+                    const ids=supports.get(key) || (/^\d+$/.test(key) ? [+key] : null);
+                    if (!ids) fail("Unknown support · "+raw);
+                    conds.push(card=>ids.includes(card.support_card_id));
+                }
+            } while (take(","));
+            need(")");
+            return r=>{
+                if (r.heads.some(m=>!Array.isArray(m.raw.support_card_list))) throw unavailable;
+                const cards=r.heads.flatMap(m=>m.raw.support_card_list);
+                return cards.some(card=>conds.every(fn=>fn(card)));
+            };
+        }
         function clause() {
             if (take("not")) { const fn=condition(clause()); return r=>!fn(r); }
             const key=scoped(peek());
             if (/^(optional( main| any)?|lineage) white$/.test(key)) { i++; return preference(key); }
+            if (/^(has|contains|overlaps|has all|contains all|any|all)$/.test(key) && tokens[i+1]==="(") {
+                return parsePrefixSetOp(key);
+            }
+            if (/^(follower num|followers|trainer name|account id|trainer id|inheritance id)$/.test(key)) {
+                fail("Borrow-only field (uma.moe only) · "+tokens[i]);
+            }
             const scope=key.match(scopePattern)?.[1];
             const name=key.replace(scopePattern,"");
             const slotCharacter=scope && !name && /^(=|==|!=|<>|in|not)$/i.test(tokens[i+1]);
             const kind=slotCharacter || /^(characters?|umas?|charas?|chara id)$/.test(name) ? "character" :
                 /^(race wins|win saddles|race results)$/.test(name) ? "race" :
                 /^(scenario|scenario id)$/.test(name) ? "scenario" :
-                /^(support card|support card id|support|card)$/.test(name) ? "support" :
+                /^(support card|support card id|has support card|support|card)$/.test(name) ? "support" :
                 /^(name|outfit|mark)$/.test(name) ? "text" : "";
             if (scope && !["main","main parent","parent"].includes(scope) && (["scenario","support","text"].includes(kind) || name==="rank")) {
                 fail("Unavailable for this slot · "+key);
@@ -325,9 +461,10 @@ function createVeteranUql(db, roster) {
             }
             if (!implied) i++;
             const supportCall=kind==="support" && take("(");
+            if (supportCall) return parseSupportCall();
             const neg=take("not") || take("!=") || take("<>") || (take("does") && need("not") && need("have"));
             const like=take("ilike") ? "i" : take("like") ? "s" : "";
-            if (!supportCall && !like && !take("has") && !take("contains") && !take("in") && !take("=") && !take("==") && !neg) fail("Expected a comparison");
+            if (!like && !take("has") && !take("contains") && !take("in") && !take("=") && !take("==") && !neg) fail("Expected a comparison");
             const all=take("all");
             if (!all) take("any");
             const tests=list(()=>{
@@ -355,23 +492,22 @@ function createVeteranUql(db, roster) {
                     if (kind==="character") return r=>slots(r,scope).some(m=>ids.includes(m.id) || ids.includes(m.card));
                     return card=>ids.includes(card.support_card_id);
                 }
-                const ids=factorIds(value);
+                const ids=factorIds(value,true);
                 const types=colors[name.split(" ")[0]];
-                if (types && !ids.some(id=>types.includes(db.factors[id][1]))) fail("Wrong spark color · "+value);
+                if (types && !ids.some(id=>!db.factors[id] || types.includes(db.factors[id][1]))) fail("Wrong spark color · "+value);
                 const fn=sparkValue(scope,ids);
                 return comparison() ? testValue(fn) : r=>fn(r)>0;
             });
             const matches=x=>all ? tests.every(t=>t(x)) : tests.some(t=>t(x));
             if (kind==="support") {
                 let lb=()=>true;
-                if (peek()===(supportCall ? "," : "and") && /^(lb|limitbreak|limit break|limit ?break count|min lb|minimum lb)$/.test(norm(tokens[i+1]))) {
+                if (peek()==="and" && /^(lb|limitbreak|limit break|limit ?break count|min lb|minimum lb)$/.test(norm(tokens[i+1]))) {
                     i+=2;
                     if (!comparison()) fail("Expected a limit break comparison");
                     const op=ops[read()], n=Number(read());
                     if (!Number.isFinite(n)) fail("Expected a limit break number");
                     lb=card=>op(card.limit_break_count,n);
                 }
-                if (supportCall) need(")");
                 return r=>{
                     if (r.heads.some(m=>!Array.isArray(m.raw.support_card_list))) throw unavailable;
                     const cards=r.heads.flatMap(m=>m.raw.support_card_list).filter(lb);

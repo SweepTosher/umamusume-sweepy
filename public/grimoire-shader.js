@@ -40,8 +40,6 @@ uniform float uIgnitionEase;
 uniform vec2 uParallax;
 uniform vec4 uFaceShield;
 uniform vec4 uHudShield;
-uniform vec4 uHudShieldRight;
-uniform vec4 uLogShield;
 
 float filmHash(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -79,10 +77,7 @@ vec3 evalBookHeightAndGrad(vec2 uv, float aspect) {
 void main() {
     vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
 
-    float hudMaskL = hudBoxMask(uv, uHudShield);
-    float hudMaskR = hudBoxMask(uv, uHudShieldRight);
-    float hudMaskLog = hudBoxMask(uv, uLogShield);
-    float hudClear = hudMaskL * hudMaskR * hudMaskLog;
+    float hudClear = hudBoxMask(uv, uHudShield);
 
     float hemiAtten = 0.50;
     if (uGrainAttenMode > 1.5) {
@@ -97,8 +92,11 @@ void main() {
     float silver = filmHash(mod(gl_FragCoord.xy + uGrainOffset, 1024.0)) - 0.5;
     float gPos = max(silver, 0.0) * (gGain * 2.0);
     float gNeg = max(-silver, 0.0) * (gGain * 2.2);
-    vec3 outRgb = vec3(0.95, 0.90, 0.86) * gPos;
-    float lightAlpha = gPos * 0.48;
+    vec4 grainSample = silver >= 0.0
+        ? vec4(vec3(0.95, 0.90, 0.86) * gPos, gPos)
+        : vec4(0.0, 0.0, 0.0, gNeg * 0.88);
+    vec3 outRgb = grainSample.rgb;
+    float outAlpha = grainSample.a;
 
     float activeForge = uForgeGain + uIgnitionEnv;
     float forgeHemi = uGrainAttenMode > 1.5
@@ -136,10 +134,12 @@ void main() {
         float forgeTotal = auraEnergy + hearthEnergy + ignitionEnergy;
 
         outRgb += forgeRgb;
-        lightAlpha += forgeTotal * 0.10;
+        outAlpha += forgeTotal;
     }
 
-    gl_FragColor = vec4(clamp(outRgb, 0.0, 1.0), clamp(lightAlpha + gNeg * 0.88, 0.0, 0.56));
+    float a = clamp(outAlpha, 0.0, 0.56);
+    outRgb = min(clamp(outRgb, 0.0, 1.0), vec3(a));
+    gl_FragColor = vec4(outRgb, a);
 }
 `;
 
@@ -284,8 +284,6 @@ precision mediump float;
 uniform vec3 uAccent;
 uniform vec4 uFaceShield;
 uniform vec4 uHudShield;
-uniform vec4 uHudShieldRight;
-uniform vec4 uLogShield;
 uniform vec2 uHemiClip;
 
 varying vec2 vLocal;
@@ -330,8 +328,6 @@ void main() {
     }
     float shield = faceShieldMask(vScreenUv, uFaceShield)
         * hudBoxMask(vScreenUv, uHudShield)
-        * hudBoxMask(vScreenUv, uHudShieldRight)
-        * hudBoxMask(vScreenUv, uLogShield)
         * hemiMask;
     if (shield <= 0.001) {
         discard;
@@ -349,8 +345,8 @@ void main() {
     }
 
     vec3 col = blackbodyEmber(clamp(vTemp + coreBoost, 0.0, 1.0));
-    col = mix(col, uAccent, 0.14);
-    gl_FragColor = vec4(col, alpha);
+    col = clamp(mix(col, uAccent, 0.14), 0.0, 1.0);
+    gl_FragColor = vec4(col * alpha, alpha);
 }
 `;
 
@@ -376,22 +372,29 @@ void main() {
         return w < 960 && !isLandscapePhoneViewport(w, h);
     }
 
-    function isDesktopSplitViewport(w, h) {
-        return w >= 960 || isLandscapePhoneViewport(w, h);
+    function isTextInputFocused() {
+        const el = document.activeElement;
+        if (!el) return false;
+        const tag = el.tagName;
+        return tag === "INPUT" || tag === "TEXTAREA" || Boolean(el.isContentEditable);
     }
 
-    function nextFrame(cb) {
-        const raf = window.requestAnimationFrame
-            || window.webkitRequestAnimationFrame
-            || window.mozRequestAnimationFrame;
-        if (raf) {
-            return raf(function (ts) {
-                cb(typeof ts === "number" ? ts : nowMs());
-            });
+    function bindMediaQueryChange(mql, handler) {
+        if (!mql) return;
+        if (typeof mql.addEventListener === "function") {
+            mql.addEventListener("change", handler);
+        } else if (typeof mql.addListener === "function") {
+            mql.addListener(handler);
         }
-        return setTimeout(function () {
-            cb(nowMs());
-        }, 33);
+    }
+
+    function unbindMediaQueryChange(mql, handler) {
+        if (!mql) return;
+        if (typeof mql.removeEventListener === "function") {
+            mql.removeEventListener("change", handler);
+        } else if (typeof mql.removeListener === "function") {
+            mql.removeListener(handler);
+        }
     }
 
     function replaceCanvasFor2D(canvas) {
@@ -523,6 +526,7 @@ void main() {
 
     let wisdomBadgeEl = null;
     let utilDailiesEl = null;
+    let utilVeteransEl = null;
 
     function getWisdomBadge() {
         if (!wisdomBadgeEl || !wisdomBadgeEl.isConnected) {
@@ -538,28 +542,17 @@ void main() {
         return utilDailiesEl;
     }
 
+    function getUtilVeteransEl() {
+        if (!utilVeteransEl || !utilVeteransEl.isConnected) {
+            utilVeteransEl = document.getElementById("veterans");
+        }
+        return utilVeteransEl;
+    }
+
     function readLiveProfile(stageKind, host) {
         const body = document.body;
         const ds = body ? body.dataset : null;
-        const view = ds && ds.view ? ds.view : "gm";
-        const mode = ds && ds.mode ? ds.mode : "";
         const running = Boolean(ds && ds.running === "1");
-
-        if (stageKind === "loading") {
-            return {
-                accent: [0.95, 0.64, 0.30],
-                forgeGain: 0.0,
-                emberGain: 0.0,
-                activeCount: 0,
-                grainGain: 0.006,
-                grainAttenMode: 0.0,
-                forgeCenter: [0.50, 0.56],
-                faceShield: [0.50, 0.56, 0.22, 0.22],
-                running: false,
-                goddessMix: 0.0,
-                allowFlare: false,
-            };
-        }
 
         if (stageKind === "login") {
             return {
@@ -578,12 +571,17 @@ void main() {
         }
 
         if (stageKind === "utilities") {
+            const veteransPane = getUtilVeteransEl();
+            const isVeterans = Boolean(
+                (host && host.dataset && host.dataset.utilFolio === "veterans")
+                || (veteransPane && !veteransPane.hidden)
+            );
             const dailiesPane = getUtilDailiesEl();
             const isDailies = Boolean(
                 (host && host.dataset && host.dataset.utilFolio === "dailies")
                 || (dailiesPane && !dailiesPane.hidden)
             );
-            if (isDailies) {
+            if (isVeterans || isDailies) {
                 return {
                     accent: [0.88, 0.31, 0.44],
                     forgeGain: 0.0,
@@ -606,26 +604,10 @@ void main() {
                 grainGain: 0.006,
                 grainAttenMode: 1.0,
                 forgeCenter: [0.72, 0.56],
-                faceShield: [0.68, 0.38, 0.14, 0.18],
+                faceShield: [0.60, 0.45, 0.16, 0.18],
                 running: false,
                 goddessMix: 0.0,
                 allowFlare: false,
-            };
-        }
-
-        if (view === "gl") {
-            return {
-                accent: running ? [0.98, 0.72, 0.34] : [0.92, 0.58, 0.30],
-                forgeGain: running ? 1.0 : 0.0,
-                emberGain: running ? 1.18 : 0.28,
-                activeCount: running ? PARTICLE_COUNT : IDLE_EMBER_COUNT,
-                grainGain: running ? 0.014 : 0.006,
-                grainAttenMode: 1.0,
-                forgeCenter: [0.72, 0.56],
-                faceShield: [0.66, 0.40, 0.13, 0.16],
-                running: running,
-                goddessMix: 0.0,
-                allowFlare: running,
             };
         }
 
@@ -660,7 +642,7 @@ void main() {
             grainGain: running ? 0.014 : 0.006,
             grainAttenMode: 1.0,
             forgeCenter: [0.72, 0.56],
-            faceShield: isTraineeArt ? [0.64, 0.40, 0.15, 0.18] : [0.66, 0.42, 0.125, 0.155],
+            faceShield: isTraineeArt ? [0.64, 0.40, 0.15, 0.18] : [0.75, 0.40, 0.13, 0.16],
             running: running,
             goddessMix: goddessActive,
             allowFlare: running,
@@ -673,14 +655,57 @@ void main() {
         y: 0,
         targetX: 0,
         targetY: 0,
-        lastCssX: 0,
-        lastCssY: 0,
         winW: window.innerWidth || 1440,
         winH: window.innerHeight || 900,
     };
     let reducedMotion = false;
     let rafActive = false;
+    let rafId = 0;
+    let rafIsTimeout = false;
     let masterLastTick = 0;
+    let pointerListenersBound = false;
+    let dprMql = null;
+    let dprHandler = null;
+    let lastWinW = window.innerWidth || 1440;
+    let lastWinH = window.innerHeight || 900;
+
+    function scheduleFrame(cb) {
+        const raf = window.requestAnimationFrame
+            || window.webkitRequestAnimationFrame
+            || window.mozRequestAnimationFrame;
+        if (raf) {
+            rafIsTimeout = false;
+            rafId = raf(function (ts) {
+                rafId = 0;
+                cb(typeof ts === "number" ? ts : nowMs());
+            });
+            return;
+        }
+        rafIsTimeout = true;
+        rafId = setTimeout(function () {
+            rafId = 0;
+            cb(nowMs());
+        }, 33);
+    }
+
+    function stopLoop() {
+        rafActive = false;
+        if (rafId) {
+            if (rafIsTimeout) {
+                clearTimeout(rafId);
+            } else {
+                const caf = window.cancelAnimationFrame
+                    || window.webkitCancelAnimationFrame
+                    || window.mozCancelAnimationFrame;
+                if (caf) {
+                    caf(rafId);
+                }
+            }
+            rafId = 0;
+            rafIsTimeout = false;
+        }
+        masterLastTick = 0;
+    }
 
     function computeBackingSize(cssW, cssH) {
         const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
@@ -706,33 +731,171 @@ void main() {
         if (stage.disposed || stage.failed) return false;
         const host = stage.host;
         if (!host || host.hidden || host.style.display === "none") return false;
-        if (stage.opts.hideWhenDone && host.classList.contains("hidden")) return false;
         const viewEl = stage.viewEl;
-        if (viewEl) {
-            if (viewEl.hidden || viewEl.style.display === "none") return false;
-            if (stage.opts.requireActiveClass && !viewEl.classList.contains("active")) return false;
+        if (viewEl && (viewEl.hidden || viewEl.style.display === "none")) return false;
+        const parentViewEl = stage.parentViewEl;
+        if (parentViewEl) {
+            if (parentViewEl.hidden || parentViewEl.style.display === "none") return false;
+            if (!parentViewEl.classList.contains("active")) return false;
         }
-        const coverEl = stage.coverEl;
-        if (coverEl && (coverEl.hidden || coverEl.style.display === "none")) return false;
         return stage.inViewport && stage.cssW >= 2 && stage.cssH >= 2;
     }
 
-    function disposeStage(stage) {
-        if (stage.disposed) return;
-        stage.disposed = true;
+    function isStageProfileActive(stage, prof) {
+        if (!prof) return false;
+        if (prof.activeCount > 0 || prof.forgeGain > 0.002 || prof.emberGain > 0.004) {
+            return true;
+        }
+        return Boolean(stage.ignitionActive);
+    }
+
+    function stageNeedsLoop(stage) {
+        if (reducedMotion || document.hidden) return false;
+        if (stage.contextLost || !isStageDomVisible(stage)) return false;
+        const prof = readLiveProfile(stage.opts.kind, stage.host);
+        return isStageProfileActive(stage, prof);
+    }
+
+    function clearStageGL(stage) {
+        if (!stage.gl || stage.contextLost) {
+            stage.hasContent = false;
+            return;
+        }
+        try {
+            stage.gl.clearColor(0.0, 0.0, 0.0, 0.0);
+            stage.gl.clear(stage.gl.COLOR_BUFFER_BIT);
+        } catch (_e) {
+        }
+        stage.hasContent = false;
+    }
+
+    function releaseStageGLResources(stage) {
+        const gl = stage.gl;
+        if (!gl) return;
+        try {
+            if (typeof gl.isContextLost !== "function" || !gl.isContextLost()) {
+                gl.clearColor(0.0, 0.0, 0.0, 0.0);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                if (stage.progBg) gl.deleteProgram(stage.progBg);
+                if (stage.progPt) gl.deleteProgram(stage.progPt);
+                if (stage.bgBuf) gl.deleteBuffer(stage.bgBuf);
+                if (stage.ptBuf) gl.deleteBuffer(stage.ptBuf);
+            }
+        } catch (_e) {
+        }
+        stage.progBg = null;
+        stage.progPt = null;
+        stage.bgBuf = null;
+        stage.ptBuf = null;
+        stage.bgLocs = null;
+        stage.ptLocs = null;
+        stage.bufW = 0;
+        stage.bufH = 0;
+        stage.lastBufCssW = 0;
+        stage.lastBufCssH = 0;
+        stage.hasDrawn = false;
+        stage.hasContent = false;
+    }
+
+    function suspendStageGL(stage) {
+        if (stage.disposed || stage.failed) return;
         if (stage.bgCanvas) {
             stage.bgCanvas.style.display = "none";
         }
-        if (stage.gl && typeof stage.gl.getExtension === "function") {
+        stage.pendingRestore = false;
+        const gl = stage.gl;
+        if (gl) {
+            releaseStageGLResources(stage);
+            if (typeof gl.getExtension === "function") {
+                try {
+                    const ext = gl.getExtension("WEBGL_lose_context");
+                    if (ext && typeof ext.loseContext === "function") {
+                        stage.loseExt = ext;
+                        stage.contextLost = true;
+                        ext.loseContext();
+                    }
+                } catch (_e) {
+                }
+            }
+            stage.gl = null;
+        }
+    }
+
+    function resumeStageFromReduced(stage) {
+        if (stage.disposed || stage.failed) return;
+        if (stage.bgCanvas) {
+            stage.bgCanvas.style.display = "";
+        }
+        if (stage.loseExt && typeof stage.loseExt.restoreContext === "function") {
+            const ext = stage.loseExt;
             try {
-                const ext = stage.gl.getExtension("WEBGL_lose_context");
+                ext.restoreContext();
+                stage.loseExt = null;
+                stage.pendingRestore = false;
+            } catch (_e) {
+                stage.pendingRestore = true;
+            }
+        } else {
+            stage.contextLost = false;
+        }
+    }
+
+    function failStage(stage, gl) {
+        if (gl && typeof gl.getExtension === "function") {
+            try {
+                const ext = gl.getExtension("WEBGL_lose_context");
                 if (ext && typeof ext.loseContext === "function") {
                     ext.loseContext();
                 }
             } catch (_e) {
             }
         }
+        if (stage.bgCanvas) {
+            if (stage.onContextLost) {
+                stage.bgCanvas.removeEventListener("webglcontextlost", stage.onContextLost, false);
+            }
+            if (stage.onContextRestored) {
+                stage.bgCanvas.removeEventListener("webglcontextrestored", stage.onContextRestored, false);
+            }
+        }
         stage.gl = null;
+        stage.loseExt = null;
+        stage.failed = true;
+        const c2 = replaceCanvasFor2D(stage.bgCanvas);
+        if (c2) {
+            stage.bgCanvas = c2;
+            c2.style.display = "none";
+        }
+        syncLoopState();
+    }
+
+    function disposeStage(stage) {
+        if (stage.disposed) return;
+        stage.disposed = true;
+        if (stage.bgCanvas) {
+            if (stage.onContextLost) {
+                stage.bgCanvas.removeEventListener("webglcontextlost", stage.onContextLost, false);
+            }
+            if (stage.onContextRestored) {
+                stage.bgCanvas.removeEventListener("webglcontextrestored", stage.onContextRestored, false);
+            }
+            stage.bgCanvas.style.display = "none";
+        }
+        const gl = stage.gl;
+        if (gl) {
+            releaseStageGLResources(stage);
+            if (typeof gl.getExtension === "function") {
+                try {
+                    const ext = gl.getExtension("WEBGL_lose_context");
+                    if (ext && typeof ext.loseContext === "function") {
+                        ext.loseContext();
+                    }
+                } catch (_e) {
+                }
+            }
+        }
+        stage.gl = null;
+        stage.loseExt = null;
         if (stage.ro) {
             try {
                 stage.ro.disconnect();
@@ -747,25 +910,16 @@ void main() {
             }
             stage.io = null;
         }
-        if (stage.mo) {
-            try {
-                stage.mo.disconnect();
-            } catch (_e) {
-            }
-            stage.mo = null;
-        }
+        syncLoopState();
     }
 
     function initStageGL(stage) {
-        if (stage.gl || stage.failed || stage.disposed) return Boolean(stage.gl);
+        if (stage.gl || stage.failed || stage.disposed || stage.contextLost || reducedMotion) {
+            return Boolean(stage.gl);
+        }
         const gl = getWebGLContext(stage.bgCanvas);
         if (!gl) {
-            stage.failed = true;
-            const c2 = replaceCanvasFor2D(stage.bgCanvas);
-            if (c2) {
-                stage.bgCanvas = c2;
-                c2.style.display = "none";
-            }
+            failStage(stage, null);
             return false;
         }
 
@@ -780,21 +934,7 @@ void main() {
         if (!progBg || !progPt) {
             if (progBg) gl.deleteProgram(progBg);
             if (progPt) gl.deleteProgram(progPt);
-            if (typeof gl.getExtension === "function") {
-                try {
-                    const ext = gl.getExtension("WEBGL_lose_context");
-                    if (ext && typeof ext.loseContext === "function") {
-                        ext.loseContext();
-                    }
-                } catch (_e) {
-                }
-            }
-            stage.failed = true;
-            const c2 = replaceCanvasFor2D(stage.bgCanvas);
-            if (c2) {
-                stage.bgCanvas = c2;
-                c2.style.display = "none";
-            }
+            failStage(stage, gl);
             return false;
         }
 
@@ -829,8 +969,6 @@ void main() {
             uParallax: gl.getUniformLocation(progBg, "uParallax"),
             uFaceShield: gl.getUniformLocation(progBg, "uFaceShield"),
             uHudShield: gl.getUniformLocation(progBg, "uHudShield"),
-            uHudShieldRight: gl.getUniformLocation(progBg, "uHudShieldRight"),
-            uLogShield: gl.getUniformLocation(progBg, "uLogShield"),
         };
         stage.ptLocs = {
             uCssSize: gl.getUniformLocation(progPt, "uCssSize"),
@@ -839,37 +977,40 @@ void main() {
             uEmberGain: gl.getUniformLocation(progPt, "uEmberGain"),
             uFaceShield: gl.getUniformLocation(progPt, "uFaceShield"),
             uHudShield: gl.getUniformLocation(progPt, "uHudShield"),
-            uHudShieldRight: gl.getUniformLocation(progPt, "uHudShieldRight"),
-            uLogShield: gl.getUniformLocation(progPt, "uLogShield"),
             uHemiClip: gl.getUniformLocation(progPt, "uHemiClip"),
             uParallax: gl.getUniformLocation(progPt, "uParallax"),
             uStacked: gl.getUniformLocation(progPt, "uStacked"),
             uAccent: gl.getUniformLocation(progPt, "uAccent"),
         };
 
-        stage.bgCanvas.addEventListener("webglcontextlost", function (ev) {
-            if (ev && typeof ev.preventDefault === "function") {
-                ev.preventDefault();
-            }
-            stage.contextLost = true;
-        }, false);
-
         stage.bufW = 0;
         stage.bufH = 0;
-        syncCanvasBackingStore(stage);
+        stage.lastBufCssW = 0;
+        stage.lastBufCssH = 0;
+        syncCanvasBackingStore(stage, true);
         return true;
     }
 
-    function syncCanvasBackingStore(stage) {
+    function syncCanvasBackingStore(stage, forceSync) {
         if (!stage.gl || stage.contextLost || stage.cssW < 2 || stage.cssH < 2) return;
         const size = computeBackingSize(stage.cssW, stage.cssH);
-        if (stage.bufW !== size.w || stage.bufH !== size.h) {
-            stage.bgCanvas.width = size.w;
-            stage.bgCanvas.height = size.h;
-            stage.bufW = size.w;
-            stage.bufH = size.h;
-            stage.gl.viewport(0, 0, size.w, size.h);
+        if (stage.bufW === size.w && stage.bufH === size.h) {
+            return;
         }
+        if (!forceSync && stage.bufW > 0 && stage.bufH > 0) {
+            const dw = Math.abs(stage.cssW - stage.lastBufCssW);
+            const dh = Math.abs(stage.cssH - stage.lastBufCssH);
+            if (dw < 2 && dh > 120 && (stage.cssW <= 960 || isTextInputFocused())) {
+                return;
+            }
+        }
+        stage.bgCanvas.width = size.w;
+        stage.bgCanvas.height = size.h;
+        stage.bufW = size.w;
+        stage.bufH = size.h;
+        stage.lastBufCssW = stage.cssW;
+        stage.lastBufCssH = stage.cssH;
+        stage.gl.viewport(0, 0, size.w, size.h);
     }
 
     function rectToUvBox(elRect, stageRect, padPxX, padPxY) {
@@ -883,7 +1024,7 @@ void main() {
         ];
     }
 
-    function measureStageLayout(stage) {
+    function measureStageLayout(stage, forceSync) {
         if (stage.disposed || stage.failed || !stage.bgCanvas) return false;
         const prevW = stage.cssW;
         const prevH = stage.cssH;
@@ -895,124 +1036,57 @@ void main() {
         }
         stage.cssW = rect.width;
         stage.cssH = rect.height;
-        const desktopSplit = isDesktopSplitViewport(rect.width, rect.height);
-        const stacked = isStackedViewport(rect.width, rect.height);
 
         let hudShield = [0, 0, 0, 0];
         const hudEl = stage.hudShieldEl;
         if (hudEl) {
             const hudRect = hudEl.getBoundingClientRect();
             if (hudRect.width >= 2 && hudRect.height >= 2) {
-                let left = hudRect.left;
-                let top = hudRect.top;
-                let right = hudRect.right;
-                let bottom = hudRect.bottom;
-                const extraEl = stage.extraShieldEl;
-                if (extraEl) {
-                    const exRect = extraEl.getBoundingClientRect();
-                    if (exRect.width >= 2 && exRect.height >= 2) {
-                        if (exRect.left < left) left = exRect.left;
-                        if (exRect.top < top) top = exRect.top;
-                        if (exRect.right > right) right = exRect.right;
-                        if (exRect.bottom > bottom) bottom = exRect.bottom;
-                    }
-                }
-                hudShield = rectToUvBox(
-                    { left: left, top: top, right: right, bottom: bottom },
-                    rect,
-                    24,
-                    20
-                );
+                hudShield = rectToUvBox(hudRect, rect, 24, 20);
             }
-        } else if (stage.opts.kind === "career" && desktopSplit) {
-            hudShield = [0.0, 0.0, 0.48, 1.0];
-        } else if (stage.opts.kind === "career" && stacked) {
-            hudShield = [0.0, 0.42, 1.0, 1.0];
         }
         stage.hudShield = hudShield;
 
-        let hudShieldRight = [0, 0, 0, 0];
-        const hudRightEl = stage.hudShieldRightEl;
-        if (hudRightEl) {
-            const rightRect = hudRightEl.getBoundingClientRect();
-            if (rightRect.width >= 2 && rightRect.height >= 2 && rightRect.height < rect.height * 0.45) {
-                hudShieldRight = rectToUvBox(rightRect, rect, 20, 18);
-            } else if (stage.hudTurnFallbackEl) {
-                const turnRect = stage.hudTurnFallbackEl.getBoundingClientRect();
-                if (turnRect.width >= 2 && turnRect.height >= 2) {
-                    let left = turnRect.left;
-                    let top = turnRect.top;
-                    let right = turnRect.right;
-                    let bottom = turnRect.bottom;
-                    const metaEl = stage.hudMetaFallbackEl;
-                    if (metaEl) {
-                        const metaRect = metaEl.getBoundingClientRect();
-                        if (
-                            metaRect.width >= 2
-                            && metaRect.height >= 2
-                            && (metaRect.bottom - rect.top) < rect.height * 0.45
-                        ) {
-                            if (metaRect.left < left) left = metaRect.left;
-                            if (metaRect.top < top) top = metaRect.top;
-                            if (metaRect.right > right) right = metaRect.right;
-                            if (metaRect.bottom > bottom) bottom = metaRect.bottom;
-                        }
-                    }
-                    hudShieldRight = rectToUvBox(
-                        { left: left, top: top, right: right, bottom: bottom },
-                        rect,
-                        20,
-                        18
-                    );
-                }
-            }
-        }
-        if (hudShieldRight[2] <= hudShieldRight[0] && stage.opts.kind === "career" && desktopSplit) {
-            hudShieldRight = [0.76, 0.0, 1.0, 0.22];
-        }
-        stage.hudShieldRight = hudShieldRight;
-
-        let logShield = [0, 0, 0, 0];
-        const logEl = stage.logShieldEl || stage.logFallbackEl;
-        if (logEl) {
-            const logRect = logEl.getBoundingClientRect();
-            if (logRect.width >= 2 && logRect.height >= 2) {
-                logShield = rectToUvBox(logRect, rect, 18, 16);
-            }
-        }
-        stage.logShield = logShield;
-
         if (stage.gl) {
-            syncCanvasBackingStore(stage);
+            syncCanvasBackingStore(stage, Boolean(forceSync));
         }
         return Math.abs(stage.cssW - prevW) > 0.5 || Math.abs(stage.cssH - prevH) > 0.5;
     }
 
     function drawStage(stage, now, dt) {
-        if (stage.disposed || stage.failed || stage.contextLost) return;
-        if (stage.opts.hideWhenDone && (stage.host.classList.contains("hidden") || stage.host.style.display === "none")) {
-            disposeStage(stage);
+        if (reducedMotion || stage.disposed || stage.failed || stage.contextLost) return;
+        if (!isStageDomVisible(stage)) return;
+
+        const prof = readLiveProfile(stage.opts.kind, stage.host);
+        if (!isStageProfileActive(stage, prof)) {
+            stage.curRunning = 0.0;
+            stage.curForgeGain = 0.0;
+            stage.curEmberGain = 0.0;
+            stage.prevRunning = 0.0;
+            stage.hasDrawn = false;
+            if (stage.gl && stage.hasContent) {
+                clearStageGL(stage);
+            }
             return;
         }
-        if (!isStageDomVisible(stage)) return;
+
         if (!stage.gl && !initStageGL(stage)) return;
         if (stage.bufW < 1 || stage.bufH < 1) {
-            syncCanvasBackingStore(stage);
+            syncCanvasBackingStore(stage, true);
             if (stage.bufW < 1 || stage.bufH < 1) return;
         }
 
-        const prof = readLiveProfile(stage.opts.kind, stage.host);
         const targetRun = prof.running ? 1.0 : 0.0;
         const targetForge = prof.forgeGain || 0.0;
         const targetGoddess = prof.goddessMix || 0.0;
 
-        if (stage.hasDrawn && !reducedMotion && prof.allowFlare && stage.prevRunning < 0.5 && targetRun >= 0.5) {
+        if (stage.hasDrawn && prof.allowFlare && stage.prevRunning < 0.5 && targetRun >= 0.5) {
             stage.ignitionStart = now;
             stage.ignitionActive = true;
         }
         stage.prevRunning = targetRun;
 
-        if (reducedMotion || !stage.hasDrawn) {
+        if (!stage.hasDrawn) {
             stage.curRunning = targetRun;
             stage.curForgeGain = targetForge;
             stage.curGoddessMix = targetGoddess;
@@ -1041,7 +1115,7 @@ void main() {
         }
 
         const paceMs = (prof.running || stage.curRunning > 0.05 || stage.ignitionActive) ? 14 : 40;
-        if (!reducedMotion && stage.hasDrawn && (now - stage.lastDraw) < paceMs) {
+        if (stage.hasDrawn && (now - stage.lastDraw) < paceMs) {
             return;
         }
 
@@ -1049,13 +1123,11 @@ void main() {
         stage.lastDraw = now;
         stage.hasDrawn = true;
 
-        if (!reducedMotion) {
-            stage.simTime += drawDt * (0.38 + 1.18 * stage.curRunning);
-        }
+        stage.simTime += drawDt * (0.38 + 1.18 * stage.curRunning);
 
         let ignitionEase = 0.0;
         let ignitionEnv = 0.0;
-        if (!reducedMotion && stage.ignitionActive) {
+        if (stage.ignitionActive) {
             const el = (now - stage.ignitionStart) * 0.001;
             if (el >= IGNITION_DURATION_SEC || !prof.allowFlare) {
                 stage.ignitionActive = false;
@@ -1069,7 +1141,7 @@ void main() {
             }
         }
 
-        const elapsedSec = reducedMotion ? 1.5 : ((now - stage.startMs) * 0.001);
+        const elapsedSec = (now - stage.startMs) * 0.001;
         const breathRate = 1.45;
         const breathAmp = 0.12;
         const breathVal = (1.0 - breathAmp * 0.5) + breathAmp * Math.sin((elapsedSec % 628.3185) * breathRate);
@@ -1077,28 +1149,26 @@ void main() {
         if (isIdle) {
             stage.curGrainGain = prof.grainGain;
         }
-        const grainStep = (reducedMotion || isIdle)
+        const grainStep = isIdle
             ? 1.0
             : (Math.floor(elapsedSec * 14.0) % 192);
-        const grainGain = reducedMotion ? Math.min(stage.curGrainGain, 0.006) : stage.curGrainGain;
+        const grainGain = stage.curGrainGain;
 
-        const stacked = isStackedViewport(stage.cssW, stage.cssH);
-        const loginStacked = stage.opts.kind === "login"
-            && stage.cssW <= 820
-            && !isLandscapePhoneViewport(stage.cssW, stage.cssH);
+        const winW = parallax.winW || stage.cssW;
+        const winH = parallax.winH || stage.cssH;
+        const stacked = isStackedViewport(winW, winH);
+        const artBandClipped = stacked && stage.cssH > 0 && winH > 0 && stage.cssH < winH * 0.65;
         let grainAttenMode = prof.grainAttenMode;
-        if (stacked && grainAttenMode > 0.5) {
-            grainAttenMode = 2.0;
-        } else if (loginStacked) {
+        if (stacked && !artBandClipped && grainAttenMode > 0.5) {
             grainAttenMode = 2.0;
         }
 
         const aspect = Math.max(stage.cssW, 2.0) / Math.max(stage.cssH, 2.0);
-        const isArtStacked = stacked && (stage.opts.kind === "career" || stage.opts.kind === "utilities");
-        const fs = isArtStacked ? [0.54, 0.21, 0.16, 0.14] : prof.faceShield;
+        const isArtStacked = stacked && stage.opts.kind === "utilities";
+        const fs = isArtStacked
+            ? (artBandClipped ? [0.54, 0.50, 0.16, 0.34] : [0.54, 0.21, 0.16, 0.14])
+            : prof.faceShield;
         const hs = stage.hudShield;
-        const hsr = stage.hudShieldRight;
-        const ls = stage.logShield;
         const fc = isArtStacked ? [0.64, 0.28] : prof.forgeCenter;
 
         const gl = stage.gl;
@@ -1124,23 +1194,21 @@ void main() {
         gl.uniform1f(bLoc.uGrainAttenMode, grainAttenMode);
         gl.uniform1f(bLoc.uIgnitionEnv, ignitionEnv);
         gl.uniform1f(bLoc.uIgnitionEase, ignitionEase);
-        gl.uniform2f(bLoc.uParallax, reducedMotion ? 0.0 : parallax.x, reducedMotion ? 0.0 : parallax.y);
+        gl.uniform2f(bLoc.uParallax, parallax.x, parallax.y);
         gl.uniform4f(bLoc.uFaceShield, fs[0], fs[1], fs[2], fs[3]);
         gl.uniform4f(bLoc.uHudShield, hs[0], hs[1], hs[2], hs[3]);
-        gl.uniform4f(bLoc.uHudShieldRight, hsr[0], hsr[1], hsr[2], hsr[3]);
-        gl.uniform4f(bLoc.uLogShield, ls[0], ls[1], ls[2], ls[3]);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
 
         const drawCount = (!prof.running && stage.curRunning > 0.03 && prof.activeCount > 0)
             ? PARTICLE_COUNT
             : prof.activeCount;
         const count = clamp(drawCount, 0, PARTICLE_COUNT);
-        if (!reducedMotion && count > 0 && stage.curEmberGain > 0.008) {
+        if (count > 0 && stage.curEmberGain > 0.008) {
             const hemiClipX = stacked ? 0.0 : (0.50 - 0.02 * stage.curRunning);
-            const hemiClipY = stacked ? 0.42 : 0.0;
+            const hemiClipY = (stacked && !artBandClipped) ? 0.42 : 0.0;
 
             gl.enable(gl.BLEND);
-            gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ZERO, gl.ONE);
+            gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
             gl.useProgram(stage.progPt);
             gl.bindBuffer(gl.ARRAY_BUFFER, stage.ptBuf);
             const stride = FLOATS_PER_VERT * 4;
@@ -1158,8 +1226,6 @@ void main() {
             gl.uniform1f(pLoc.uEmberGain, stage.curEmberGain);
             gl.uniform4f(pLoc.uFaceShield, fs[0], fs[1], fs[2], fs[3]);
             gl.uniform4f(pLoc.uHudShield, hs[0], hs[1], hs[2], hs[3]);
-            gl.uniform4f(pLoc.uHudShieldRight, hsr[0], hsr[1], hsr[2], hsr[3]);
-            gl.uniform4f(pLoc.uLogShield, ls[0], ls[1], ls[2], ls[3]);
             gl.uniform2f(pLoc.uHemiClip, hemiClipX, hemiClipY);
             gl.uniform2f(pLoc.uParallax, parallax.x, parallax.y);
             gl.uniform1f(pLoc.uStacked, stacked ? 1.0 : 0.0);
@@ -1167,6 +1233,8 @@ void main() {
 
             gl.drawArrays(gl.TRIANGLES, 0, count * VERTS_PER_QUAD);
         }
+
+        stage.hasContent = true;
     }
 
     function updateParallax(dt) {
@@ -1174,97 +1242,150 @@ void main() {
         const blend = 1.0 - Math.exp(-dt * 5.2);
         parallax.x += (parallax.targetX - parallax.x) * blend;
         parallax.y += (parallax.targetY - parallax.y) * blend;
-        if (Math.abs(parallax.x - parallax.lastCssX) > 0.002 || Math.abs(parallax.y - parallax.lastCssY) > 0.002) {
-            parallax.lastCssX = parallax.x;
-            parallax.lastCssY = parallax.y;
-            const rootStyle = document.documentElement && document.documentElement.style;
-            if (rootStyle) {
-                rootStyle.setProperty("--px", parallax.x.toFixed(4));
-                rootStyle.setProperty("--py", parallax.y.toFixed(4));
-            }
-        }
     }
 
-    function renderStaticReducedFrame() {
-        const now = nowMs();
+    function anyStageNeedsLoop() {
+        if (reducedMotion || document.hidden) return false;
         for (let i = 0; i < stages.length; i += 1) {
-            drawStage(stages[i], now, 0);
+            if (stageNeedsLoop(stages[i])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function syncLoopState() {
+        let anyActive = false;
+        for (let i = 0; i < stages.length; i += 1) {
+            const st = stages[i];
+            if (st.disposed || st.failed) continue;
+            const prof = readLiveProfile(st.opts.kind, st.host);
+            if (!isStageProfileActive(st, prof)) {
+                st.curRunning = 0.0;
+                st.curForgeGain = 0.0;
+                st.curEmberGain = 0.0;
+                st.prevRunning = 0.0;
+                st.hasDrawn = false;
+                if (st.gl && st.hasContent) {
+                    clearStageGL(st);
+                }
+            } else if (!reducedMotion && !document.hidden && !st.contextLost && isStageDomVisible(st)) {
+                anyActive = true;
+            }
+        }
+        if (anyActive) {
+            if (!rafActive) {
+                rafActive = true;
+                masterLastTick = 0;
+                scheduleFrame(masterTick);
+            }
+        } else {
+            stopLoop();
         }
     }
 
     function masterTick(now) {
         rafActive = false;
-        if (reducedMotion) return;
+        if (reducedMotion || document.hidden) {
+            masterLastTick = 0;
+            return;
+        }
 
         const dt = masterLastTick > 0 ? clamp((now - masterLastTick) * 0.001, 0.0, 0.1) : 0.016;
         masterLastTick = now;
 
-        if (!document.hidden) {
-            updateParallax(dt);
-            for (let i = 0; i < stages.length; i += 1) {
-                drawStage(stages[i], now, dt);
-            }
-        }
-
-        let anyLive = false;
+        updateParallax(dt);
         for (let i = 0; i < stages.length; i += 1) {
-            if (!stages[i].disposed && !stages[i].failed) {
-                anyLive = true;
-                break;
-            }
+            drawStage(stages[i], now, dt);
         }
-        if (anyLive) {
-            rafActive = true;
-            nextFrame(masterTick);
-        }
-    }
 
-    function ensureLoop() {
-        if (reducedMotion) {
-            renderStaticReducedFrame();
-            return;
-        }
-        if (!rafActive) {
+        if (anyStageNeedsLoop()) {
             rafActive = true;
-            nextFrame(masterTick);
+            scheduleFrame(masterTick);
+        } else {
+            masterLastTick = 0;
         }
     }
 
     let pendingMeasureTimer = 0;
+    let pendingForceSync = false;
 
-    function scheduleMeasureAll(delayMs) {
+    function scheduleMeasureAll(delayMs, forceSync) {
+        if (forceSync) {
+            pendingForceSync = true;
+        }
         if (pendingMeasureTimer) {
             clearTimeout(pendingMeasureTimer);
             pendingMeasureTimer = 0;
         }
         pendingMeasureTimer = setTimeout(function () {
             pendingMeasureTimer = 0;
+            const force = pendingForceSync;
+            pendingForceSync = false;
             parallax.winW = window.innerWidth || 1440;
             parallax.winH = window.innerHeight || 900;
+            lastWinW = parallax.winW;
+            lastWinH = parallax.winH;
             for (let i = 0; i < stages.length; i += 1) {
-                measureStageLayout(stages[i]);
+                measureStageLayout(stages[i], force);
             }
-            if (reducedMotion) {
-                renderStaticReducedFrame();
-            }
+            syncLoopState();
         }, delayMs || 0);
     }
 
-    function attachStage(host, bgCanvas, fxCanvas, opts) {
-        if (!host || !bgCanvas) return;
-        if (fxCanvas) {
-            fxCanvas.style.display = "none";
+    function onPointerMove(e) {
+        if (reducedMotion || !rafActive) return;
+        if (parallax.winW > 1 && parallax.winH > 1) {
+            parallax.targetX = clamp((e.clientX / parallax.winW) * 2.0 - 1.0, -1.0, 1.0);
+            parallax.targetY = clamp((e.clientY / parallax.winH) * 2.0 - 1.0, -1.0, 1.0);
         }
+    }
+
+    function resetParallaxTarget() {
+        parallax.targetX = 0;
+        parallax.targetY = 0;
+    }
+
+    function syncPointerListeners() {
+        if (!reducedMotion && !pointerListenersBound) {
+            window.addEventListener("pointermove", onPointerMove, { passive: true });
+            window.addEventListener("blur", resetParallaxTarget, { passive: true });
+            document.addEventListener("mouseleave", resetParallaxTarget, { passive: true });
+            pointerListenersBound = true;
+        } else if (reducedMotion && pointerListenersBound) {
+            window.removeEventListener("pointermove", onPointerMove);
+            window.removeEventListener("blur", resetParallaxTarget);
+            document.removeEventListener("mouseleave", resetParallaxTarget);
+            pointerListenersBound = false;
+        }
+    }
+
+    function watchDprChanges() {
+        if (!window.matchMedia) return;
+        if (dprMql && dprHandler) {
+            unbindMediaQueryChange(dprMql, dprHandler);
+            dprMql = null;
+            dprHandler = null;
+        }
+        const currentDpr = window.devicePixelRatio || 1;
+        const mq = window.matchMedia("(resolution: " + currentDpr + "dppx)");
+        dprMql = mq;
+        dprHandler = function () {
+            const nextDpr = window.devicePixelRatio || 1;
+            watchDprChanges();
+            if (nextDpr !== currentDpr) {
+                scheduleMeasureAll(40, true);
+            }
+        };
+        bindMediaQueryChange(mq, dprHandler);
+    }
+
+    function attachStage(host, bgCanvas, opts) {
+        if (!host || !bgCanvas) return;
 
         const viewEl = opts.viewSelector ? document.querySelector(opts.viewSelector) : null;
-        const coverEl = opts.coverSelector ? document.querySelector(opts.coverSelector) : null;
+        const parentViewEl = opts.parentViewSelector ? document.querySelector(opts.parentViewSelector) : null;
         const hudShieldEl = opts.hudShieldSelector ? host.querySelector(opts.hudShieldSelector) : null;
-        const extraShieldEl = opts.extraShieldSelector ? host.querySelector(opts.extraShieldSelector) : null;
-        const hudShieldRightEl = opts.hudShieldRightSelector ? host.querySelector(opts.hudShieldRightSelector) : null;
-        const hudTurnFallbackEl = opts.hudTurnFallbackSelector ? host.querySelector(opts.hudTurnFallbackSelector) : null;
-        const hudMetaFallbackEl = opts.hudMetaFallbackSelector ? host.querySelector(opts.hudMetaFallbackSelector) : null;
-        const logShieldEl = opts.logShieldSelector ? host.querySelector(opts.logShieldSelector) : null;
-        const logFallbackEl = opts.logFallbackSelector ? host.querySelector(opts.logFallbackSelector) : null;
         const initProf = readLiveProfile(opts.kind, host);
 
         const stage = {
@@ -1272,15 +1393,11 @@ void main() {
             bgCanvas: bgCanvas,
             opts: opts,
             viewEl: viewEl,
-            coverEl: coverEl,
+            parentViewEl: parentViewEl,
             hudShieldEl: hudShieldEl,
-            extraShieldEl: extraShieldEl,
-            hudShieldRightEl: hudShieldRightEl,
-            hudTurnFallbackEl: hudTurnFallbackEl,
-            hudMetaFallbackEl: hudMetaFallbackEl,
-            logShieldEl: logShieldEl,
-            logFallbackEl: logFallbackEl,
             gl: null,
+            loseExt: null,
+            pendingRestore: false,
             progBg: null,
             progPt: null,
             bgBuf: null,
@@ -1289,19 +1406,21 @@ void main() {
             ptLocs: null,
             ro: null,
             io: null,
-            mo: null,
+            onContextLost: null,
+            onContextRestored: null,
             cssW: 0,
             cssH: 0,
             bufW: 0,
             bufH: 0,
+            lastBufCssW: 0,
+            lastBufCssH: 0,
             hudShield: [0, 0, 0, 0],
-            hudShieldRight: [0, 0, 0, 0],
-            logShield: [0, 0, 0, 0],
             inViewport: true,
             disposed: false,
             failed: false,
             contextLost: false,
             hasDrawn: false,
+            hasContent: false,
             startMs: nowMs(),
             lastDraw: 0,
             simTime: 0,
@@ -1316,38 +1435,75 @@ void main() {
             ignitionStart: 0,
         };
 
-        if (opts.hideWhenDone && typeof MutationObserver === "function") {
-            const mo = new MutationObserver(function () {
-                if (host.classList.contains("hidden") || host.style.display === "none") {
-                    disposeStage(stage);
-                }
-            });
-            mo.observe(host, { attributes: true, attributeFilter: ["class", "style"] });
-            stage.mo = mo;
+        if (reducedMotion) {
+            bgCanvas.style.display = "none";
         }
+
+        stage.onContextLost = function (ev) {
+            if (ev && typeof ev.preventDefault === "function") {
+                ev.preventDefault();
+            }
+            stage.contextLost = true;
+            stage.gl = null;
+            stage.progBg = null;
+            stage.progPt = null;
+            stage.bgBuf = null;
+            stage.ptBuf = null;
+            stage.bgLocs = null;
+            stage.ptLocs = null;
+            stage.bufW = 0;
+            stage.bufH = 0;
+            stage.lastBufCssW = 0;
+            stage.lastBufCssH = 0;
+            stage.hasDrawn = false;
+            stage.hasContent = false;
+            if (!reducedMotion && stage.pendingRestore && stage.loseExt && typeof stage.loseExt.restoreContext === "function") {
+                const ext = stage.loseExt;
+                stage.loseExt = null;
+                stage.pendingRestore = false;
+                try {
+                    ext.restoreContext();
+                } catch (_e) {
+                }
+                return;
+            }
+            syncLoopState();
+        };
+
+        stage.onContextRestored = function () {
+            if (stage.disposed || stage.failed) return;
+            stage.contextLost = false;
+            stage.gl = null;
+            stage.loseExt = null;
+            stage.pendingRestore = false;
+            stage.progBg = null;
+            stage.progPt = null;
+            stage.bgBuf = null;
+            stage.ptBuf = null;
+            stage.bgLocs = null;
+            stage.ptLocs = null;
+            stage.bufW = 0;
+            stage.bufH = 0;
+            stage.lastBufCssW = 0;
+            stage.lastBufCssH = 0;
+            stage.hasDrawn = false;
+            stage.hasContent = false;
+            if (reducedMotion) return;
+            measureStageLayout(stage, true);
+            syncLoopState();
+        };
+
+        bgCanvas.addEventListener("webglcontextlost", stage.onContextLost, false);
+        bgCanvas.addEventListener("webglcontextrestored", stage.onContextRestored, false);
 
         if (typeof ResizeObserver === "function") {
             const ro = new ResizeObserver(function () {
-                const changed = measureStageLayout(stage);
-                if (reducedMotion && (changed || !stage.hasDrawn)) {
-                    drawStage(stage, nowMs(), 0);
-                }
+                measureStageLayout(stage, false);
+                syncLoopState();
             });
             ro.observe(bgCanvas);
             if (hudShieldEl) {
                 ro.observe(hudShieldEl);
-            }
-            if (hudShieldRightEl) {
-                ro.observe(hudShieldRightEl);
-            }
-            if (hudTurnFallbackEl) {
-                ro.observe(hudTurnFallbackEl);
-            }
-            if (hudMetaFallbackEl) {
-                ro.observe(hudMetaFallbackEl);
-            }
-            if (logShieldEl) {
-                ro.observe(logShieldEl);
             }
             stage.ro = ro;
         }
@@ -1358,17 +1514,15 @@ void main() {
                 const ent = entries[entries.length - 1];
                 stage.inViewport = Boolean(ent.isIntersecting);
                 if (stage.inViewport) {
-                    const changed = measureStageLayout(stage);
-                    if (reducedMotion && (changed || !stage.hasDrawn)) {
-                        drawStage(stage, nowMs(), 0);
-                    }
+                    measureStageLayout(stage, false);
                 }
+                syncLoopState();
             }, { threshold: 0 });
             io.observe(bgCanvas);
             stage.io = io;
         }
 
-        measureStageLayout(stage);
+        measureStageLayout(stage, true);
         stages.push(stage);
     }
 
@@ -1384,88 +1538,107 @@ void main() {
                     st.ignitionActive = true;
                 }
             }
-            scheduleMeasureAll(16);
-            if (reducedMotion) {
-                renderStaticReducedFrame();
-            } else {
-                ensureLoop();
-            }
+            scheduleMeasureAll(16, false);
+            syncLoopState();
         },
     };
 
     function boot() {
-        reducedMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+        const reducedMotionMql = window.matchMedia
+            ? window.matchMedia("(prefers-reduced-motion: reduce)")
+            : null;
+        reducedMotion = Boolean(reducedMotionMql && reducedMotionMql.matches);
         parallax.winW = window.innerWidth || 1440;
         parallax.winH = window.innerHeight || 900;
+        lastWinW = parallax.winW;
+        lastWinH = parallax.winH;
 
-        attachStage(
-            document.getElementById("loading-screen"),
-            document.getElementById("loading-shader-canvas"),
-            null,
-            {
-                kind: "loading",
-                hideWhenDone: true,
-                hudShieldSelector: ".loading-lockup",
-            }
-        );
+        const loadingCanvas = document.getElementById("loading-shader-canvas");
+        if (loadingCanvas) {
+            loadingCanvas.hidden = true;
+            loadingCanvas.style.display = "none";
+        }
+
         attachStage(
             document.getElementById("login-book"),
             document.getElementById("login-shader-canvas"),
-            document.getElementById("login-fx-canvas"),
             {
                 kind: "login",
-                hideWhenDone: false,
                 viewSelector: "#login-view",
-                requireActiveClass: true,
                 hudShieldSelector: ".login-sheet",
             }
         );
         attachStage(
             document.getElementById("utilities-book"),
             document.getElementById("utilities-shader-canvas"),
-            document.getElementById("utilities-fx-canvas"),
             {
                 kind: "utilities",
-                hideWhenDone: false,
                 viewSelector: "#utilities-panel",
-                requireActiveClass: false,
+                parentViewSelector: "#dashboard-view",
                 hudShieldSelector: ".util-stage-hud",
-                logShieldSelector: ".util-pane-exports",
             }
         );
 
+        bindMediaQueryChange(reducedMotionMql, function (ev) {
+            const nextReduced = Boolean(ev ? ev.matches : (reducedMotionMql && reducedMotionMql.matches));
+            if (nextReduced === reducedMotion) return;
+            reducedMotion = nextReduced;
+            syncPointerListeners();
+            if (reducedMotion) {
+                parallax.x = 0;
+                parallax.y = 0;
+                parallax.targetX = 0;
+                parallax.targetY = 0;
+                stopLoop();
+                for (let i = 0; i < stages.length; i += 1) {
+                    suspendStageGL(stages[i]);
+                }
+            } else {
+                for (let i = 0; i < stages.length; i += 1) {
+                    resumeStageFromReduced(stages[i]);
+                }
+                scheduleMeasureAll(16, true);
+            }
+        });
+
+        document.addEventListener("visibilitychange", function () {
+            if (document.hidden) {
+                stopLoop();
+            } else {
+                masterLastTick = 0;
+                scheduleMeasureAll(16, false);
+                syncLoopState();
+            }
+        }, false);
+
         window.addEventListener("resize", function () {
-            scheduleMeasureAll(40);
+            const curW = window.innerWidth || 1440;
+            const curH = window.innerHeight || 900;
+            const dw = Math.abs(curW - lastWinW);
+            const dh = Math.abs(curH - lastWinH);
+            const likelySoftKeyboard = dw < 2 && dh > 120 && (curW <= 960 || isTextInputFocused());
+            lastWinW = curW;
+            lastWinH = curH;
+            if (likelySoftKeyboard) {
+                return;
+            }
+            scheduleMeasureAll(40, false);
         }, { passive: true });
+
+        watchDprChanges();
 
         if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") {
             document.fonts.ready.then(function () {
-                scheduleMeasureAll(16);
+                scheduleMeasureAll(16, false);
             });
         }
 
-        if (!reducedMotion) {
-            window.addEventListener("pointermove", function (e) {
-                if (parallax.winW > 1 && parallax.winH > 1) {
-                    parallax.targetX = clamp((e.clientX / parallax.winW) * 2.0 - 1.0, -1.0, 1.0);
-                    parallax.targetY = clamp((e.clientY / parallax.winH) * 2.0 - 1.0, -1.0, 1.0);
-                }
-            }, { passive: true });
-
-            window.addEventListener("blur", function () {
-                parallax.targetX = 0;
-                parallax.targetY = 0;
-            }, { passive: true });
-
-            document.addEventListener("mouseleave", function () {
-                parallax.targetX = 0;
-                parallax.targetY = 0;
-            }, { passive: true });
-        }
+        syncPointerListeners();
 
         if (typeof MutationObserver === "function") {
             const layoutMo = new MutationObserver(function () {
-                scheduleMeasureAll(32);
+                syncLoopState();
+                scheduleMeasureAll(32, false);
             });
             if (document.body) {
                 layoutMo.observe(document.body, {
@@ -1476,11 +1649,11 @@ void main() {
             const watchNodes = [
                 document.getElementById("login-view"),
                 document.getElementById("dashboard-view"),
-                document.querySelector("#dashboard-view > .book-cover"),
                 document.getElementById("dashboard-book"),
                 document.getElementById("utilities-panel"),
                 document.getElementById("utilities-book"),
                 document.getElementById("utilities-left-dailies"),
+                document.getElementById("veterans"),
             ];
             for (let i = 0; i < watchNodes.length; i += 1) {
                 if (watchNodes[i]) {
@@ -1492,13 +1665,24 @@ void main() {
             }
         }
 
-        const bootNow = nowMs();
-        for (let i = 0; i < stages.length; i += 1) {
-            drawStage(stages[i], bootNow, 0);
-        }
-        if (!reducedMotion) {
-            ensureLoop();
-        }
+        window.addEventListener("pagehide", function (ev) {
+            stopLoop();
+            if (!ev || !ev.persisted) {
+                for (let i = 0; i < stages.length; i += 1) {
+                    disposeStage(stages[i]);
+                }
+            }
+        }, { passive: true });
+
+        window.addEventListener("pageshow", function (ev) {
+            if (ev && ev.persisted) {
+                masterLastTick = 0;
+                scheduleMeasureAll(16, true);
+                syncLoopState();
+            }
+        }, { passive: true });
+
+        syncLoopState();
     }
 
     if (document.readyState === "loading") {

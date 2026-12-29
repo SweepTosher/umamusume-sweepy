@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="sweepy_bg">#110C0F</color>
-    <color name="sweepy_accent">#D4AE6A</color>
+    <color name="sweepy_bg">#0A0709</color>
+    <color name="sweepy_splash">#910028</color>
+    <color name="sweepy_accent">#E2A04A</color>
 </resources>

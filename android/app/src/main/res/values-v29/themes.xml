@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Base.V29.Theme.Sweepy" parent="Base.V28.Theme.Sweepy">
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+    </style>
+
+    <style name="Theme.Sweepy" parent="Base.V29.Theme.Sweepy" />
+
+    <style name="Base.V29.Theme.Sweepy.Splash" parent="Base.V28.Theme.Sweepy.Splash">
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+    </style>
+
+    <style name="Theme.Sweepy.Splash" parent="Base.V29.Theme.Sweepy.Splash" />
+</resources>

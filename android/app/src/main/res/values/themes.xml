@@ -1,9 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.Sweepy" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+    <style name="Base.Theme.Sweepy" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/sweepy_bg</item>
         <item name="android:colorBackground">@color/sweepy_bg</item>
-        <item name="android:statusBarColor">@android:color/transparent</item>
-        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:colorAccent">@color/sweepy_accent</item>
+        <item name="android:windowLightStatusBar">false</item>
     </style>
+
+    <style name="Theme.Sweepy" parent="Base.Theme.Sweepy" />
+
+    <style name="Base.Theme.Sweepy.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/sweepy_splash</item>
+        <item name="windowSplashScreenAnimatedIcon">@mipmap/ic_launcher_foreground</item>
+        <item name="postSplashScreenTheme">@style/Theme.Sweepy</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+
+    <style name="Theme.Sweepy.Splash" parent="Base.Theme.Sweepy.Splash" />
 </resources>

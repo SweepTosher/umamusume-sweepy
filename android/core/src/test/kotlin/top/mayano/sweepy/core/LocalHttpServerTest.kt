@@ -114,6 +114,8 @@ class LocalHttpServerTest {
                     "/sweepy-gl.webp",
                     "/data/portrait_manifest.json",
                     "/data/parent_races.json",
+                    "/data/parent_skills.json",
+                    "/assets/parent/icons/skill_20041.webp",
                     "/data/parent_events.json",
                     "/assets/parent/icons/grade_5.webp",
                     "/assets/parent/races/1001.webp",
@@ -273,7 +275,7 @@ class LocalHttpServerTest {
                 val parentRes = testHttp.newCall(
                     Request.Builder()
                         .url("$base/api/settings/parent")
-                        .post("""{"filter_masks":[0,15,1,2,3,4,5,6,99],"race_schedule":{"12":163,"31":163,"34":999999,"72":81,"73":81}}""".toRequestBody("application/json".toMediaType()))
+                        .post("""{"purchase_mode":"whitelist","skill_whitelist":[201412,true,-1,201412,201411],"extra_skills":3,"running_style":4,"filter_masks":[0,15,1,2,3,4,5,6,99],"race_schedule":{"12":163,"31":163,"34":999999,"72":81,"73":81}}""".toRequestBody("application/json".toMediaType()))
                         .build()
                 ).execute()
                 parentRes.use { r ->
@@ -282,6 +284,14 @@ class LocalHttpServerTest {
                     assertEquals(true, m["ok"])
                     assertEquals(true, m["parent_enabled"])
                     val pc = JsonCodec.asMap(m["parent_config"])!!
+                    val opts = buildParentBrainOptions(pc)
+                    assertEquals("whitelist", opts["parent_purchase_mode"])
+                    assertEquals(listOf(201412, 201411), opts["parent_skill_whitelist"])
+                    assertEquals(3, opts["parent_extra_skills"])
+                    assertEquals(4, opts["parent_running_style"])
+                    val manual = buildParentBrainOptions(pc + ("purchase_mode" to "manual"))
+                    assertEquals(0, manual["parent_extra_skills"])
+                    assertEquals(emptyList<Int>(), manual["parent_skill_whitelist"])
                     val masks = JsonCodec.asList(pc["filter_masks"])!!.map { JsonCodec.asInt(it, 0) }
                     assertEquals(PARENT_FILTER_FULL_MASKS[0], masks[0])
                     assertEquals(0xF, masks[1])
@@ -1214,10 +1224,19 @@ class LocalHttpServerTest {
         val validMap = catalog.validParentTurnPrograms()
         assertTrue(validMap.containsKey(31))
 
-        val parentOpts = buildParentBrainOptions(
-            mapOf("race_schedule" to mapOf("31" to 163), "filter_masks" to listOf(1, 2, 1, 1, 1, 1, 1, 1, 1)),
+        store.setParentConfig(
+            mapOf(
+                "race_schedule" to mapOf("31" to 163),
+                "filter_masks" to listOf(1, 2, 1, 1, 1, 1, 1, 1, 1),
+                "purchase_mode" to "whitelist",
+                "skill_whitelist" to listOf(200014, 201601),
+                "extra_skills" to 2,
+                "running_style" to 3,
+            ),
             validTurnPrograms = validMap,
         )
+        val saved = RuntimeStore(tmp.resolve("rt")).loadSettings().parentConfig
+        val parentOpts = buildParentBrainOptions(saved, validTurnPrograms = validMap)
         assertEquals(true, parentOpts["parent_mode"])
         val pids79 = JsonCodec.asList(parentOpts["parent_sched_pids79"])!!
         assertEquals(79, pids79.size)
@@ -1300,6 +1319,11 @@ class LocalHttpServerTest {
         assertEquals(1, seenOptions.size)
         assertEquals("parent_farmer", seenOptions[0]["mode"])
         assertEquals(true, seenOptions[0]["parent_mode"])
+        assertEquals(true, seenOptions[0]["resume"])
+        assertEquals("whitelist", seenOptions[0]["parent_purchase_mode"])
+        assertEquals(listOf(200014L, 201601L), JsonCodec.asList(seenOptions[0]["parent_skill_whitelist"])!!.map { JsonCodec.asLong(it) })
+        assertEquals(2L, JsonCodec.asLong(seenOptions[0]["parent_extra_skills"]))
+        assertEquals(3L, JsonCodec.asLong(seenOptions[0]["parent_running_style"]))
         assertEquals(listOf(1L, 2L, 1L, 1L, 1L, 1L, 1L, 1L, 1L), JsonCodec.asList(seenOptions[0]["parent_filter_masks"])!!.map { JsonCodec.asLong(it) })
         assertEquals(163L, JsonCodec.asLong(JsonCodec.asMap(seenOptions[0]["parent_race_schedule"])!!["31"]))
     }
@@ -1639,56 +1663,154 @@ class LocalHttpServerTest {
     }
 
     @Test
-    fun uqlIsSealedOnFrontendAndBackend(@TempDir tmp: Path) {
+    fun uqlIsEnabledAndProxiesCleanly(@TempDir tmp: Path) {
+        val seen = mutableListOf<Triple<String, String, Map<String, Any?>>>()
+        val mockHttp = OkHttpClient.Builder().addInterceptor(Interceptor { chain ->
+            val req = chain.request()
+            val buf = Buffer()
+            req.body?.writeTo(buf)
+            val parsed = JsonCodec.decodeMap(buf.readUtf8())
+            val auth = req.header("Authorization") ?: ""
+            seen.add(Triple(req.url.encodedPath, auth, parsed))
+            val prompt = (parsed["prompt"] ?: "").toString()
+            if (prompt == "trigger_429") {
+                return@Interceptor Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(429)
+                    .message("Too Many Requests")
+                    .header("Retry-After", "7")
+                    .body("""{"detail":"Slow down","retry_after":7}""".toResponseBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            }
+            if (req.url.encodedPath.endsWith("/v1/stream")) {
+                val sse = "data: {\"type\":\"stage\",\"step\":\"db\",\"label\":\"Resolving DB\"}\n\n" +
+                    "data: {\"type\":\"done\",\"response\":{\"ok\":true,\"mode\":\"uql\",\"valid\":true,\"uql\":\"Stamina >= 6\",\"explanation\":[\"Hidden verbose\"],\"latency_ms\":410}}\n\n"
+                return@Interceptor Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(sse.toResponseBody("text/event-stream; charset=utf-8".toMediaType()))
+                    .build()
+            }
+            val json = """{"ok":true,"mode":"uql","valid":true,"uql":"Speed = 9 and Mile >= 1","explanation":["Verbose"],"latency_ms":390}"""
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(json.toResponseBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+        }).build()
+
         val store = RuntimeStore(tmp.resolve("rt"))
-        SweepyEngine(store, createRepoAssetSource(), http = testHttp).use { engine ->
+        SweepyEngine(store, createRepoAssetSource(), http = mockHttp, uqlUrl = "https://mayano.top/bourbongpt").use { engine ->
             LocalHttpServer(engine, requestedPort = 0).use { srv ->
                 val base = srv.url
                 testHttp.newCall(Request.Builder().url("$base/api/session").get().build()).execute().use { r ->
                     assertEquals(200, r.code)
                     val m = JsonCodec.decodeMap(r.body.string())
-                    assertEquals(false, m["uql_enabled"])
+                    assertEquals(true, m["uql_enabled"])
                 }
 
-                for (getPath in listOf(
-                    "/uql.js",
-                    "/api/uql",
-                    "/api/uql/compile",
-                    "/api/utilities/veterans?uql=Speed%3D3",
-                    "/api/utilities/veterans?query=Speed%3D3",
-                )) {
-                    testHttp.newCall(Request.Builder().url("$base$getPath").get().build()).execute().use { r ->
-                        assertEquals(403, r.code, "Expected 403 for GET $getPath")
-                        val m = JsonCodec.decodeMap(r.body.string())
-                        assertEquals("uql_sealed", m["error"], "Expected uql_sealed for GET $getPath")
-                    }
-                }
-
-                val jsonMedia = "application/json; charset=utf-8".toMediaType()
-                for ((postPath, payload) in listOf(
-                    "/api/uql" to """{"query":"Speed = 3"}""",
-                    "/api/uql/compile" to """{"query":"Speed = 3"}""",
-                    "/api/utilities/veterans/transfer" to """{"uql":"Speed = 3","confirmed":true,"veterans":[]}""",
-                    "/api/utilities/veterans/transfer" to """{"query":"Speed = 3","confirmed":true,"veterans":[]}""",
-                )) {
-                    val req = Request.Builder()
-                        .url("$base$postPath")
-                        .post(payload.toRequestBody(jsonMedia))
-                        .build()
-                    testHttp.newCall(req).execute().use { r ->
-                        assertEquals(403, r.code, "Expected 403 for POST $postPath")
-                        val m = JsonCodec.decodeMap(r.body.string())
-                        assertEquals("uql_sealed", m["error"], "Expected uql_sealed for POST $postPath")
-                    }
+                testHttp.newCall(Request.Builder().url("$base/uql.js").get().build()).execute().use { r ->
+                    assertEquals(200, r.code)
+                    assertTrue("createVeteranUql" in r.body.string())
                 }
 
                 testHttp.newCall(Request.Builder().url("$base/").get().build()).execute().use { r ->
                     assertEquals(200, r.code)
                     val html = r.body.string()
-                    assertFalse("""src="uql.js"""" in html)
-                    assertTrue("""id="vet-editor" class="is-sealed"""" in html)
-                    assertTrue("""id="vet-code"""" in html)
-                    assertTrue("disabled readonly" in html)
+                    assertTrue("""src="uql.js"""" in html)
+                    assertTrue("""id="vet-editor"""" in html)
+                    assertFalse("""id="vet-editor" class="is-sealed"""" in html)
+                    assertTrue("""id="vet-uql-bar"""" in html)
+                    assertFalse("""id="vet-uql-explain"""" in html)
+                }
+
+                val jsonMedia = "application/json; charset=utf-8".toMediaType()
+                testHttp.newCall(
+                    Request.Builder().url("$base/api/uql/translate")
+                        .post("""{"prompt":"   "}""".toRequestBody(jsonMedia)).build()
+                ).execute().use { r ->
+                    assertEquals(400, r.code)
+                }
+
+                testHttp.newCall(
+                    Request.Builder().url("$base/api/uql/translate")
+                        .post("""{"prompt":"9* speed mile"}""".toRequestBody(jsonMedia)).build()
+                ).execute().use { r ->
+                    assertEquals(401, r.code)
+                    val m = JsonCodec.decodeMap(r.body.string())
+                    assertEquals("api_key_required", m["error"])
+                }
+
+                store.setApiKey("android-key-alpha")
+                testHttp.newCall(
+                    Request.Builder().url("$base/api/uql/translate")
+                        .post("""{"prompt":"9* speed mile","mode":"chat","previous_uql":"Speed = 9","feedback":"add mile","secret":"nope"}""".toRequestBody(jsonMedia))
+                        .build()
+                ).execute().use { r ->
+                    assertEquals(200, r.code)
+                    val m = JsonCodec.decodeMap(r.body.string())
+                    assertEquals("Speed = 9 and Mile >= 1", m["uql"])
+                    assertEquals(false, m["cached"])
+                    assertFalse("explanation" in m)
+                    assertEquals("/bourbongpt/v1/query", seen.last().first)
+                    assertEquals("Bearer android-key-alpha", seen.last().second)
+                    assertEquals(
+                        mapOf("prompt" to "9* speed mile", "mode" to "uql", "previous_uql" to "Speed = 9", "feedback" to "add mile"),
+                        seen.last().third,
+                    )
+                }
+
+                val hitsBefore = seen.size
+                testHttp.newCall(
+                    Request.Builder().url("$base/api/uql/translate")
+                        .post("""{"prompt":"9* speed mile","previous_uql":"Speed = 9","feedback":"add mile"}""".toRequestBody(jsonMedia))
+                        .build()
+                ).execute().use { r ->
+                    assertEquals(200, r.code)
+                    val m = JsonCodec.decodeMap(r.body.string())
+                    assertEquals(true, m["cached"])
+                    assertEquals(hitsBefore, seen.size)
+                }
+
+                testHttp.newCall(
+                    Request.Builder().url("$base/api/uql/translate")
+                        .post("""{"prompt":"another prompt immediately"}""".toRequestBody(jsonMedia)).build()
+                ).execute().use { r ->
+                    assertEquals(429, r.code)
+                    val m = JsonCodec.decodeMap(r.body.string())
+                    assertEquals("key_rate_limited", m["error"])
+                }
+
+                store.setApiKey("android-key-beta")
+                testHttp.newCall(
+                    Request.Builder().url("$base/api/uql/translate")
+                        .post("""{"prompt":"trigger_429"}""".toRequestBody(jsonMedia)).build()
+                ).execute().use { r ->
+                    assertEquals(429, r.code)
+                    val m = JsonCodec.decodeMap(r.body.string())
+                    assertEquals("rate_limited", m["error"])
+                    assertEquals(7, JsonCodec.asInt(m["retry_after"], 0))
+                }
+
+                store.setApiKey("android-key-gamma")
+                testHttp.newCall(
+                    Request.Builder().url("$base/api/uql/stream")
+                        .post("""{"prompt":"6* stamina"}""".toRequestBody(jsonMedia)).build()
+                ).execute().use { r ->
+                    assertEquals(200, r.code)
+                    assertTrue((r.header("Content-Type") ?: "").contains("text/event-stream"))
+                    val sse = r.body.string()
+                    assertTrue("\"type\":\"stage\"" in sse)
+                    assertTrue("\"type\":\"done\"" in sse)
+                    assertFalse("Hidden verbose" in sse)
+                    assertEquals("/bourbongpt/v1/stream", seen.last().first)
+                    assertEquals("Bearer android-key-gamma", seen.last().second)
+                    assertEquals("uql", seen.last().third["mode"])
                 }
             }
         }

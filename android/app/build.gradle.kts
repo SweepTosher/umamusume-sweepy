@@ -78,9 +78,12 @@ kotlin {
 dependencies {
     implementation(project(":core"))
     implementation("androidx.core:core-ktx:1.16.0")
+    implementation("androidx.core:core-splashscreen:1.0.1")
     implementation("androidx.activity:activity-ktx:1.10.1")
     implementation("com.squareup.okhttp3:okhttp:5.3.2")
 }
+
+val syncPortraits = providers.gradleProperty("syncPortraits").orNull == "true"
 
 val syncOfficialPortraits = tasks.register("syncOfficialPortraits") {
     val script = rootDir.resolve("../scripts/prepare_portraits.py")
@@ -99,4 +102,6 @@ val syncOfficialPortraits = tasks.register("syncOfficialPortraits") {
     }
 }
 
-tasks.named("preBuild") { dependsOn(syncOfficialPortraits) }
+if (syncPortraits) {
+    tasks.named("preBuild") { dependsOn(syncOfficialPortraits) }
+}

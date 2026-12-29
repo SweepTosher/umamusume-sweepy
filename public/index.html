@@ -2,27 +2,24 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
     <meta name="color-scheme" content="dark">
+    <meta name="theme-color" content="#0a0709">
     <title>SWEEPY 改三</title>
     <link rel="icon" type="image/png" href="/sweepy2.png">
-    <link rel="preload" href="/fonts/plus-jakarta-sans-latin-var.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="preload" href="/fonts/ShipporiMinchoB1-ExtraBold.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="preload" href="/fonts/ShipporiMinchoB1-Medium.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="preload" href="/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="preload" href="/fonts/ibm-plex-mono-500.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="preload" href="/fonts/ibm-plex-mono-600.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="preload" href="/fonts/yuji-syuku-kaizan.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" as="image" href="/assets/sweepy_art/poster_crimson.webp" fetchpriority="high">
     <link rel="stylesheet" href="styles.css">
+    <link rel="preload" href="/fonts/ShipporiMinchoB1-ExtraBold.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/fonts/yuji-syuku-kaizan.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/fonts/ibm-plex-mono-500.woff2" as="font" type="font/woff2" crossorigin>
 </head>
 <body class="pre-login" data-view="gm" data-mode="scoremaxxer">
-    <div id="loading-screen" class="loading-screen" role="status" aria-label="Loading">
-        <img class="loading-poster-img" src="/assets/sweepy_art/poster_crimson.webp" alt="Sweep Tosho">
-        <div class="loading-scrim" aria-hidden="true"></div>
+    <div id="loading-screen" class="loading-screen" style="background:#910028">
+        <img class="loading-poster-img" src="/assets/sweepy_art/poster_crimson.webp" alt="Sweep Tosho" width="1543" height="1304" decoding="sync" fetchpriority="high">
         <canvas id="loading-shader-canvas" class="stage-bg stage-fx-veil" aria-hidden="true"></canvas>
         <div class="loading-lockup">
-            <h1 class="loading-word">SWEEPY<em>改三</em></h1>
-            <p class="loading-status">Initializing</p>
+            <div class="loading-word">SWEEPY<em>改三</em></div>
+            <p class="loading-status" role="status" aria-live="polite">Initializing</p>
         </div>
         <div class="loading-edge" aria-hidden="true"><span class="loading-edge-fill"></span></div>
     </div>
@@ -39,21 +36,30 @@
             </nav>
 
             <div class="topbar-right">
-                <button id="key-status-badge" class="status-mark is-idle status-trigger" type="button" aria-expanded="false" aria-live="polite" title="API key">No key</button>
+                <button id="key-status-badge" class="status-mark is-idle status-trigger" type="button" aria-expanded="false" aria-controls="keybar-editor" title="API key">No key</button>
                 <button id="logout-btn" class="text-btn topbar-btn logout-btn" type="button">Log out</button>
             </div>
         </header>
 
         <div id="keybar-editor" class="key-popover" role="region" aria-label="API key settings" hidden>
             <div class="key-popover-head">
-                <label for="key-input" class="key-drawer-label">API key</label>
-                <a id="key-link" class="key-link" href="https://mayano.top/sweepy" target="_blank" rel="noreferrer">Get key</a>
+                <div class="key-popover-title">
+                    <label for="key-input" class="key-drawer-label">API key</label>
+                    <span id="key-mask-meta" class="key-mask-meta" hidden></span>
+                </div>
+                <div class="key-popover-actions">
+                    <a id="key-link" class="key-link" href="https://mayano.top/sweepy" target="_blank" rel="noreferrer">Get key</a>
+                    <button id="key-close-btn" class="key-close-btn" type="button" aria-label="Close API key panel">×</button>
+                </div>
             </div>
             <div class="key-popover-row">
                 <input id="key-input" class="line-input mono-input key-input" type="password" spellcheck="false" autocomplete="off" placeholder="Paste key">
                 <button id="key-save-btn" class="btn-amber btn-sm" type="button">Save</button>
             </div>
-            <span id="key-feedback" class="inline-feedback" aria-live="polite"></span>
+            <div class="key-popover-foot">
+                <span id="key-feedback" class="inline-feedback" aria-live="polite"></span>
+                <button id="key-recheck-btn" class="text-btn key-recheck-btn" type="button" hidden>Recheck</button>
+            </div>
         </div>
 
         <main class="main">
@@ -64,7 +70,6 @@
                         <div class="login-art-mask"></div>
                     </div>
                     <canvas id="login-shader-canvas" class="stage-bg stage-fx-veil" aria-hidden="true"></canvas>
-                    <canvas id="login-fx-canvas" class="stage-fx" aria-hidden="true"></canvas>
 
                     <div class="login-layout">
                         <div class="login-col">
@@ -80,11 +85,11 @@
                                     <form id="credentials-form" class="auth-form" autocomplete="on">
                                         <label class="form-field">
                                             <span class="field-lbl">Steam username</span>
-                                            <input id="steam-user-input" class="line-input" type="text" autocomplete="username" autocapitalize="none" spellcheck="false">
+                                            <input id="steam-user-input" class="line-input" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" enterkeyhint="next" spellcheck="false">
                                         </label>
                                         <label class="form-field">
                                             <span class="field-lbl">Password</span>
-                                            <input id="steam-pass-input" class="line-input" type="password" autocomplete="current-password">
+                                            <input id="steam-pass-input" class="line-input" type="password" autocomplete="current-password" enterkeyhint="go">
                                         </label>
                                         <button id="cred-login-btn" class="btn-crimson auth-submit" type="submit">Sign in</button>
                                     </form>
@@ -94,11 +99,11 @@
                                         <p id="guard-status" class="auth-live-status" aria-live="polite" hidden></p>
                                         <label id="guard-code-field" class="form-field">
                                             <span class="field-lbl">Steam Guard code</span>
-                                            <input id="steam-guard-input" class="line-input mono-input guard-code-input" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="10">
+                                            <input id="steam-guard-input" class="line-input mono-input guard-code-input" type="text" autocomplete="one-time-code" autocapitalize="characters" enterkeyhint="go" spellcheck="false" maxlength="10">
                                         </label>
                                         <div class="action-row">
-                                            <button id="guard-verify-btn" class="btn-amber auth-submit" type="submit">Verify</button>
-                                            <button id="guard-reset-btn" class="btn-ghost auth-submit" type="button">Back</button>
+                                            <button id="guard-verify-btn" class="btn-crimson auth-submit" type="submit">Verify</button>
+                                            <button id="guard-reset-btn" class="btn-ghost" type="button">Back</button>
                                         </div>
                                     </form>
                                 </div>
@@ -280,7 +285,7 @@
                                     <div class="sec-head log-sec-head">
                                         <h2 id="log-title" class="sec-title">Turn log</h2>
                                         <div class="log-telemetry">
-                                            <span class="sec-meta">Clocks <strong id="hud-clocks-used">0</strong></span>
+                                            <span class="sec-meta">Clocks used <strong id="hud-clocks-used">0</strong></span>
                                             <span class="log-meta-sep" aria-hidden="true">·</span>
                                             <span class="sec-meta">Elapsed <strong id="folio-elapsed-val" class="folio-num">~</strong></span>
                                             <span class="log-meta-sep" aria-hidden="true">·</span>
@@ -391,7 +396,8 @@
                         <div class="sec-head panel-sec-head">
                             <div class="panel-title-cluster">
                                 <h2 id="parent-title" tabindex="-1" class="sec-title">Parent Farmer</h2>
-                                <span id="parent-summary-pill" class="sec-meta">Free</span>
+                                <span id="parent-summary-pill" class="sec-meta"></span>
+                                <span id="parent-run-lock-note" class="parent-run-lock-note" hidden>Locked during run</span>
                                 <button class="text-btn back-career" type="button">↑ Career</button>
                             </div>
                             <div id="parent-folio-tabs" class="parent-folio-tabs" role="tablist" aria-label="Parent Farmer sections"></div>
@@ -399,10 +405,14 @@
                         <div id="parent-brain-warning" class="banner error" role="alert" style="display:none"></div>
 
                         <div class="cm-grid parent-grid">
-                            <div id="parent-folio-schedule" class="cm-block parent-block">
+                            <div id="parent-folio-schedule" class="cm-block parent-block" role="tabpanel" aria-labelledby="parent-tab-schedule">
                                 <div class="cm-block-head parent-block-head">
                                     <div id="parent-apt-bar" class="parent-apt-bar" aria-label="Trainee aptitudes"></div>
                                     <span id="parent-sched-stats" class="parent-sched-stats"></span>
+                                </div>
+                                <div class="parent-pref parent-style">
+                                    <span id="parent-style-label" class="parent-pref-title">Running style</span>
+                                    <div id="parent-running-style" class="parent-options" role="radiogroup" aria-labelledby="parent-style-label"></div>
                                 </div>
                                 <div class="cm-row parent-sched-controls">
                                     <div class="cm-field parent-field-auto">
@@ -424,7 +434,7 @@
                                         <input id="parent-race-search" class="cm-input" type="search" spellcheck="false" autocomplete="off" placeholder="Race, track, or distance">
                                     </label>
                                     <div class="parent-ctrl-tail">
-                                        <button id="parent-sched-clear-btn" class="text-btn btn-sm" type="button">Clear</button>
+                                        <button id="parent-sched-clear-btn" class="text-btn btn-sm" type="button">Clear schedule</button>
                                     </div>
                                 </div>
                                 <div class="parent-view-bar">
@@ -433,9 +443,64 @@
                                 <div id="parent-calendar-grid" class="parent-almanac" aria-label="Race schedule"></div>
                             </div>
 
-                            <div id="parent-folio-filters" class="cm-block parent-block" hidden>
-                                <div class="cm-block-head parent-block-head">
-                                    <span class="field-lbl">Skill conditions</span>
+                            <div id="parent-folio-filters" class="cm-block parent-block" role="tabpanel" aria-labelledby="parent-tab-filters" data-purchase="auto" hidden>
+                                <div class="parent-buy-bar">
+                                    <div class="parent-pref">
+                                        <span id="parent-purchases-label" class="parent-pref-title">Skill purchases</span>
+                                        <div id="parent-purchases" class="parent-options" role="radiogroup" aria-labelledby="parent-purchases-label"></div>
+                                    </div>
+                                    <div id="parent-extra-line" hidden>
+                                        <label for="parent-extra">Extra skills<small>Per career</small></label>
+                                        <div class="parent-stepper">
+                                            <button type="button" data-step="-1" aria-label="Decrease allowance">−</button>
+                                            <input id="parent-extra" type="number" min="0" max="99" step="1" inputmode="numeric" value="0" aria-label="Extra skills per career">
+                                            <button type="button" data-step="1" aria-label="Increase allowance">+</button>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div id="parent-manual-note" class="parent-manual-note" hidden>
+                                    <p class="parent-manual-lead">You buy skills in game.</p>
+                                    <p id="parent-manual-saved" class="parent-manual-saved" hidden></p>
+                                </div>
+                                <section id="parent-whitelist" hidden aria-label="Skill whitelist">
+                                    <div class="parent-catalog">
+                                        <div class="parent-list-tools">
+                                            <label class="parent-find">
+                                                <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M12.5 12.5 18 18"/></svg>
+                                                <input id="parent-shop-search" type="search" autocomplete="off" spellcheck="false" aria-label="Search skills" placeholder="Find a skill">
+                                            </label>
+                                            <button type="button" id="parent-search-reset" aria-label="Clear search" hidden>×</button>
+                                            <div id="parent-rarity" role="group" aria-label="Skill rarity">
+                                                <button type="button" data-rarity="0" aria-pressed="true">All</button>
+                                                <button type="button" data-rarity="1" aria-pressed="false">White</button>
+                                                <button type="button" data-rarity="2" aria-pressed="false">Gold</button>
+                                            </div>
+                                        </div>
+                                        <div class="parent-types" id="parent-types" role="group" aria-label="Skill effect">
+                                            <button type="button" data-effect="0" aria-pressed="true">All</button>
+                                            <button type="button" data-effect="1" aria-pressed="false">Speed</button>
+                                            <button type="button" data-effect="2" aria-pressed="false">Accel</button>
+                                            <button type="button" data-effect="4" aria-pressed="false">Recovery</button>
+                                            <button type="button" data-effect="16" aria-pressed="false">Passive</button>
+                                            <button type="button" data-effect="8" aria-pressed="false">Debuff</button>
+                                            <button type="button" data-effect="32" aria-pressed="false">Other</button>
+                                        </div>
+                                        <div id="parent-shop-list" role="group" aria-label="Available skills"></div>
+                                    </div>
+                                    <div class="parent-picks">
+                                        <div class="parent-picks-head">
+                                            <h3>Selected <span id="parent-selected-count"></span></h3>
+                                            <button type="button" id="parent-show-selected" aria-expanded="false" aria-controls="parent-picked-list">
+                                                <span id="parent-selected-label"></span>
+                                                <span id="parent-preview"></span>
+                                            </button>
+                                            <button type="button" class="text-btn" id="parent-shop-clear">Clear all</button>
+                                        </div>
+                                        <div id="parent-picked-list" role="group" aria-label="Selected skills"></div>
+                                    </div>
+                                </section>
+                                <div id="parent-conditions-head" class="cm-block-head parent-block-head">
+                                    <span class="field-lbl">Skill conditions <span id="parent-conditions-count" class="parent-conditions-count"></span></span>
                                     <div class="parent-filter-actions">
                                         <button id="parent-filter-match-uma-btn" class="text-btn btn-sm" type="button">Match trainee</button>
                                         <button id="parent-filter-reset-btn" class="text-btn btn-sm" type="button">Reset</button>
@@ -444,26 +509,24 @@
                                 <div id="parent-filter-rows" class="parent-filter-ledger"></div>
                             </div>
 
-                            <div id="parent-events-block" class="cm-block parent-block parent-events-block" hidden>
+                            <div id="parent-events-block" class="cm-block parent-block parent-events-block" role="tabpanel" aria-labelledby="parent-tab-events" hidden>
                                 <div class="cm-block-head parent-block-head">
                                     <div class="parent-head-left">
                                         <span id="parent-ev-stats" class="parent-sched-stats"></span>
-                                    </div>
-                                    <div class="parent-filter-actions">
                                         <button id="parent-ev-clear-btn" class="text-btn btn-sm" type="button">Clear</button>
                                     </div>
                                 </div>
                                 <div class="parent-ev-skills-wrap">
-                                    <div class="cm-row parent-ev-skill-bar">
-                                        <label class="cm-field parent-skill-search-field">
-                                            <span class="field-lbl">Target skills</span>
-                                            <input id="parent-skill-search" class="cm-input" type="search" spellcheck="false" autocomplete="off" placeholder="Add skill">
-                                        </label>
+                                    <div class="parent-ev-skill-bar">
+                                        <div class="parent-skill-search-field">
+                                            <label class="parent-pref-title" for="parent-skill-search">Target skills</label>
+                                            <input id="parent-skill-search" class="cm-input" type="search" spellcheck="false" autocomplete="off" placeholder="Add skill" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="parent-skill-suggest">
+                                            <div id="parent-skill-suggest" class="parent-skill-suggest" role="listbox" aria-label="Skill suggestions" hidden></div>
+                                        </div>
                                         <div id="parent-deck-skills-toggle-wrap" class="parent-deck-toggle-wrap" hidden>
                                             <button id="parent-deck-skills-toggle" class="ink-action-btn" type="button" aria-expanded="false">From deck</button>
                                         </div>
                                     </div>
-                                    <div id="parent-skill-suggest" class="parent-skill-suggest" hidden></div>
                                     <div id="parent-target-skills-list" class="parent-target-skills"></div>
                                     <div id="parent-deck-skills-wrap" class="parent-deck-skills-wrap" hidden>
                                         <div id="parent-deck-skills-list" class="parent-deck-ribbon"></div>
@@ -479,7 +542,7 @@
                                         </button>
                                         <label class="cm-field parent-ev-search-field">
                                             <span class="field-lbl">Search</span>
-                                            <input id="parent-event-search" class="cm-input" type="search" spellcheck="false" autocomplete="off" placeholder="Event, card, or effect">
+                                            <input id="parent-event-search" class="cm-input" type="search" spellcheck="false" autocomplete="off" placeholder="Search events">
                                         </label>
                                     </div>
                                 </div>
@@ -498,7 +561,6 @@
                         </div>
 
                         <canvas id="utilities-shader-canvas" class="stage-bg stage-fx-veil" aria-hidden="true"></canvas>
-                        <canvas id="utilities-fx-canvas" class="stage-fx" aria-hidden="true"></canvas>
 
                         <div class="util-proscenium-stage util-atelier">
                             <div class="util-stage-hud">
@@ -512,13 +574,12 @@
                                 <div id="util-account-feedback" class="banner" role="status" style="display:none"></div>
                                 <div id="util-account-hero" class="util-hero-strip" aria-label="Account balances"></div>
 
-                                <section id="veterans" hidden aria-label="Veteran roster">
+                                <section id="veterans" role="tabpanel" aria-labelledby="util-tab-veterans" hidden>
                                     <div class="vet-toolbar">
                                         <div class="vet-views">
-                                            <button id="vet-roster" class="sub-tab" aria-pressed="true">Roster</button>
-                                            <button id="vet-find" class="sub-tab" aria-pressed="false">Pairs</button>
-                                            <button id="vet-clean" class="sub-tab" aria-pressed="false">Cleanup</button>
-                                            <button class="text-btn" id="vet-reset" hidden>Reset</button>
+                                            <button id="vet-roster" class="sub-tab" type="button" aria-pressed="true">Roster</button>
+                                            <button id="vet-find" class="sub-tab" type="button" aria-pressed="false">Pairs</button>
+                                            <button id="vet-clean" class="sub-tab" type="button" aria-pressed="false">Cleanup</button>
                                             <span id="vet-capacity" class="sec-meta"></span>
                                         </div>
                                         <div class="vet-plan">
@@ -526,12 +587,16 @@
                                             <select id="vet-target" aria-label="Trainee"><option value="">Any</option></select>
                                         </div>
                                         <div class="vet-tools">
-                                            <div id="vet-editor" class="is-sealed" aria-disabled="true">
-                                                <label for="vet-code" class="field-lbl">UQL</label>
-                                                <textarea id="vet-code" rows="1" aria-label="UQL query" aria-disabled="true" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Main Speed = 3 and Mile >= 4" disabled readonly tabindex="-1"></textarea>
-                                                <span id="vet-sealed-tag" class="sealed-tag" aria-hidden="true">Soon</span>
-                                                <button id="vet-erase" class="text-btn" aria-label="Clear UQL query" hidden disabled tabindex="-1">Clear</button>
-                                                <div id="vet-hints" role="listbox" aria-label="UQL suggestions" hidden></div>
+                                            <div id="vet-editor">
+                                                <label for="vet-code" class="field-lbl">Prompt me</label>
+                                                <span id="vet-sealed-tag" class="sealed-tag" hidden>Soon</span>
+                                                <textarea id="vet-code" rows="1" aria-label="Prompt bourbonGPT" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Prompt bourbonGPT"></textarea>
+                                                <div class="vet-editor-actions">
+                                                    <button id="vet-ask" class="text-btn vet-ask-btn" type="button" hidden>Ask</button>
+                                                    <button id="vet-stop" class="text-btn vet-stop-btn" type="button" hidden>Stop</button>
+                                                    <button id="vet-erase" class="text-btn" type="button" aria-label="Clear query" hidden>Clear</button>
+                                                </div>
+                                                <div id="vet-hints" role="listbox" aria-label="Prompt suggestions" hidden></div>
                                                 <div id="vet-error" role="status" hidden></div>
                                             </div>
                                             <select id="vet-clean-filter" aria-label="Cleanup filter">
@@ -542,7 +607,9 @@
                                                 <option value="review">Review</option>
                                                 <option value="risk">Flagged</option>
                                             </select>
-                                            <button id="vet-filter" class="text-btn" aria-expanded="false" aria-controls="vet-filters">Filters</button>
+                                            <button id="vet-reset" class="text-btn" type="button" hidden>Reset</button>
+                                            <button id="vet-filter" class="text-btn" type="button" aria-expanded="false" aria-controls="vet-filters">Filters</button>
+                                            <label for="vet-sort" class="field-lbl vet-sort-lbl">Sort</label>
                                             <select id="vet-sort" class="line-select" aria-label="Sort veterans">
                                                 <option value="rating">Rating</option>
                                                 <option value="new">Newest</option>
@@ -553,6 +620,16 @@
                                             </select>
                                         </div>
                                     </div>
+                                    <div id="vet-uql-bar" class="vet-uql-bar" hidden>
+                                        <div class="vet-uql-main">
+                                            <span id="vet-uql-status" class="vet-uql-status" role="status" aria-live="polite"></span>
+                                            <div id="vet-uql-actions" class="vet-uql-actions" hidden>
+                                                <button id="vet-uql-tweak-btn" class="text-btn" type="button" title="Edit generated UQL">Tweak</button>
+                                                <button id="vet-uql-copy-btn" class="text-btn" type="button" title="Copy UQL">Copy</button>
+                                                <button id="vet-uql-pin-btn" class="text-btn" type="button">Save</button>
+                                            </div>
+                                        </div>
+                                    </div>
                                     <div id="vet-filters" hidden>
                                         <label>Count<select id="vet-scope" class="line-select"><option value="line">Whole line</option><option value="own">Main only</option></select></label>
                                         <label><span id="vet-minimum-label">Minimum</span><select id="vet-min" class="line-select"><option value="1">Any</option></select></label>
@@ -560,11 +637,10 @@
                                         <label>Spark<select id="vet-spark"><option value="">Any</option></select></label>
                                     </div>
                                     <section id="vet-cleanup" hidden>
+                                        <div id="vet-clean-presets" class="vet-clean-presets" role="tablist" aria-label="Cleanup presets"></div>
                                         <div class="vet-clean-bar">
                                             <span id="vet-eligible"></span>
-                                            <button id="vet-batch" class="text-btn">Select 5</button>
-                                            <button id="vet-cancel" class="text-btn">Clear</button>
-                                            <button id="vet-review" class="text-btn">Review</button>
+                                            <button id="vet-batch" class="text-btn" type="button">Select 5</button>
                                         </div>
                                         <div id="vet-space" aria-live="polite"></div>
                                         <div id="vet-confirm" hidden>
@@ -572,7 +648,13 @@
                                         </div>
                                         <div id="vet-removals"></div>
                                         <div id="vet-final" hidden>
-                                            <button id="vet-transfer" class="btn-crimson"></button>
+                                            <div id="vet-final-summary" class="vet-final-summary" aria-live="polite"></div>
+                                            <div class="vet-final-actions">
+                                                <button id="vet-cancel" class="btn-ghost" type="button" hidden>Clear</button>
+                                                <button id="vet-review" class="btn-amber" type="button" hidden>Review transfer</button>
+                                                <button id="vet-back" class="btn-ghost" type="button" hidden>Back</button>
+                                                <button id="vet-transfer" class="btn-crimson" type="button"></button>
+                                            </div>
                                         </div>
                                     </section>
                                     <div class="vet-desk">
@@ -583,8 +665,8 @@
                                                     <span id="vet-context"></span>
                                                 </div>
                                                 <span class="vet-family-label">GPs</span>
-                                                <span id="vet-rating">Rating</span>
-                                                <span id="vet-metric">Whites</span>
+                                                <button id="vet-rating" class="vet-col-sort" type="button">Rating</button>
+                                                <button id="vet-metric" class="vet-col-sort" type="button">Whites</button>
                                             </div>
                                             <div id="vet-list"></div>
                                         </section>
@@ -592,7 +674,7 @@
                                     </div>
                                     <div id="vet-notice" role="status"></div>
                                 </section>
-                                <div id="utilities-left-ledger" class="util-view-ledger">
+                                <div id="utilities-left-ledger" class="util-view-ledger" role="tabpanel" aria-labelledby="util-tab-ledger">
                                     <div class="util-split">
                                         <section class="util-pane util-pane-stock">
                                             <div class="sec-head"><h2 class="sec-title">Races &amp; tickets</h2></div>
@@ -602,14 +684,14 @@
                                             </div>
                                             <dl id="util-ledger-left" class="util-dl"></dl>
                                             <div class="util-shoes-band">
-                                                <span class="field-lbl">Racing shoes</span>
+                                                <div class="sec-head"><h2 class="sec-title">Racing shoes</h2></div>
                                                 <div id="util-shoes-grid" class="util-shoes-row" aria-label="Racing shoes stock"></div>
                                             </div>
                                         </section>
                                     </div>
                                 </div>
 
-                                <div id="utilities-left-dailies" class="util-split util-dailies-split" hidden>
+                                <div id="utilities-left-dailies" class="util-split util-dailies-split" role="tabpanel" aria-labelledby="util-tab-dailies" hidden>
                                     <section class="util-pane util-pane-tasks">
                                         <div class="sec-head">
                                             <h2 class="sec-title">Daily tasks</h2>
@@ -684,6 +766,8 @@
                             <div class="parent-modal-title-wrap">
                                 <span id="parent-modal-turn-tag" class="parent-modal-turn">T31</span>
                                 <h3 id="parent-modal-title" class="modal-title">Classic Apr Early</h3>
+                                <span id="parent-modal-run-tag" class="parent-modal-run-tag" hidden>Running</span>
+                                <span id="parent-modal-search-note" class="parent-modal-search-note" hidden></span>
                             </div>
                             <div class="parent-modal-head-actions">
                                 <button id="parent-modal-clear-btn" class="text-btn btn-sm" type="button" hidden>Remove</button>
@@ -694,7 +778,7 @@
                             <div id="parent-modal-grade-pills" class="cm-pills"></div>
                             <button id="parent-modal-compat-btn" class="toggle-line" type="button" role="switch" aria-checked="false">
                                 <span class="toggle-dot" aria-hidden="true"></span>
-                                <span>Compatible only</span>
+                                <span id="parent-modal-compat-label">Compatible only</span>
                                 <span class="toggle-state" aria-hidden="true">Off</span>
                             </button>
                         </div>
@@ -712,6 +796,7 @@
     </dialog>
 
     <script src="grimoire-shader.js"></script>
+    <script src="uql.js"></script>
     <script src="veterans.js"></script>
     <script src="app.js"></script>
 </body>

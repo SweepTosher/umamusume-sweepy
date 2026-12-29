@@ -1334,7 +1334,14 @@ class CareerRunner(
 
         if (phase == "start") {
             val runningStyleRaw = params["running_style"]
-            val runningStyle = if (runningStyleRaw is Number) runningStyleRaw.toInt() else -1
+            val requestedStyle = if (modelMode == "parent_farmer") {
+                JsonCodec.asInt(parentOptions?.get("parent_running_style"), 0)
+            } else 0
+            val runningStyle = when {
+                runningStyleRaw !is Number -> -1
+                requestedStyle in 1..4 -> requestedStyle
+                else -> runningStyleRaw.toInt()
+            }
             if (runningStyle in 1..4 && pid > 0) {
                 sleepEndpointPacing(scenarioEp("change_running_style"), allowDistraction = false)
                 try {
@@ -1345,6 +1352,18 @@ class CareerRunner(
                     mergeCareerState(state, unwrapEnvelope(styleRes))
                 } catch (exc: StateRecoveryException) {
                     if (exc.code !in setOf(102, 205, 1503)) throw exc
+                    if (requestedStyle in 1..4) {
+                        if (exc.code == 1503) {
+                            reloginAndReload(state, "Date changed (1503) during style selection")
+                        } else {
+                            reloadCareerState(state)
+                        }
+                        val current = JsonCodec.asMap(state["chara_info"])
+                        if (JsonCodec.asInt(current?.get("playing_state"), 0) != 2 || JsonCodec.asInt(current?.get("turn"), 0) != turn) return
+                        if (JsonCodec.asInt(current?.get("race_running_style"), 0) != requestedStyle) {
+                            throw BrainApiException("Running style change rejected. Check the race in game.")
+                        }
+                    }
                 }
             }
         }

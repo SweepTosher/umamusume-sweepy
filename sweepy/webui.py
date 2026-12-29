@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import errno
+import hashlib
 import json
+import math
 import mimetypes
 import secrets
 import os
@@ -13,7 +15,9 @@ import sys
 import threading
 import time
 from typing import Any
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
+from urllib.request import Request as UrlRequest, urlopen as url_open
 
 import sweepy.config as sweepy_config
 from sweepy.brain_client import BrainAPIError, BrainClient
@@ -59,6 +63,117 @@ from uma_headless.device import compute_steam_id_hash, read_device_state
 _ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 _HEALTH_TIMEOUT_SECONDS = 3.0
+_UQL_TIMEOUT_SECONDS = 30.0
+_UQL_CACHE_TTL_SECONDS = 3600.0
+_UQL_CACHE_MAX_ENTRIES = 64
+_UQL_KEY_COOLDOWN_SECONDS = 10.0
+_UQL_MAX_PROMPT_CHARS = 512
+_UQL_MAX_PREVIOUS_CHARS = 4096
+_UQL_MAX_FEEDBACK_CHARS = 400
+_UQL_MAX_RESPONSE_BYTES = 256 * 1024
+_UQL_USER_AGENT = "Sweepy/2.0"
+
+
+class CareerBusyError(ValueError):
+    pass
+
+
+def _uql_cache_key(payload: dict[str, str]) -> tuple[str, str, str]:
+    return (
+        " ".join(payload.get("prompt", "").casefold().split()),
+        payload.get("previous_uql", "").strip(),
+        " ".join(payload.get("feedback", "").casefold().split()),
+    )
+
+
+def _uql_trim_response(parsed: dict[str, Any], *, cached: bool | None = None) -> dict[str, Any]:
+    return {
+        "ok": bool(parsed.get("ok", True)),
+        "mode": "uql",
+        "valid": parsed.get("valid"),
+        "refusal": bool(parsed.get("refusal", False)),
+        "uql": parsed.get("uql"),
+        "answer": str(parsed.get("answer") or ""),
+        "target": parsed.get("target"),
+        "sort_by": parsed.get("sort_by"),
+        "cached": bool(parsed.get("cached", False)) if cached is None else cached,
+    }
+
+
+def _build_uql_payload(body: dict[str, Any]) -> dict[str, str]:
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        raise ValueError("Enter a prompt to translate")
+    if len(prompt) > _UQL_MAX_PROMPT_CHARS:
+        raise ValueError(f"Prompt exceeds {_UQL_MAX_PROMPT_CHARS} characters")
+    payload: dict[str, str] = {"prompt": prompt, "mode": "uql"}
+    previous_uql = str(body.get("previous_uql") or "").strip()
+    if previous_uql:
+        if len(previous_uql) > _UQL_MAX_PREVIOUS_CHARS:
+            raise ValueError(f"Previous UQL exceeds {_UQL_MAX_PREVIOUS_CHARS} characters")
+        payload["previous_uql"] = previous_uql
+    feedback = str(body.get("feedback") or "").strip()
+    if feedback:
+        if len(feedback) > _UQL_MAX_FEEDBACK_CHARS:
+            raise ValueError(f"Tweak exceeds {_UQL_MAX_FEEDBACK_CHARS} characters")
+        payload["feedback"] = feedback
+    return payload
+
+
+def _uql_upstream_error(status: int, raw_body: bytes, retry_header: str = "") -> tuple[int, dict[str, Any], int]:
+    detail = ""
+    err_code = ""
+    retry_after = 0
+    try:
+        parsed = json.loads(raw_body.decode("utf-8", errors="replace"))
+        if isinstance(parsed, dict):
+            detail = str(parsed.get("detail") or parsed.get("error") or "").strip()
+            err_code = str(parsed.get("error") or "").strip()
+            ra = parsed.get("retry_after")
+            if isinstance(ra, (int, float)) and ra > 0:
+                retry_after = int(math.ceil(float(ra)))
+    except Exception:
+        detail = ""
+    if not retry_after and retry_header.strip().isdigit():
+        retry_after = int(retry_header.strip())
+    if status == 401:
+        return 401, {
+            "ok": False,
+            "error": err_code or "invalid_api_key",
+            "detail": detail or "Invalid or revoked API key.",
+        }, 0
+    if status == 429:
+        out_429: dict[str, Any] = {
+            "ok": False,
+            "error": err_code or "rate_limited",
+            "detail": detail or (f"Wait {retry_after}s before your next prompt." if retry_after else "Slow down and wait a moment."),
+        }
+        if retry_after > 0:
+            out_429["retry_after"] = retry_after
+        return 429, out_429, retry_after
+    if status == 400:
+        return 400, {
+            "ok": False,
+            "error": "bad_request",
+            "detail": detail or "Could not understand that query.",
+        }, 0
+    if status == 503:
+        return 503, {
+            "ok": False,
+            "error": "uql_busy",
+            "detail": detail or "UQL translator is busy right now. Try again shortly or type raw UQL locally.",
+        }, 0
+    if status == 504:
+        return 504, {
+            "ok": False,
+            "error": "uql_timeout",
+            "detail": detail or "UQL translation timed out. Try a shorter prompt or raw UQL.",
+        }, 0
+    return 502, {
+        "ok": False,
+        "error": "uql_upstream",
+        "detail": detail or f"UQL translator error (HTTP {status}). Raw UQL still works locally.",
+    }, 0
 
 
 _ALLOWED_FETCH_SITES = frozenset({"same-origin", "none"})
@@ -150,8 +265,10 @@ class SweepyAppState:
         provider_factory: Any = None,
         bootstrap_fn: Any = None,
         brain_factory: Any = None,
+        uql_url: str | None = None,
     ) -> None:
         self.config = config if config is not None else RuntimeConfig()
+        self.uql_url = sweepy_config.resolve_uql_url(uql_url)
         resolved_public = (
             Path(public_dir).resolve()
             if public_dir is not None
@@ -182,6 +299,66 @@ class SweepyAppState:
         self._brain_probe_at: float = 0.0
         self._synced_finished_data_id: int | None = None
         self._device_state: dict[str, Any] | None = self._take_legacy_device_state()
+        self._uql_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+        self._uql_key_last_at: dict[str, float] = {}
+
+    def uql_cache_get(self, payload: dict[str, str]) -> dict[str, Any] | None:
+        key = _uql_cache_key(payload)
+        now = time.monotonic()
+        with self._lock:
+            entry = self._uql_cache.get(key)
+            if entry is None:
+                return None
+            expires_at, data = entry
+            if now >= expires_at:
+                self._uql_cache.pop(key, None)
+                return None
+            return {**data, "cached": True}
+
+    def uql_cache_put(self, payload: dict[str, str], parsed: dict[str, Any]) -> None:
+        if not parsed.get("valid") or not str(parsed.get("uql") or "").strip():
+            return
+        key = _uql_cache_key(payload)
+        now = time.monotonic()
+        trimmed = _uql_trim_response(parsed, cached=False)
+        with self._lock:
+            expired = [k for k, (exp, _) in self._uql_cache.items() if now >= exp]
+            for k in expired:
+                self._uql_cache.pop(k, None)
+            if len(self._uql_cache) >= _UQL_CACHE_MAX_ENTRIES and key not in self._uql_cache:
+                oldest = min(self._uql_cache.items(), key=lambda kv: kv[1][0])[0]
+                self._uql_cache.pop(oldest, None)
+            self._uql_cache[key] = (now + _UQL_CACHE_TTL_SECONDS, trimmed)
+
+    def uql_acquire_key_slot(self) -> tuple[str, int]:
+        api_key = str(self.config.load_settings().get("api_key") or "").strip()
+        if not api_key:
+            return "", -1
+        key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+        now = time.monotonic()
+        with self._lock:
+            prev = self._uql_key_last_at.get(key_hash)
+            if prev is not None:
+                elapsed = now - prev
+                if elapsed < _UQL_KEY_COOLDOWN_SECONDS:
+                    rem = max(1, int(math.ceil(_UQL_KEY_COOLDOWN_SECONDS - elapsed)))
+                    return api_key, rem
+            self._uql_key_last_at[key_hash] = now
+            if len(self._uql_key_last_at) > 64:
+                self._uql_key_last_at = {
+                    k: ts for k, ts in self._uql_key_last_at.items()
+                    if (now - ts) < (_UQL_KEY_COOLDOWN_SECONDS * 6.0)
+                }
+        return api_key, 0
+
+    def uql_sync_key_cooldown(self, api_key: str, retry_after: int) -> None:
+        if not api_key or retry_after <= 0:
+            return
+        key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+        now = time.monotonic()
+        clamped = min(float(retry_after), _UQL_KEY_COOLDOWN_SECONDS)
+        with self._lock:
+            self._uql_key_last_at[key_hash] = now - max(0.0, _UQL_KEY_COOLDOWN_SECONDS - clamped)
 
     def _reset_runners(self) -> None:
         self.runner = MacroCareerRunner(
@@ -390,7 +567,7 @@ class SweepyAppState:
                 account["career"] = updated_career
         return account
 
-    def _refresh_brain_status(self, settings: dict[str, Any]) -> None:
+    def _refresh_brain_status(self, settings: dict[str, Any], *, force: bool = False) -> None:
         if not settings["api_key"] or not settings["api_url"]:
             with self._lock:
                 self._brain_online = False
@@ -398,7 +575,7 @@ class SweepyAppState:
             return
         now = time.monotonic()
         with self._lock:
-            if now - self._brain_probe_at < 5.0:
+            if not force and now - self._brain_probe_at < 5.0:
                 return
             self._brain_probe_at = now
         try:
@@ -469,7 +646,7 @@ class SweepyAppState:
         self._sync_runner_settlement()
         refreshed = self._refresh_account(force=refresh)
         settings = self.config.load_settings()
-        self._refresh_brain_status(settings)
+        self._refresh_brain_status(settings, force=refresh)
         runner_snapshot = self._dashboard_runner()
         with self._lock:
             client = self._client
@@ -784,6 +961,8 @@ class SweepyAppState:
                 if forget_credentials:
                     self._reset_runners()
                 self._last_qr_url = ""
+                self._uql_cache.clear()
+                self._uql_key_last_at.clear()
             if brain is not None:
                 close_fn = getattr(brain, "close", None)
                 if callable(close_fn):
@@ -1039,7 +1218,7 @@ class SweepyAppState:
                 )
                 if isinstance(body, dict):
                     merged_parent = dict(raw_parent or {})
-                    for pk in ("filter_masks", "race_schedule", "schedule_preset", "filter_preset", "target_skills", "event_locks"):
+                    for pk in ("filter_masks", "race_schedule", "schedule_preset", "filter_preset", "target_skills", "event_locks", "purchase_mode", "skill_whitelist", "extra_skills", "running_style"):
                         if pk in body:
                             merged_parent[pk] = body[pk]
                     raw_parent = merged_parent
@@ -1149,6 +1328,8 @@ class SweepyAppState:
                 raw = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
             if client is None:
                 raise ValueError("Not logged in")
+            if refresh and (self.runner.running or self.dailies.running):
+                raise CareerBusyError("Finish or stop the active run before refreshing account")
             if acquired and not self.runner.running and not self.dailies.running:
                 raw = self._merge_refreshed_account(read_current_account(client), source=client)
             if raw is None:
@@ -1246,7 +1427,7 @@ class SweepyAppState:
             if not client or body.get("roster_session") != rsession:
                 raise ValueError("Account changed. Refresh your roster.")
             if self.runner.running or self.dailies.running:
-                raise ValueError("Wait for the active run to finish")
+                raise CareerBusyError("Finish or stop the active run before transferring veterans")
             raw_before, before_session = self._veterans_account(True)
             before = self._roster_payload(raw_before, before_session)
             current = {v["trained_chara_id"]: v for v in before["veterans"]}
@@ -1294,6 +1475,8 @@ class SweepyAppState:
             rsession = self._roster_session
         if client is None:
             raise ValueError("Not logged in")
+        if refresh and (self.runner.running or self.dailies.running):
+            raise CareerBusyError("Finish or stop the active run before refreshing veterans")
         if refresh and not self.runner.running and not self.dailies.running:
             res = client.load_trained_charas()
             inner = unwrap_data(res)
@@ -1368,7 +1551,7 @@ class SweepyAppState:
             if client is None:
                 raise ValueError("Not logged in")
             if self.runner.running:
-                raise ValueError("Stop the career before running Dailies")
+                raise CareerBusyError("Stop the career before running Dailies")
             if self.dailies.running:
                 return {"ok": True, "already_running": True, "dailies": self.dailies.snapshot()}
             tasks = body.get("tasks") if isinstance(body, dict) else None
@@ -1470,6 +1653,198 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
             encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self._send_bytes(status, "application/json; charset=utf-8", encoded)
+
+        def _proxy_uql_translate(self, body: dict[str, Any]) -> None:
+            payload = _build_uql_payload(body)
+            cached_hit = app_state.uql_cache_get(payload)
+            if cached_hit is not None:
+                self._send_json(200, cached_hit)
+                return
+            api_key, wait_secs = app_state.uql_acquire_key_slot()
+            if wait_secs < 0:
+                self._send_json(401, {
+                    "ok": False,
+                    "error": "api_key_required",
+                    "detail": "Add an API key for natural-language UQL. Raw UQL still works offline.",
+                })
+                return
+            if wait_secs > 0:
+                self._send_bytes(
+                    429,
+                    "application/json; charset=utf-8",
+                    json.dumps({
+                        "ok": False,
+                        "error": "key_rate_limited",
+                        "retry_after": wait_secs,
+                        "detail": f"Wait {wait_secs}s before your next prompt.",
+                    }, ensure_ascii=False).encode("utf-8"),
+                    extra_headers={"Retry-After": str(wait_secs)},
+                )
+                return
+            encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            req = UrlRequest(
+                f"{app_state.uql_url}/v1/query",
+                data=encoded,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "Authorization": f"Bearer {api_key}",
+                    "User-Agent": _UQL_USER_AGENT,
+                },
+                method="POST",
+            )
+            try:
+                with url_open(req, timeout=_UQL_TIMEOUT_SECONDS) as up:
+                    raw = up.read(_UQL_MAX_RESPONSE_BYTES + 1)
+                    if len(raw) > _UQL_MAX_RESPONSE_BYTES:
+                        self._send_json(502, {"ok": False, "error": "uql_upstream", "detail": "UQL response too large."})
+                        return
+                    parsed = json.loads(raw.decode("utf-8"))
+                    if not isinstance(parsed, dict):
+                        self._send_json(502, {"ok": False, "error": "uql_upstream", "detail": "Invalid UQL response."})
+                        return
+                    app_state.uql_cache_put(payload, parsed)
+                    self._send_json(200, _uql_trim_response(parsed))
+            except HTTPError as exc:
+                err_body = b""
+                try:
+                    err_body = exc.read(8192)
+                except Exception:
+                    err_body = b""
+                retry_hdr = str(exc.headers.get("Retry-After") or "") if exc.headers else ""
+                status, err_payload, retry_after = _uql_upstream_error(exc.code, err_body, retry_hdr)
+                if status == 429 and retry_after > 0:
+                    app_state.uql_sync_key_cooldown(api_key, retry_after)
+                extra = {"Retry-After": str(retry_after)} if status == 429 and retry_after > 0 else None
+                self._send_bytes(
+                    status,
+                    "application/json; charset=utf-8",
+                    json.dumps(err_payload, ensure_ascii=False).encode("utf-8"),
+                    extra_headers=extra,
+                )
+            except TimeoutError:
+                self._send_json(504, {"ok": False, "error": "uql_timeout", "detail": "UQL translation timed out. Try a shorter prompt or raw UQL."})
+            except URLError as exc:
+                if isinstance(getattr(exc, "reason", None), TimeoutError):
+                    self._send_json(504, {"ok": False, "error": "uql_timeout", "detail": "UQL translation timed out. Try a shorter prompt or raw UQL."})
+                else:
+                    self._send_json(502, {"ok": False, "error": "uql_offline", "detail": "Could not reach UQL translator. Raw UQL still works offline."})
+            except Exception:
+                self._send_json(502, {"ok": False, "error": "uql_upstream", "detail": "UQL translation failed. Raw UQL still works locally."})
+
+        def _proxy_uql_stream(self, body: dict[str, Any]) -> None:
+            payload = _build_uql_payload(body)
+            cached_hit = app_state.uql_cache_get(payload)
+            if cached_hit is not None:
+                self._send_json(200, cached_hit)
+                return
+            api_key, wait_secs = app_state.uql_acquire_key_slot()
+            if wait_secs < 0:
+                self._send_json(401, {
+                    "ok": False,
+                    "error": "api_key_required",
+                    "detail": "Add an API key for natural-language UQL. Raw UQL still works offline.",
+                })
+                return
+            if wait_secs > 0:
+                self._send_bytes(
+                    429,
+                    "application/json; charset=utf-8",
+                    json.dumps({
+                        "ok": False,
+                        "error": "key_rate_limited",
+                        "retry_after": wait_secs,
+                        "detail": f"Wait {wait_secs}s before your next prompt.",
+                    }, ensure_ascii=False).encode("utf-8"),
+                    extra_headers={"Retry-After": str(wait_secs)},
+                )
+                return
+            encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            req = UrlRequest(
+                f"{app_state.uql_url}/v1/stream",
+                data=encoded,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream, application/json",
+                    "Authorization": f"Bearer {api_key}",
+                    "User-Agent": _UQL_USER_AGENT,
+                },
+                method="POST",
+            )
+            try:
+                with url_open(req, timeout=_UQL_TIMEOUT_SECONDS) as up:
+                    ctype = str(up.headers.get("Content-Type") or "").casefold()
+                    if "application/json" in ctype:
+                        raw = up.read(_UQL_MAX_RESPONSE_BYTES + 1)
+                        if len(raw) > _UQL_MAX_RESPONSE_BYTES:
+                            self._send_json(502, {"ok": False, "error": "uql_upstream", "detail": "UQL response too large."})
+                            return
+                        parsed = json.loads(raw.decode("utf-8"))
+                        if not isinstance(parsed, dict):
+                            self._send_json(502, {"ok": False, "error": "uql_upstream", "detail": "Invalid UQL response."})
+                            return
+                        app_state.uql_cache_put(payload, parsed)
+                        self._send_json(200, _uql_trim_response(parsed))
+                        return
+                    self.close_connection = True
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.send_header("Connection", "close")
+                    for name, value in _SECURITY_HEADERS.items():
+                        self.send_header(name, value)
+                    self.end_headers()
+                    total = 0
+                    while True:
+                        line = up.readline(65536)
+                        if not line:
+                            break
+                        total += len(line)
+                        if total > _UQL_MAX_RESPONSE_BYTES * 2:
+                            break
+                        out_line = line
+                        if line.startswith(b"data:"):
+                            try:
+                                ev = json.loads(line[5:].decode("utf-8"))
+                                if isinstance(ev, dict) and ev.get("type") == "done" and isinstance(ev.get("response"), dict):
+                                    resp_obj = ev["response"]
+                                    app_state.uql_cache_put(payload, resp_obj)
+                                    trimmed_ev = {"type": "done", "response": _uql_trim_response(resp_obj)}
+                                    out_line = ("data: " + json.dumps(trimmed_ev, ensure_ascii=False) + "\n").encode("utf-8")
+                            except Exception:
+                                out_line = line
+                        try:
+                            self.wfile.write(out_line)
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            break
+            except HTTPError as exc:
+                err_body = b""
+                try:
+                    err_body = exc.read(8192)
+                except Exception:
+                    err_body = b""
+                retry_hdr = str(exc.headers.get("Retry-After") or "") if exc.headers else ""
+                status, err_payload, retry_after = _uql_upstream_error(exc.code, err_body, retry_hdr)
+                if status == 429 and retry_after > 0:
+                    app_state.uql_sync_key_cooldown(api_key, retry_after)
+                extra = {"Retry-After": str(retry_after)} if status == 429 and retry_after > 0 else None
+                self._send_bytes(
+                    status,
+                    "application/json; charset=utf-8",
+                    json.dumps(err_payload, ensure_ascii=False).encode("utf-8"),
+                    extra_headers=extra,
+                )
+            except TimeoutError:
+                self._send_json(504, {"ok": False, "error": "uql_timeout", "detail": "UQL translation timed out. Try a shorter prompt or raw UQL."})
+            except URLError as exc:
+                if isinstance(getattr(exc, "reason", None), TimeoutError):
+                    self._send_json(504, {"ok": False, "error": "uql_timeout", "detail": "UQL translation timed out. Try a shorter prompt or raw UQL."})
+                else:
+                    self._send_json(502, {"ok": False, "error": "uql_offline", "detail": "Could not reach UQL translator. Raw UQL still works offline."})
+            except Exception:
+                self._send_json(502, {"ok": False, "error": "uql_upstream", "detail": "UQL translation failed. Raw UQL still works locally."})
 
         def _send_file(self, path: Path | None) -> None:
             target = path if (path is not None and path.is_file()) else None
@@ -1573,6 +1948,9 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
             if path == "/data/parent_races.json":
                 self._send_file(app_state.public_dir / "data" / "parent_races.json")
                 return
+            if path == "/data/parent_skills.json":
+                self._send_file(app_state.public_dir / "data" / "parent_skills.json")
+                return
             if path == "/data/parent_events.json":
                 self._send_file(app_state.public_dir / "data" / "parent_events.json")
                 return
@@ -1646,6 +2024,9 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                         return
                     self._send_json(200, export)
                     return
+            except CareerBusyError as exc:
+                self._send_json(409, {"ok": False, "error": "career_running", "detail": str(exc)})
+                return
             except BrainAPIError as exc:
                 self._send_json(502, {"ok": False, "error": str(exc)})
                 return
@@ -1674,6 +2055,8 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                 return
             try:
                 body = self._read_json_body()
+                if path.startswith("/api/auth/") and (app_state.runner.running or app_state.dailies.running):
+                    raise CareerBusyError("Finish or stop the active run before changing accounts")
                 if path == "/api/config/brain":
                     self._send_json(200, app_state.configure_brain(body))
                     return
@@ -1739,6 +2122,15 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                 if path == "/api/utilities/dailies/stop":
                     self._send_json(200, app_state.stop_dailies())
                     return
+                if path == "/api/uql/translate":
+                    self._proxy_uql_translate(body)
+                    return
+                if path == "/api/uql/stream":
+                    self._proxy_uql_stream(body)
+                    return
+            except CareerBusyError as exc:
+                self._send_json(409, {"ok": False, "error": "career_running", "detail": str(exc)})
+                return
             except ModeSealedError as exc:
                 self._send_json(403, {"ok": False, "error": "mode_sealed", "detail": str(exc)})
                 return

@@ -16,9 +16,15 @@ import kotlin.math.round
 
 object AppConstants {
     const val CM_ENABLED = false
-    const val UQL_ENABLED = false
+    const val UQL_ENABLED = true
+    const val DEFAULT_UQL_URL = "https://mayano.top/bourbongpt"
     const val DEFAULT_SCENARIO_ID = 5
     const val DEFAULT_MODEL_MODE = "scoremaxxer"
+}
+
+fun resolveUqlUrl(rawUrl: String? = null): String {
+    val candidate = (rawUrl ?: System.getenv("SWEEPY_UQL_URL") ?: AppConstants.DEFAULT_UQL_URL).trim().trimEnd('/')
+    return validateBrainUrl(candidate.ifEmpty { AppConstants.DEFAULT_UQL_URL })
 }
 
 const val DEFAULT_SCENARIO_ID = AppConstants.DEFAULT_SCENARIO_ID
@@ -494,6 +500,10 @@ fun defaultParentConfigMap(): LinkedHashMap<String, Any?> = linkedMapOf(
     "race_schedule" to LinkedHashMap<String, Int>(),
     "schedule_preset" to "none",
     "filter_preset" to "all",
+    "purchase_mode" to "auto",
+    "skill_whitelist" to ArrayList<Int>(),
+    "extra_skills" to 0,
+    "running_style" to 0,
     "target_skills" to ArrayList<Int>(),
     "event_locks" to LinkedHashMap<String, Int>(),
 )
@@ -596,6 +606,14 @@ fun normalizeParentConfig(
         }
     }
 
+    val purchaseMode = when (src.getOrDefault("purchase_mode", "auto")) {
+        "auto" -> "auto"
+        "whitelist" -> "whitelist"
+        else -> "manual"
+    }
+    fun integer(value: Any?): Int? = (value as? Number)?.toString()?.toIntOrNull()
+    val whitelist = JsonCodec.asList(src["skill_whitelist"]).orEmpty()
+        .mapNotNull { integer(it)?.takeIf { id -> id > 0 } }.distinct().take(1024)
     val rawEl = JsonCodec.asMap(src["event_locks"])
     val parsedLocks = linkedMapOf<String, Int>()
     if (rawEl != null) {
@@ -617,6 +635,10 @@ fun normalizeParentConfig(
         "race_schedule" to orderedSched,
         "schedule_preset" to rawSp,
         "filter_preset" to rawFp,
+        "purchase_mode" to purchaseMode,
+        "skill_whitelist" to whitelist,
+        "extra_skills" to (integer(src["extra_skills"])?.takeIf { it in 0..99 } ?: 0),
+        "running_style" to (integer(src["running_style"])?.takeIf { it in 0..4 } ?: 0),
         "target_skills" to targetSkills,
         "event_locks" to orderedLocks,
     )
@@ -650,6 +672,10 @@ fun buildParentBrainOptions(
         "parent_filter_masks" to ArrayList(filterMasks),
         "parent_race_schedule" to LinkedHashMap(raceSched),
         "parent_sched_pids79" to schedPids79,
+        "parent_purchase_mode" to cfg["purchase_mode"],
+        "parent_skill_whitelist" to if (cfg["purchase_mode"] == "whitelist") cfg["skill_whitelist"] else emptyList<Int>(),
+        "parent_extra_skills" to if (cfg["purchase_mode"] == "whitelist") cfg["extra_skills"] else 0,
+        "parent_running_style" to cfg["running_style"],
         "parent_target_skills" to ArrayList(targetSkills),
         "parent_event_locks" to LinkedHashMap(eventLocks),
     )

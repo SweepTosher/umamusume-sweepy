@@ -1,17 +1,25 @@
 package top.mayano.sweepy.core
 
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.BufferedInputStream
+import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.EOFException
+import java.io.InputStreamReader
+import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URLDecoder
 import java.nio.file.Files
+import java.security.MessageDigest
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -21,6 +29,8 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.math.round
 
+class CareerBusyException(message: String) : IllegalStateException(message)
+
 class SweepyEngine(
     val store: RuntimeStore,
     val assets: AssetSource,
@@ -29,6 +39,7 @@ class SweepyEngine(
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .build(),
+    val uqlUrl: String = resolveUqlUrl(),
     var onRunnerStateChanged: ((Boolean) -> Unit)? = null,
 ) : Closeable {
     val catalog = Catalog(assets)
@@ -72,6 +83,96 @@ class SweepyEngine(
     private var brainProbeAtMs: Long = 0L
     private var syncedFinishedMarker: Int? = null
     private var lastQrUrl: String = ""
+    private val uqlCache = LinkedHashMap<String, Pair<Long, LinkedHashMap<String, Any?>>>()
+    private val uqlKeyLastAtMs = LinkedHashMap<String, Long>()
+
+    private fun uqlCacheKey(payload: Map<String, Any?>): String {
+        val p = (payload["prompt"] ?: "").toString().trim().lowercase().replace(Regex("\\s+"), " ")
+        val prev = (payload["previous_uql"] ?: "").toString().trim()
+        val fb = (payload["feedback"] ?: "").toString().trim().lowercase().replace(Regex("\\s+"), " ")
+        return "$p\u0000$prev\u0000$fb"
+    }
+
+    internal fun uqlTrimResponse(parsed: Map<String, Any?>, cachedOverride: Boolean? = null): LinkedHashMap<String, Any?> = linkedMapOf(
+        "ok" to (parsed["ok"] != false),
+        "mode" to "uql",
+        "valid" to parsed["valid"],
+        "refusal" to (parsed["refusal"] == true),
+        "uql" to parsed["uql"],
+        "answer" to (parsed["answer"] ?: "").toString(),
+        "target" to parsed["target"],
+        "sort_by" to parsed["sort_by"],
+        "cached" to (cachedOverride ?: (parsed["cached"] == true)),
+    )
+
+    internal fun uqlCacheGet(payload: Map<String, Any?>): LinkedHashMap<String, Any?>? {
+        val key = uqlCacheKey(payload)
+        val nowMs = System.nanoTime() / 1_000_000L
+        synchronized(stateLock) {
+            val entry = uqlCache[key] ?: return null
+            if (nowMs >= entry.first) {
+                uqlCache.remove(key)
+                return null
+            }
+            return LinkedHashMap(entry.second).apply { put("cached", true) }
+        }
+    }
+
+    internal fun uqlCachePut(payload: Map<String, Any?>, parsed: Map<String, Any?>) {
+        val uqlStr = (parsed["uql"] ?: "").toString().trim()
+        if (parsed["valid"] != true || uqlStr.isEmpty()) return
+        val key = uqlCacheKey(payload)
+        val nowMs = System.nanoTime() / 1_000_000L
+        val trimmed = uqlTrimResponse(parsed, cachedOverride = false)
+        synchronized(stateLock) {
+            val it = uqlCache.entries.iterator()
+            while (it.hasNext()) {
+                if (nowMs >= it.next().value.first) it.remove()
+            }
+            if (uqlCache.size >= 64 && key !in uqlCache) {
+                val oldest = uqlCache.entries.minByOrNull { it.value.first }?.key
+                if (oldest != null) uqlCache.remove(oldest)
+            }
+            uqlCache[key] = (nowMs + 3_600_000L) to trimmed
+        }
+    }
+
+    private fun sha256Hex(raw: String): String {
+        val bytes = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    internal fun uqlAcquireKeySlot(): Pair<String, Int> {
+        val apiKey = store.loadSettings().apiKey.trim()
+        if (apiKey.isEmpty()) return "" to -1
+        val kh = sha256Hex(apiKey)
+        val nowMs = System.nanoTime() / 1_000_000L
+        synchronized(stateLock) {
+            val prev = uqlKeyLastAtMs[kh]
+            if (prev != null) {
+                val elapsed = nowMs - prev
+                if (elapsed < 10_000L) {
+                    val rem = ((10_000L - elapsed + 999L) / 1000L).toInt().coerceAtLeast(1)
+                    return apiKey to rem
+                }
+            }
+            uqlKeyLastAtMs[kh] = nowMs
+            if (uqlKeyLastAtMs.size > 64) {
+                uqlKeyLastAtMs.entries.removeIf { (nowMs - it.value) >= 60_000L }
+            }
+        }
+        return apiKey to 0
+    }
+
+    internal fun uqlSyncKeyCooldown(apiKey: String, retryAfter: Int) {
+        if (apiKey.isEmpty() || retryAfter <= 0) return
+        val kh = sha256Hex(apiKey)
+        val nowMs = System.nanoTime() / 1_000_000L
+        val clampedMs = (retryAfter.coerceAtMost(10)) * 1000L
+        synchronized(stateLock) {
+            uqlKeyLastAtMs[kh] = nowMs - (10_000L - clampedMs).coerceAtLeast(0L)
+        }
+    }
 
     private fun utcDayNow(): String = UTC_DAY_FMT.format(Instant.now())
 
@@ -374,6 +475,9 @@ class SweepyEngine(
                 client to rawAccountData?.let { LinkedHashMap(it) }
             }
             check(uma != null) { "Not logged in" }
+            if (refresh && (runner.running || dailyRaces.running)) {
+                throw CareerBusyException("Finish or stop the active run before refreshing account")
+            }
             if (acquired && !runner.running && !dailyRaces.running) {
                 raw = mergeRefreshedAccount(uma.refreshAccount(), source = uma)
             }
@@ -439,6 +543,9 @@ class SweepyEngine(
             check(uma != null && account != null) { "Not logged in" }
             val raw = LinkedHashMap(account)
             var currentSession = initialSession
+            if (runner.running || dailyRaces.running) {
+                throw CareerBusyException("Finish or stop the active run before refreshing veterans")
+            }
             if (!runner.running && !dailyRaces.running) {
                 val data = StateStripper.unwrapData(uma.loadTrainedCharas())
                 val updated = data["trained_chara_array"] ?: data["trained_chara"]
@@ -470,7 +577,9 @@ class SweepyEngine(
         val (uma, currentSession) = synchronized(stateLock) { client to rosterSession }
         check(uma != null) { "Not logged in" }
         check(body["roster_session"] == currentSession) { "Account changed. Refresh your roster." }
-        check(!runner.running && !dailyRaces.running) { "Wait for the active run to finish" }
+        if (runner.running || dailyRaces.running) {
+            throw CareerBusyException("Finish or stop the active run before transferring veterans")
+        }
         val requested = JsonCodec.asList(body["veterans"]).orEmpty()
         require(body["confirmed"] == true && requested.isNotEmpty()) { "Select and confirm veterans first" }
         fun rows(snapshot: Map<String, Any?>): Map<Long, Map<String, Any?>> = JsonCodec.asList(snapshot["veterans"]).orEmpty()
@@ -861,6 +970,8 @@ class SweepyEngine(
                 dailyRaces = newDailies()
             }
             lastQrUrl = ""
+            uqlCache.clear()
+            uqlKeyLastAtMs.clear()
         }
         oldB?.close()
         if (oldC != null && oldC.provider === oldP) oldC.provider = null
@@ -1007,7 +1118,7 @@ class SweepyEngine(
             DailiesStartState(client, rawAccountData, rawAccountLoadedAtMs, rawAccountUtcDay)
         }
         check(uma != null && account != null) { "Not logged in" }
-        check(!runner.running) { "Stop the career before running Dailies" }
+        if (runner.running) throw CareerBusyException("Stop the career before running Dailies")
         if (dailyRaces.running) {
             return linkedMapOf("ok" to true, "already_running" to true, "dailies" to dailyRaces.snapshot())
         }
@@ -1117,7 +1228,7 @@ class SweepyEngine(
         }
         val parentOptions = if (reqMode == "parent_farmer" && isModelUnlocked(activeScen, "parent_farmer")) {
             val rawParent = LinkedHashMap(JsonCodec.asMap(body["parent_config"]) ?: settings.parentConfig)
-            for (pk in listOf("filter_masks", "race_schedule", "schedule_preset", "filter_preset", "target_skills", "event_locks")) {
+            for (pk in listOf("filter_masks", "race_schedule", "schedule_preset", "filter_preset", "target_skills", "event_locks", "purchase_mode", "skill_whitelist", "extra_skills", "running_style")) {
                 if (body.containsKey(pk)) rawParent[pk] = body[pk]
             }
             val validMap = catalog.validParentTurnPrograms().ifEmpty { null }
@@ -1286,14 +1397,24 @@ class LocalHttpServer(
                 s.soTimeout = 15_000
                 val input = BufferedInputStream(s.getInputStream())
                 val out = s.getOutputStream()
-                val resp = try {
-                    val req = readHttpRequest(input) ?: return
-                    dispatch(req)
+                val req = try {
+                    readHttpRequest(input) ?: return
                 } catch (exc: HeaderTooLargeException) {
-                    jsonResponse(431, mapOf("ok" to false, "error" to (exc.message ?: "Request headers too large")))
+                    out.write(jsonResponse(431, mapOf("ok" to false, "error" to (exc.message ?: "Request headers too large"))))
+                    out.flush()
+                    return
                 } catch (exc: BadRequestException) {
-                    jsonResponse(400, mapOf("ok" to false, "error" to (exc.message ?: "Bad request")))
+                    out.write(jsonResponse(400, mapOf("ok" to false, "error" to (exc.message ?: "Bad request"))))
+                    out.flush()
+                    return
                 }
+                val qIdx = req.target.indexOf('?')
+                val reqPath = if (qIdx >= 0) req.target.substring(0, qIdx) else req.target
+                if (req.method == "POST" && reqPath == "/api/uql/stream") {
+                    handleUqlStream(req, out)
+                    return
+                }
+                val resp = dispatch(req)
                 out.write(resp)
                 out.flush()
             }
@@ -1421,6 +1542,7 @@ class LocalHttpServer(
                 path == "/sweepy-gl.webp" -> "sweepy-gl.webp" to "image/webp"
                 path == "/data/portrait_manifest.json" -> "data/portrait_manifest.json" to "application/json; charset=utf-8"
                 path == "/data/parent_races.json" -> "data/parent_races.json" to "application/json; charset=utf-8"
+                path == "/data/parent_skills.json" -> "data/parent_skills.json" to "application/json; charset=utf-8"
                 path == "/data/parent_events.json" -> "data/parent_events.json" to "application/json; charset=utf-8"
                 path == "/sweepy2.png" || path == "/favicon.ico" -> "sweepy2.png" to "image/png"
                 path.startsWith("/assets/parent/races/") -> {
@@ -1502,6 +1624,8 @@ class LocalHttpServer(
                     }
                     else -> jsonResponse(404, mapOf("ok" to false, "error" to "Unknown route: $path"))
                 }
+            } catch (exc: CareerBusyException) {
+                jsonResponse(409, mapOf("ok" to false, "error" to "career_running", "detail" to (exc.message ?: "Paused while a career is running")))
             } catch (exc: StateRecoveryException) {
                 val status = if (exc.code == 429) 429 else 400
                 jsonResponse(status, mapOf("ok" to false, "error" to (exc.message ?: "Request failed")))
@@ -1529,6 +1653,9 @@ class LocalHttpServer(
                     val ct = req.headers["content-type"]?.substringBefore(';')?.trim()?.lowercase().orEmpty()
                     if (ct != "application/json") throw IllegalArgumentException("Content-Type is not application/json")
                     JsonCodec.decodeMap(req.body.toString(Charsets.UTF_8))
+                }
+                if (path.startsWith("/api/auth/") && (engine.runner.running || engine.dailyRaces.running)) {
+                    throw CareerBusyException("Finish or stop the active run before changing accounts")
                 }
                 when (path) {
                     "/api/config/brain" -> jsonResponse(200, engine.configureBrain(body))
@@ -1561,10 +1688,15 @@ class LocalHttpServer(
                     }
                     "/api/career/run" -> jsonResponse(200, engine.startCareerRun(body))
                     "/api/career/runner/stop" -> jsonResponse(200, engine.stopRunner())
+                    "/api/uql/translate" -> proxyUqlTranslate(body)
                     else -> jsonResponse(404, mapOf("ok" to false, "error" to "Unknown route: $path"))
                 }
+            } catch (exc: CareerBusyException) {
+                jsonResponse(409, mapOf("ok" to false, "error" to "career_running", "detail" to (exc.message ?: "Paused while a career is running")))
             } catch (exc: ModeSealedException) {
                 jsonResponse(403, mapOf("ok" to false, "error" to "mode_sealed", "detail" to (exc.message ?: "Mode is not available")))
+            } catch (exc: CareerBusyException) {
+                jsonResponse(409, mapOf("ok" to false, "error" to "career_running", "detail" to (exc.message ?: "Paused while a career is running")))
             } catch (exc: StateRecoveryException) {
                 val status = if (exc.code == 429) 429 else 400
                 jsonResponse(status, mapOf("ok" to false, "error" to (exc.message ?: "Request failed")))
@@ -1576,6 +1708,289 @@ class LocalHttpServer(
         }
 
         return jsonResponse(404, mapOf("ok" to false, "error" to "Unknown route: $path"))
+    }
+
+    private fun buildUqlPayload(body: Map<String, Any?>): LinkedHashMap<String, Any?> {
+        val prompt = (body["prompt"] ?: "").toString().trim()
+        if (prompt.isEmpty()) throw IllegalArgumentException("Enter a prompt to translate")
+        if (prompt.length > UQL_MAX_PROMPT_CHARS) {
+            throw IllegalArgumentException("Prompt exceeds $UQL_MAX_PROMPT_CHARS characters")
+        }
+        val payload = linkedMapOf<String, Any?>(
+            "prompt" to prompt,
+            "mode" to "uql",
+        )
+        val prev = (body["previous_uql"] ?: "").toString().trim()
+        if (prev.isNotEmpty()) {
+            if (prev.length > UQL_MAX_PREVIOUS_CHARS) {
+                throw IllegalArgumentException("Previous UQL exceeds $UQL_MAX_PREVIOUS_CHARS characters")
+            }
+            payload["previous_uql"] = prev
+        }
+        val fb = (body["feedback"] ?: "").toString().trim()
+        if (fb.isNotEmpty()) {
+            if (fb.length > UQL_MAX_FEEDBACK_CHARS) {
+                throw IllegalArgumentException("Tweak exceeds $UQL_MAX_FEEDBACK_CHARS characters")
+            }
+            payload["feedback"] = fb
+        }
+        return payload
+    }
+
+    private fun uqlUpstreamError(code: Int, rawText: String, retryHeader: String = "", apiKey: String = ""): ByteArray {
+        val parsed = runCatching { JsonCodec.decodeMap(rawText) }.getOrNull()
+        val detail = (parsed?.get("detail") ?: parsed?.get("error") ?: "").toString().trim()
+        val errCode = (parsed?.get("error") ?: "").toString().trim()
+        var retryAfter = JsonCodec.asInt(parsed?.get("retry_after"), 0)
+        if (retryAfter <= 0) retryAfter = retryHeader.trim().toIntOrNull() ?: 0
+        return when (code) {
+            401 -> jsonResponse(401, mapOf(
+                "ok" to false,
+                "error" to errCode.ifEmpty { "invalid_api_key" },
+                "detail" to detail.ifEmpty { "Invalid or revoked API key." },
+            ))
+            429 -> {
+                if (retryAfter > 0 && apiKey.isNotEmpty()) engine.uqlSyncKeyCooldown(apiKey, retryAfter)
+                val bodyMap = linkedMapOf<String, Any?>(
+                    "ok" to false,
+                    "error" to errCode.ifEmpty { "rate_limited" },
+                    "detail" to detail.ifEmpty {
+                        if (retryAfter > 0) "Wait ${retryAfter}s before your next prompt."
+                        else "Slow down. Wait a moment or type raw UQL locally."
+                    },
+                )
+                if (retryAfter > 0) bodyMap["retry_after"] = retryAfter
+                buildHttpResponse(
+                    429, "Too Many Requests", "application/json; charset=utf-8",
+                    JsonCodec.encode(bodyMap).toByteArray(Charsets.UTF_8),
+                    extraHeaders = if (retryAfter > 0) mapOf("Retry-After" to retryAfter.toString()) else emptyMap(),
+                )
+            }
+            400 -> jsonResponse(400, mapOf(
+                "ok" to false,
+                "error" to "bad_request",
+                "detail" to detail.ifEmpty { "Could not understand that query." },
+            ))
+            503 -> jsonResponse(503, mapOf(
+                "ok" to false,
+                "error" to "uql_busy",
+                "detail" to detail.ifEmpty { "UQL translator is busy right now. Try again shortly or type raw UQL locally." },
+            ))
+            504 -> jsonResponse(504, mapOf(
+                "ok" to false,
+                "error" to "uql_timeout",
+                "detail" to detail.ifEmpty { "UQL translation timed out. Try a shorter prompt or raw UQL." },
+            ))
+            else -> jsonResponse(502, mapOf(
+                "ok" to false,
+                "error" to "uql_upstream",
+                "detail" to detail.ifEmpty { "UQL translator error (HTTP $code). Raw UQL still works locally." },
+            ))
+        }
+    }
+
+    private fun uqlHttpClient(): OkHttpClient = engine.http.newBuilder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    private fun proxyUqlTranslate(body: Map<String, Any?>): ByteArray {
+        val payload = buildUqlPayload(body)
+        engine.uqlCacheGet(payload)?.let { hit -> return jsonResponse(200, hit) }
+        val (apiKey, waitSecs) = engine.uqlAcquireKeySlot()
+        if (waitSecs < 0) {
+            return jsonResponse(401, mapOf(
+                "ok" to false,
+                "error" to "api_key_required",
+                "detail" to "Add an API key for natural-language UQL. Raw UQL still works offline.",
+            ))
+        }
+        if (waitSecs > 0) {
+            return buildHttpResponse(
+                429, "Too Many Requests", "application/json; charset=utf-8",
+                JsonCodec.encode(mapOf(
+                    "ok" to false,
+                    "error" to "key_rate_limited",
+                    "retry_after" to waitSecs,
+                    "detail" to "Wait ${waitSecs}s before your next prompt.",
+                )).toByteArray(Charsets.UTF_8),
+                extraHeaders = mapOf("Retry-After" to waitSecs.toString()),
+            )
+        }
+        val reqBody = JsonCodec.encode(payload).toRequestBody("application/json; charset=utf-8".toMediaType())
+        val upReq = Request.Builder()
+            .url("${engine.uqlUrl}/v1/query")
+            .header("Accept", "application/json")
+            .header("Authorization", "Bearer $apiKey")
+            .header("User-Agent", UQL_USER_AGENT)
+            .post(reqBody)
+            .build()
+        return try {
+            uqlHttpClient().newCall(upReq).execute().use { up ->
+                val raw = up.body.bytes()
+                if (!up.isSuccessful) {
+                    return uqlUpstreamError(up.code, raw.toString(Charsets.UTF_8), up.header("Retry-After") ?: "", apiKey)
+                }
+                if (raw.size > UQL_MAX_RESPONSE_BYTES) {
+                    return jsonResponse(502, mapOf("ok" to false, "error" to "uql_upstream", "detail" to "UQL response too large."))
+                }
+                val parsed = JsonCodec.decodeMap(raw.toString(Charsets.UTF_8))
+                engine.uqlCachePut(payload, parsed)
+                jsonResponse(200, engine.uqlTrimResponse(parsed))
+            }
+        } catch (_: SocketTimeoutException) {
+            jsonResponse(504, mapOf("ok" to false, "error" to "uql_timeout", "detail" to "UQL translation timed out. Try a shorter prompt or raw UQL."))
+        } catch (_: Exception) {
+            jsonResponse(502, mapOf("ok" to false, "error" to "uql_offline", "detail" to "Could not reach UQL translator. Raw UQL still works offline."))
+        }
+    }
+
+    private fun handleUqlStream(req: HttpRequest, out: OutputStream) {
+        validateLocalRequest(req, isPost = true)?.let { reason ->
+            out.write(jsonResponse(403, mapOf("ok" to false, "error" to reason)))
+            out.flush()
+            return
+        }
+        if (!AppConstants.UQL_ENABLED) {
+            out.write(jsonResponse(403, mapOf("ok" to false, "error" to "uql_sealed", "detail" to "UQL is not available")))
+            out.flush()
+            return
+        }
+        val payload = try {
+            if (req.headers.containsKey("transfer-encoding")) throw IllegalArgumentException("chunked bodies unsupported")
+            val lenHeader = req.headers["content-length"]
+            if (lenHeader != null && lenHeader.toIntOrNull() == null) throw IllegalArgumentException("bad Content-Length")
+            if ((req.headers["content-length"]?.toIntOrNull() ?: 0) > MAX_BODY_BYTES) {
+                throw IllegalArgumentException("Request body exceeds 2 MiB limit")
+            }
+            val body = if (req.body.isEmpty()) {
+                emptyMap()
+            } else {
+                val ct = req.headers["content-type"]?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+                if (ct != "application/json") throw IllegalArgumentException("Content-Type is not application/json")
+                JsonCodec.decodeMap(req.body.toString(Charsets.UTF_8))
+            }
+            buildUqlPayload(body)
+        } catch (exc: Exception) {
+            out.write(jsonResponse(400, mapOf("ok" to false, "error" to (exc.message ?: "Bad request"))))
+            out.flush()
+            return
+        }
+        engine.uqlCacheGet(payload)?.let { hit ->
+            out.write(jsonResponse(200, hit))
+            out.flush()
+            return
+        }
+        val (apiKey, waitSecs) = engine.uqlAcquireKeySlot()
+        if (waitSecs < 0) {
+            out.write(jsonResponse(401, mapOf(
+                "ok" to false,
+                "error" to "api_key_required",
+                "detail" to "Add an API key for natural-language UQL. Raw UQL still works offline.",
+            )))
+            out.flush()
+            return
+        }
+        if (waitSecs > 0) {
+            out.write(buildHttpResponse(
+                429, "Too Many Requests", "application/json; charset=utf-8",
+                JsonCodec.encode(mapOf(
+                    "ok" to false,
+                    "error" to "key_rate_limited",
+                    "retry_after" to waitSecs,
+                    "detail" to "Wait ${waitSecs}s before your next prompt.",
+                )).toByteArray(Charsets.UTF_8),
+                extraHeaders = mapOf("Retry-After" to waitSecs.toString()),
+            ))
+            out.flush()
+            return
+        }
+        val reqBody = JsonCodec.encode(payload).toRequestBody("application/json; charset=utf-8".toMediaType())
+        val upReq = Request.Builder()
+            .url("${engine.uqlUrl}/v1/stream")
+            .header("Accept", "text/event-stream, application/json")
+            .header("Authorization", "Bearer $apiKey")
+            .header("User-Agent", UQL_USER_AGENT)
+            .post(reqBody)
+            .build()
+        val call = uqlHttpClient().newCall(upReq)
+        try {
+            call.execute().use { up ->
+                val ctype = (up.header("Content-Type") ?: "").lowercase()
+                if (!up.isSuccessful) {
+                    val errText = runCatching { up.body.string() }.getOrDefault("")
+                    out.write(uqlUpstreamError(up.code, errText, up.header("Retry-After") ?: "", apiKey))
+                    out.flush()
+                    return
+                }
+                if ("application/json" in ctype) {
+                    val raw = up.body.bytes()
+                    if (raw.size > UQL_MAX_RESPONSE_BYTES) {
+                        out.write(jsonResponse(502, mapOf("ok" to false, "error" to "uql_upstream", "detail" to "UQL response too large.")))
+                        out.flush()
+                        return
+                    }
+                    val parsed = JsonCodec.decodeMap(raw.toString(Charsets.UTF_8))
+                    engine.uqlCachePut(payload, parsed)
+                    out.write(jsonResponse(200, engine.uqlTrimResponse(parsed)))
+                    out.flush()
+                    return
+                }
+                val hdr = StringBuilder()
+                hdr.append("HTTP/1.1 200 OK\r\n")
+                hdr.append("Server: sweepy\r\n")
+                hdr.append("Connection: close\r\n")
+                hdr.append("Content-Type: text/event-stream; charset=utf-8\r\n")
+                hdr.append("Cache-Control: no-store\r\n")
+                hdr.append("X-Accel-Buffering: no\r\n")
+                for ((k, v) in SECURITY_HEADERS) hdr.append(k).append(": ").append(v).append("\r\n")
+                hdr.append("\r\n")
+                out.write(hdr.toString().toByteArray(Charsets.ISO_8859_1))
+                out.flush()
+                val reader = BufferedReader(InputStreamReader(up.body.byteStream(), Charsets.UTF_8))
+                var total = 0
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    var outLine = line
+                    if (line.startsWith("data:")) {
+                        runCatching {
+                            val ev = JsonCodec.decodeMap(line.substring(5).trim())
+                            if (ev["type"] == "done") {
+                                val respObj = JsonCodec.asMap(ev["response"])
+                                if (respObj != null) {
+                                    engine.uqlCachePut(payload, respObj)
+                                    val trimmedEv = mapOf("type" to "done", "response" to engine.uqlTrimResponse(respObj))
+                                    outLine = "data: " + JsonCodec.encode(trimmedEv)
+                                }
+                            }
+                        }
+                    }
+                    val lineBytes = (outLine + "\n").toByteArray(Charsets.UTF_8)
+                    total += lineBytes.size
+                    if (total > UQL_MAX_RESPONSE_BYTES * 2) break
+                    try {
+                        out.write(lineBytes)
+                        out.flush()
+                    } catch (_: Exception) {
+                        call.cancel()
+                        break
+                    }
+                }
+            }
+        } catch (_: SocketTimeoutException) {
+            runCatching {
+                out.write(jsonResponse(504, mapOf("ok" to false, "error" to "uql_timeout", "detail" to "UQL translation timed out. Try a shorter prompt or raw UQL.")))
+                out.flush()
+            }
+        } catch (_: Exception) {
+            runCatching {
+                out.write(jsonResponse(502, mapOf("ok" to false, "error" to "uql_offline", "detail" to "Could not reach UQL translator. Raw UQL still works offline.")))
+                out.flush()
+            }
+        } finally {
+            runCatching { call.cancel() }
+        }
     }
 
     private fun authPayloadResponse(payload: Map<String, Any?>): ByteArray {
@@ -1591,12 +2006,15 @@ class LocalHttpServer(
         val reason = when (status) {
             200 -> "OK"
             400 -> "Bad Request"
+            401 -> "Unauthorized"
             403 -> "Forbidden"
             404 -> "Not Found"
+            409 -> "Conflict"
             429 -> "Too Many Requests"
             431 -> "Request Header Fields Too Large"
             502 -> "Bad Gateway"
             503 -> "Service Unavailable"
+            504 -> "Gateway Timeout"
             else -> "Error"
         }
         return buildHttpResponse(
@@ -1639,6 +2057,11 @@ class LocalHttpServer(
 
     companion object {
         private const val MAX_BODY_BYTES = 2 * 1024 * 1024
+        private const val UQL_MAX_PROMPT_CHARS = 512
+        private const val UQL_MAX_PREVIOUS_CHARS = 4096
+        private const val UQL_MAX_FEEDBACK_CHARS = 400
+        private const val UQL_MAX_RESPONSE_BYTES = 256 * 1024
+        private const val UQL_USER_AGENT = "Sweepy/2.0"
         private val SAFE_ASSET_NAME_RE = Regex("^[A-Za-z0-9._-]+$")
         private val ALLOWED_LOCAL_HOSTS = setOf("127.0.0.1", "localhost", "::1")
         private val ALLOWED_FETCH_SITES = setOf("same-origin", "none")

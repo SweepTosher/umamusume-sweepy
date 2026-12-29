@@ -15,7 +15,8 @@ from urllib.parse import urlsplit
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 CM_ENABLED = False
-UQL_ENABLED = False
+UQL_ENABLED = True
+DEFAULT_UQL_URL = "https://mayano.top/bourbongpt"
 
 DEFAULT_SCENARIO_ID = 5
 DEFAULT_MODEL_MODE = "scoremaxxer"
@@ -111,9 +112,25 @@ def normalize_model_mode(raw: Any, default: str = DEFAULT_MODEL_MODE) -> str:
     return _MODEL_ALIASES.get(key, default)
 
 
+_KNOWN_SCENARIO_LABELS: dict[int, str] = {
+    1: "URA Finale",
+    2: "Unity Cup",
+    3: "Grand Live",
+    4: "Trackblazer",
+    5: "Grand Masters",
+}
+
+
 def scenario_label(scenario_id: Any) -> str:
     if is_scenario_supported(scenario_id):
         return str(SCENARIO_REGISTRY[int(scenario_id)]["label"])
+    if not isinstance(scenario_id, bool) and scenario_id is not None:
+        try:
+            known = _KNOWN_SCENARIO_LABELS.get(int(scenario_id))
+        except (TypeError, ValueError):
+            return f"Scenario {scenario_id}"
+        if known:
+            return known
     return f"Scenario {scenario_id}"
 
 
@@ -206,6 +223,10 @@ DEFAULT_PARENT_CONFIG: dict[str, Any] = {
     "race_schedule": {},
     "schedule_preset": "none",
     "filter_preset": "all",
+    "purchase_mode": "auto",
+    "skill_whitelist": [],
+    "extra_skills": 0,
+    "running_style": 0,
     "target_skills": [],
     "event_locks": {},
 }
@@ -508,6 +529,16 @@ def normalize_parent_config(
             if len(target_skills) >= PARENT_MAX_TARGET_SKILLS:
                 break
 
+    purchase_mode = src.get("purchase_mode", "auto")
+    if purchase_mode not in ("auto", "whitelist", "manual"):
+        purchase_mode = "manual"
+    allowed = src.get("skill_whitelist")
+    skill_whitelist = list(dict.fromkeys(
+        sid for sid in allowed if type(sid) is int and 0 < sid < 2**31
+    ))[:1024] if isinstance(allowed, list) else []
+    extra_skills = src.get("extra_skills")
+    running_style = src.get("running_style")
+
     raw_el = src.get("event_locks")
     event_locks: dict[str, int] = {}
     if isinstance(raw_el, dict):
@@ -530,6 +561,10 @@ def normalize_parent_config(
         "race_schedule": ordered_schedule,
         "schedule_preset": raw_sp,
         "filter_preset": raw_fp,
+        "purchase_mode": purchase_mode,
+        "skill_whitelist": skill_whitelist,
+        "extra_skills": extra_skills if type(extra_skills) is int and 0 <= extra_skills <= 99 else 0,
+        "running_style": running_style if type(running_style) is int and 0 <= running_style <= 4 else 0,
         "target_skills": target_skills,
         "event_locks": ordered_locks,
     }
@@ -554,6 +589,10 @@ def build_parent_brain_options(
         "parent_filter_masks": list(cfg["filter_masks"]),
         "parent_race_schedule": dict(cfg["race_schedule"]),
         "parent_sched_pids79": sched_pids79,
+        "parent_purchase_mode": cfg["purchase_mode"],
+        "parent_skill_whitelist": cfg["skill_whitelist"] if cfg["purchase_mode"] == "whitelist" else [],
+        "parent_extra_skills": cfg["extra_skills"] if cfg["purchase_mode"] == "whitelist" else 0,
+        "parent_running_style": cfg["running_style"],
         "parent_target_skills": list(cfg["target_skills"]),
         "parent_event_locks": dict(cfg["event_locks"]),
     }
@@ -638,6 +677,11 @@ def validate_brain_url(api_url: str) -> str:
     if parsed.scheme == "http" and parsed.hostname.casefold() not in _LOOPBACK_HOSTS:
         raise ValueError("Use https for non-local api_url")
     return cleaned
+
+
+def resolve_uql_url(raw_url: str | None = None) -> str:
+    candidate = (raw_url if raw_url is not None else (os.environ.get("SWEEPY_UQL_URL") or DEFAULT_UQL_URL)).strip().rstrip("/")
+    return validate_brain_url(candidate or DEFAULT_UQL_URL)
 
 
 def ensure_private_dir(path: Path) -> Path:

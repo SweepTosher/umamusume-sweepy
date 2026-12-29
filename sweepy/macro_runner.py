@@ -1686,7 +1686,10 @@ class MacroCareerRunner:
                 return
 
         if phase == "start":
+            requested_style = int((self._parent_options or {}).get("parent_running_style") or 0) if self._model_mode == "parent_farmer" else 0
             running_style = params.get("running_style")
+            if requested_style in (1, 2, 3, 4) and running_style is not None:
+                running_style = requested_style
             if (
                 isinstance(running_style, int)
                 and not isinstance(running_style, bool)
@@ -1706,6 +1709,16 @@ class MacroCareerRunner:
                 except rec_err_cls as exc:
                     if getattr(exc, "code", None) not in (102, 205, 1503):
                         raise
+                    if requested_style:
+                        if exc.code == 1503:
+                            self._relogin_and_reload(state, reason="Date changed (1503) during style selection")
+                        else:
+                            self._reload_career_state(state)
+                        current = state.get("chara_info") or {}
+                        if current.get("playing_state") != 2 or current.get("turn") != turn:
+                            return
+                        if current.get("race_running_style") != requested_style:
+                            raise RuntimeError("Running style change rejected. Check the race in game.") from exc
 
         rank = 0
         sm_cid = int((state.get("chara_info") or {}).get("single_mode_chara_id") or 0)

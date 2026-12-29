@@ -22,8 +22,9 @@ function createVeteranUql(db, roster) {
     for (const [key,[name]] of Object.entries(db.factors)) {
         index(factors,name,+key);
         index(factors,name.replace(/\s*[○◎]$/,""),+key);
+        index(factors,name.replace(/[\s!☆♪♡♥]+$/g,""),+key);
     }
-    for (const [alias,id] of Object.entries({wisdom:5,intelligence:5,middle:33,short:31,front:21,pace:22,late:23,end:24,nige:21,senko:22,sashi:23,oikomi:24})) index(factors,alias,id);
+    for (const [alias,id] of Object.entries({wisdom:5,intelligence:5,middle:33,short:31,front:21,pace:22,late:23,end:24,nige:21,senko:22,sashi:23,oikomi:24,"grand masters":30005,gm:30005,ura:30001,"grand live":30004,trackblazer:30003,mant:30003,"red shift":100401})) index(factors,alias,id);
     for (const [id,name] of Object.entries(db.base)) index(characters,name,+id);
     for (const [id,name] of Object.entries(db.names)) {
         const outfit = name.match(/^\[(.+?)\] (.*)/);
@@ -79,15 +80,23 @@ function createVeteranUql(db, roster) {
         .replace(/\b(common|scenario|race) (?:whites|spark|factor) (count|stars)$/,"$1 white $2")
         .replace(/^(?:total|lineage) (blue|pink|red|green|white) (?:stars|sparks)$/,"$1 stars")
         .replace(/\b(blue|pink|red|green|white) (?:stars? sum|sparks total|stars total|total)$/,"$1 stars");
-    const scopePattern = /^(main parent|main|parent|gp1|gp2|left|right|any gp|gp|grandparents?|great parents?|p1|p2)(?: |$)/;
+    const scopePattern = /^(main parent|main|parent|gp1|gp2|left|right|any gp|gp|grandparents?|great parents?|p1 main|p2 main|p1|p2)(?: |$)/;
     const slots = (r,scope) => {
         if (!scope) return r.members;
         if (scope === "main" || scope === "main parent" || scope === "parent") return r.heads;
         const pos = ["gp1","left"].includes(scope) ? 10 : ["gp2","right"].includes(scope) ? 20 : 0;
-        const members = scope === "p1" ? r.heads.slice(0,1) : scope === "p2" ? r.heads.slice(1,2) :
+        const members = (scope === "p1" || scope === "p1 main") ? r.heads.slice(0,1) : (scope === "p2" || scope === "p2 main") ? r.heads.slice(1,2) :
             r.members.filter(m=>m.position && (!pos || m.position===pos));
         if (!members.length) throw unavailable;
         return members;
+    };
+    const branchSlots = (r,scope) => {
+        if (scope === "p1" || scope === "p2") {
+            const head = r.heads[scope === "p1" ? 0 : 1];
+            if (!head) throw unavailable;
+            return [head, ...(head.parents || [])];
+        }
+        return slots(r, scope);
     };
     function compile(text, target) {
         const literals = [];
@@ -188,9 +197,10 @@ function createVeteranUql(db, roster) {
         }
         const factorIds=(name, allowFutureNumeric)=>factorInfo(name, allowFutureNumeric).ids;
         function sparkValue(scope,ids) {
-            const levels=row=>slots(row,scope).map(m=>sum(m.sparks,f=>ids.includes(f.group) ? f.stars : 0));
-            const fn=row=>scope ? Math.max(0,...levels(row)) : sum(levels(row),x=>x);
-            fn.levels=scope ? levels : row=>[fn(row)];
+            const isBranch = scope === "p1" || scope === "p2";
+            const levels=row=>(isBranch ? branchSlots(row,scope) : slots(row,scope)).map(m=>sum(m.sparks,f=>ids.includes(f.group) ? f.stars : 0));
+            const fn=row=>(scope && !isBranch) ? Math.max(0,...levels(row)) : sum(levels(row),x=>x);
+            fn.levels=(scope && !isBranch) ? levels : row=>[fn(row)];
             fn.count=row=>levels(row).filter(Boolean).length;
             return fn;
         }
@@ -207,7 +217,7 @@ function createVeteranUql(db, roster) {
             }
             const color=name.match(/^(blue|pink|red|green|white|common|scenario|race)(?: white)? (count|stars|skills amount|sparks?|factors?)$/);
             if (color) {
-                const matches=row=>(scope ? slots(row,scope).flatMap(x=>x.sparks) : row.line)
+                const matches=row=>(scope ? branchSlots(row,scope).flatMap(x=>x.sparks) : row.line)
                     .filter(f=>colors[color[1]].includes(f.type));
                 if (color[2]==="stars") return row=>sum(matches(row),f=>f.stars);
                 if (/count|amount/.test(color[2])) return row=>matches(row).length;
@@ -287,7 +297,7 @@ function createVeteranUql(db, roster) {
                 fail("Wrong spark color · "+targetVal);
             }
             const ids=info.ids;
-            return row=>sum(slots(row,scope),m=>sum(m.sparks,f=>ids.includes(f.group) ? f.stars : 0));
+            return row=>sum(branchSlots(row,scope),m=>sum(m.sparks,f=>ids.includes(f.group) ? f.stars : 0));
         }
         function atom() {
             if (take("(")) { const fn=expression(); need(")"); return fn; }
@@ -351,11 +361,29 @@ function createVeteranUql(db, roster) {
                     const hits=pool.filter(f=>ids.includes(f.group));
                     if (!hits.length) return 0;
                     const copies=key.includes("main") ? hits.length : sum(r.members,m=>m.sparks.filter(f=>ids.includes(f.group)).length);
-                    return weights.type_weight+copies*weights.match_weight+sum(hits,f=>f.stars)*weights.level_weight;
+                    let pts = weights.type_weight+copies*weights.match_weight+sum(hits,f=>f.stars)*weights.level_weight;
+                    if (weights.proc_weight !== 0) {
+                        const activeSlots = key.includes("main") ? r.heads : r.members;
+                        let missProd = 1;
+                        const aff = Number.isFinite(r.affinity) ? r.affinity : weights.affinity;
+                        const affScale = 1 + Math.max(0, aff) / 100;
+                        for (const m of activeSlots) {
+                            const slotMult = m.position ? 0.5 : 1;
+                            for (const f of m.sparks) {
+                                if (!ids.includes(f.group)) continue;
+                                const baseRate = (f.type === 5 ? [0, 0.01, 0.02, 0.03] : [0, 0.03, 0.06, 0.09])[f.stars] || 0;
+                                const p = Math.min(1, baseRate * slotMult * affScale);
+                                missProd *= (1 - p);
+                            }
+                        }
+                        const prob = 1 - Math.pow(missProd, 2);
+                        pts += weights.proc_weight * prob;
+                    }
+                    return pts;
                 });
             };
             scores.push({priority:weights.priority,fn:r=>score(r)*weights.weight});
-            return r=>lineage || skills.some(ids=>(key.includes("main") ? r.heads.flatMap(m=>m.sparks) : r.line).some(f=>ids.includes(f.group)));
+            return () => true;
         }
         function parsePrefixSetOp(fnKey) {
             i++;
@@ -380,9 +408,10 @@ function createVeteranUql(db, roster) {
                 if (info.known && allowed && !info.ids.some(id=>db.factors[id] && allowed.includes(db.factors[id][1]))) {
                     fail("Wrong spark color · "+value);
                 }
-                const totalFn=row=>sum(slots(row,scope),m=>sum(m.sparks,f=>info.ids.includes(f.group) ? f.stars : 0));
+                const isBranch = scope === "p1" || scope === "p2";
+                const totalFn=row=>sum(branchSlots(row,scope),m=>sum(m.sparks,f=>info.ids.includes(f.group) ? f.stars : 0));
                 if (info.star!=null) {
-                    return scope ? row=>slots(row,scope).some(m=>sum(m.sparks,f=>info.ids.includes(f.group) ? f.stars : 0)===info.star)
+                    return (scope && !isBranch) ? row=>slots(row,scope).some(m=>sum(m.sparks,f=>info.ids.includes(f.group) ? f.stars : 0)===info.star)
                         : row=>totalFn(row)===info.star;
                 }
                 return row=>totalFn(row)>0;
@@ -514,7 +543,7 @@ function createVeteranUql(db, roster) {
                     return neg!==(all ? tests.every(t=>cards.some(t)) : cards.some(matches));
                 };
             }
-            if (all && scope && !kind && scope!=="p2") {
+            if (all && scope && !kind && scope!=="p1" && scope!=="p2") {
                 return r=>{
                     const members=slots(r,scope);
                     if (!members.length) throw unavailable;

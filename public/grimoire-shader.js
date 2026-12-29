@@ -659,6 +659,7 @@ void main() {
         winH: window.innerHeight || 900,
     };
     let reducedMotion = false;
+    let windowBlurred = false;
     let rafActive = false;
     let rafId = 0;
     let rafIsTimeout = false;
@@ -750,7 +751,7 @@ void main() {
     }
 
     function stageNeedsLoop(stage) {
-        if (reducedMotion || document.hidden) return false;
+        if (reducedMotion || document.hidden || windowBlurred) return false;
         if (stage.contextLost || !isStageDomVisible(stage)) return false;
         const prof = readLiveProfile(stage.opts.kind, stage.host);
         return isStageProfileActive(stage, prof);
@@ -1245,7 +1246,7 @@ void main() {
     }
 
     function anyStageNeedsLoop() {
-        if (reducedMotion || document.hidden) return false;
+        if (reducedMotion || document.hidden || windowBlurred) return false;
         for (let i = 0; i < stages.length; i += 1) {
             if (stageNeedsLoop(stages[i])) {
                 return true;
@@ -1269,7 +1270,7 @@ void main() {
                 if (st.gl && st.hasContent) {
                     clearStageGL(st);
                 }
-            } else if (!reducedMotion && !document.hidden && !st.contextLost && isStageDomVisible(st)) {
+            } else if (!reducedMotion && !document.hidden && !windowBlurred && !st.contextLost && isStageDomVisible(st)) {
                 anyActive = true;
             }
         }
@@ -1286,7 +1287,7 @@ void main() {
 
     function masterTick(now) {
         rafActive = false;
-        if (reducedMotion || document.hidden) {
+        if (reducedMotion || document.hidden || windowBlurred) {
             masterLastTick = 0;
             return;
         }
@@ -1349,12 +1350,10 @@ void main() {
     function syncPointerListeners() {
         if (!reducedMotion && !pointerListenersBound) {
             window.addEventListener("pointermove", onPointerMove, { passive: true });
-            window.addEventListener("blur", resetParallaxTarget, { passive: true });
             document.addEventListener("mouseleave", resetParallaxTarget, { passive: true });
             pointerListenersBound = true;
         } else if (reducedMotion && pointerListenersBound) {
             window.removeEventListener("pointermove", onPointerMove);
-            window.removeEventListener("blur", resetParallaxTarget);
             document.removeEventListener("mouseleave", resetParallaxTarget);
             pointerListenersBound = false;
         }
@@ -1555,7 +1554,7 @@ void main() {
             || (mobileLiteMql && mobileLiteMql.matches)
         );
         if (mobileLiteMql && mobileLiteMql.matches) {
-            for (const cid of ["loading-shader-canvas", "login-shader-canvas", "utilities-shader-canvas"]) {
+            for (const cid of ["loading-shader-canvas", "utilities-shader-canvas"]) {
                 const el = document.getElementById(cid);
                 if (el) {
                     el.hidden = true;
@@ -1570,21 +1569,6 @@ void main() {
         lastWinW = parallax.winW;
         lastWinH = parallax.winH;
 
-        const loadingCanvas = document.getElementById("loading-shader-canvas");
-        if (loadingCanvas) {
-            loadingCanvas.hidden = true;
-            loadingCanvas.style.display = "none";
-        }
-
-        attachStage(
-            document.getElementById("login-book"),
-            document.getElementById("login-shader-canvas"),
-            {
-                kind: "login",
-                viewSelector: "#login-view",
-                hudShieldSelector: ".login-sheet",
-            }
-        );
         attachStage(
             document.getElementById("utilities-book"),
             document.getElementById("utilities-shader-canvas"),
@@ -1628,6 +1612,18 @@ void main() {
             }
         }, false);
 
+        window.addEventListener("blur", function () {
+            windowBlurred = true;
+            resetParallaxTarget();
+            stopLoop();
+        }, { passive: true });
+
+        window.addEventListener("focus", function () {
+            windowBlurred = false;
+            masterLastTick = 0;
+            syncLoopState();
+        }, { passive: true });
+
         window.addEventListener("resize", function () {
             const curW = window.innerWidth || 1440;
             const curH = window.innerHeight || 900;
@@ -1664,9 +1660,7 @@ void main() {
                 });
             }
             const watchNodes = [
-                document.getElementById("login-view"),
                 document.getElementById("dashboard-view"),
-                document.getElementById("dashboard-book"),
                 document.getElementById("utilities-panel"),
                 document.getElementById("utilities-book"),
                 document.getElementById("utilities-left-dailies"),

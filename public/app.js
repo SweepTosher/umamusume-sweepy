@@ -4,7 +4,8 @@ const state = {
     session: null,
     qrTimer: null,
     qrActive: false,
-    qrPollInFlight: false,
+    qrAbort: null,
+    qrPollSeq: 0,
     qrRetries: 0,
     qrInterval: 2,
     qrStartInFlight: false,
@@ -13,9 +14,22 @@ const state = {
     authSeq: 0,
     credStartInFlight: false,
     guardCodeInFlight: false,
+    guardTypes: [],
+    guardHint: "",
+    guardUser: "",
+    guardMode: "push",
+    pendingFinalize: false,
+    pendingFinalizeFrom: "",
+    loginBaseHeight: 0,
+    loginBaseLandscape: null,
+    loginBtnPointerActive: false,
+    loginKbTimer: null,
+    bootRetrying: false,
+    staticBound: false,
     credTimer: null,
     credPollActive: false,
-    credPollInFlight: false,
+    credAbort: null,
+    credPollSeq: 0,
     credRetries: 0,
     credInterval: 3,
     runnerTimer: null,
@@ -23,9 +37,19 @@ const state = {
     careerRefreshing: false,
     careerStarting: false,
     careerStopping: false,
+    careerRefreshFlashTimer: null,
+    careerRefreshFlashText: "",
+    delayInvalid: false,
+    lastTrainee: null,
+    lastRaceSummarySig: "",
+    lastCharaSubSig: "",
+    lastAccountStripSig: "",
     settingWrites: new Map(),
     disconnected: false,
     keyMask: "",
+    keyError: "",
+    keyNotice: "",
+    keyLastCompactPhone: null,
     keyEditorOpen: false,
     keyPromptDismissed: false,
     keyFocusPending: false,
@@ -35,30 +59,38 @@ const state = {
     historySig: null,
     pendingTempt: null,
     pendingBurn: null,
-    pendingCmMode: null,
     temptSeq: 0,
     burnSeq: 0,
     cmSeq: 0,
+    pendingCmMode: null,
     cmCatalog: null,
     cmConfig: null,
+    cmConfirmedConfig: null,
+    veterans: [],
+    mateQuery: "",
     parentSeq: 0,
     parentPendingSaves: 0,
     parentSaveError: "",
     parentCatalog: null,
     parentConfig: null,
+    parentConfirmedConfig: null,
     parentFolio: "schedule",
     parentYearView: "classic",
     parentMinApt: 7,
     parentAptOverride: null,
     parentAptOverrideCard: "",
+    parentAptMobileOpen: false,
     parentAutoNote: "",
     parentCalSearch: "",
+    parentCalRenderSig: "",
     parentModalTurn: null,
     parentModalGrade: 0,
     parentModalCompatOnly: false,
     parentModalSig: "",
     parentEventsCatalog: null,
     parentEventsLoading: false,
+    parentEventsError: "",
+    parentEventsLockedMemo: null,
     parentDeckSkillsOpen: false,
     parentEvTab: "deck",
     parentEvSkillOnly: true,
@@ -66,9 +98,12 @@ const state = {
     parentSkillActiveIdx: -1,
     parentShop: null,
     parentShopLoading: false,
+    parentShopError: "",
+    parentShopSearchIndex: null,
     parentShopPrevFilter: null,
     parentRarity: 0,
     parentEffect: 0,
+    parentFitsOnly: false,
     parentSkillFocused: false,
     parentEvSearch: "",
     parentEvLimit: 24,
@@ -80,6 +115,8 @@ const state = {
     selectedMode: "scoremaxxer",
     selectedTab: "scenario",
     utilitiesFolio: "ledger",
+    utilVetRefreshing: false,
+    utilRefreshSeq: 0,
     utilRefreshFlashTimer: null,
     pickerAnchor: null,
     dailies: null,
@@ -88,6 +125,11 @@ const state = {
     dailiesTimer: null,
     dailiesPollInFlight: false,
     dailiesPending: false,
+    dailiesUiError: "",
+    dailiesStarting: false,
+    dailiesStopping: false,
+    dailiesRunTotal: 0,
+    dailiesReconnecting: false,
     userPickedScenario: false,
     modeSeq: 0,
     portraitManifest: null,
@@ -103,15 +145,28 @@ const state = {
     sessionInFlight: null,
     lastFreshRefreshAt: 0,
     retryNotBeforeAt: 0,
+    retryCooldownTimer: null,
+    reconnectTimer: null,
+    lastCompactDock: null,
+    lastPhoneDock: null,
 };
 
 const TOTAL_TURNS = 78;
 const CONNECTION_LOST = "Connection lost. Reconnecting...";
 const STATUS_NO_CAREER = "Start a career in-game, then refresh.";
-const STATUS_FINISHED = "Start a new career in-game to run again.";
-const STATUS_FINISHED_ACTIVE = "Buy skills and finish in-game.";
-const STATUS_REFRESH_FAILED = "Couldn’t refresh career.";
-const CAREER_STATUS_MESSAGES = [STATUS_NO_CAREER, STATUS_FINISHED, STATUS_FINISHED_ACTIVE, STATUS_REFRESH_FAILED];
+const STATUS_FINISHED = "Start a new career in-game, then refresh.";
+const STATUS_FINISHED_ACTIVE = "Buy skills and finish in-game, then refresh.";
+const STATUS_FINISHED_EARLY = "Career ended early. Finish in-game, then refresh.";
+const STATUS_FINISHED_BOUGHT = "Skills bought. Finish and roll sparks in-game, then refresh.";
+const STATUS_REFRESH_FAILED = "Couldn't refresh career.";
+const CAREER_STATUS_MESSAGES = [
+    STATUS_NO_CAREER,
+    STATUS_FINISHED,
+    STATUS_FINISHED_ACTIVE,
+    STATUS_FINISHED_EARLY,
+    STATUS_FINISHED_BOUGHT,
+    STATUS_REFRESH_FAILED,
+];
 const SCENARIO_LABELS = {
     1: "URA Finale",
     2: "Unity Cup",
@@ -150,6 +205,161 @@ const PYRAMID_ROWS = [
 const STEAM_TOKEN_KEY = "sweepy_steam_token";
 const BRAIN_KEY_KEY = "sweepy_brain_key";
 const DEVICE_STATE_KEY = "sweepy_device_state";
+const PARENT_MIN_APT_KEY = "sweepy_parent_min_apt";
+const DAILY_TASKS_STORAGE_KEY = "sweepy_daily_tasks";
+
+function readParentMinApt() {
+    try {
+        const raw = Number(localStorage.getItem(PARENT_MIN_APT_KEY));
+        if (Number.isInteger(raw) && raw >= 1 && raw <= 8) {
+            return raw;
+        }
+    } catch (_e) {
+    }
+    return 7;
+}
+
+function saveParentMinApt(val) {
+    try {
+        localStorage.setItem(PARENT_MIN_APT_KEY, String(val));
+    } catch (_e) {
+    }
+}
+
+function readSavedDailyTasks() {
+    try {
+        const raw = localStorage.getItem(DAILY_TASKS_STORAGE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+            return parsed.map(String);
+        }
+    } catch (_e) {
+    }
+    return null;
+}
+
+function saveDailyTasks(keys) {
+    try {
+        localStorage.setItem(DAILY_TASKS_STORAGE_KEY, JSON.stringify(Array.isArray(keys) ? keys : []));
+    } catch (_e) {
+    }
+}
+
+let safeAreaProbeEl = null;
+
+function readSafeAreaInsets() {
+    try {
+        const host = document.body || document.documentElement;
+        if (!host) {
+            return { top: 0, right: 0, bottom: 0, left: 0 };
+        }
+        if (!safeAreaProbeEl || !safeAreaProbeEl.isConnected) {
+            safeAreaProbeEl = document.createElement("div");
+            safeAreaProbeEl.setAttribute("aria-hidden", "true");
+            safeAreaProbeEl.style.cssText = "position:fixed;top:0;left:0;width:0;height:0;border:0;margin:0;visibility:hidden;pointer-events:none;padding:var(--sat) var(--sar) var(--sab) var(--sal);";
+            host.appendChild(safeAreaProbeEl);
+        }
+        const cs = getComputedStyle(safeAreaProbeEl);
+        return {
+            top: parseFloat(cs.paddingTop) || 0,
+            right: parseFloat(cs.paddingRight) || 0,
+            bottom: parseFloat(cs.paddingBottom) || 0,
+            left: parseFloat(cs.paddingLeft) || 0,
+        };
+    } catch (_e) {
+        return { top: 0, right: 0, bottom: 0, left: 0 };
+    }
+}
+
+function prefersReducedMotion() {
+    return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+}
+
+function scrollBehaviorMode() {
+    return prefersReducedMotion() ? "auto" : "smooth";
+}
+
+function isCoarsePointer() {
+    return Boolean(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
+}
+
+function isBrainAuthError(error) {
+    if (!error) return false;
+    if (error.status === 401 || error.status === 403) return true;
+    const msg = String(error.message || "");
+    return /\bHTTP\s*(?:401|403)\b/i.test(msg) || /\b(?:invalid|revoked|unauthorized|forbidden)\b.*\bkey\b|key_exhausted/i.test(msg);
+}
+
+function formatKeyError(error) {
+    if (isBrainAuthError(error)) {
+        return "Invalid or revoked API key.";
+    }
+    if (error && (error.timeout || error.network || (error.status >= 500 && error.status < 600))) {
+        return "Cannot reach Brain server right now.";
+    }
+    const msg = sanitizeText((error && error.message) || "");
+    return msg || "Could not save API key.";
+}
+
+function formatUmaError(raw) {
+    const str = typeof raw === "string" ? raw : (raw && raw.message ? String(raw.message) : "");
+    const text = sanitizeText(str);
+    if (!text) {
+        return "";
+    }
+    if (isBrainAuthError({ message: text })) {
+        return "API key rejected. Replace your API key to continue.";
+    }
+    const rcMatch = text.match(/\b(?:rc|result_code|response_code)\s*[:=\s]\s*(\d+)\b/i);
+    const rc = rcMatch ? Number(rcMatch[1]) : 0;
+    if (rc === 201 || rc === 202 || rc === 217) {
+        return "Game session taken over. Close Umamusume, then Resume.";
+    }
+    if (rc === 917) {
+        return "Umamusume servers are under maintenance.";
+    }
+    if (rc === 709) {
+        return "This Steam account is linked to different Umamusume data.";
+    }
+    if (rc === 708) {
+        return "Complete the tutorial and link Steam in-game before signing in.";
+    }
+    if (rc === 205) {
+        return "Game state changed out of sync. Refresh to reload the turn.";
+    }
+    if (rc === 1503) {
+        return "Daily reset occurred. Refresh to reload.";
+    }
+    return text;
+}
+
+function formatAuthError(error) {
+    const raw = typeof error === "string" ? error : (error && error.message ? String(error.message) : "");
+    const clean = sanitizeText(raw);
+    if (!clean) {
+        return "";
+    }
+    if (/(?:InvalidPassword|InvalidLoginAuthCode|InvalidLogin|bad password|wrong password|invalid credentials)/i.test(clean)) {
+        return "Incorrect Steam username or password.";
+    }
+    if (/(?:TwoFactorCodeMismatch|InvalidTwoFactor|InvalidGuard|incorrect.*guard.*code|invalid.*guard.*code|bad.*guard.*code)/i.test(clean)) {
+        return "Incorrect Steam Guard code. Try again.";
+    }
+    if (/(?:AccountLoginDeniedThrottle|RateLimitExceeded|rate.?limit|too many.*attempt)/i.test(clean)) {
+        return "Too many Steam sign-in attempts. Wait a moment and try again.";
+    }
+    if (/(?:session.*expired|no active.*session|invalid.*auth.*session|NoMatch)/i.test(clean)) {
+        return "Session expired. Sign in again.";
+    }
+    if (/(?:Authentication\.[A-Za-z0-9_#]+|IAuthenticationService|[A-Z][a-z]+Service\.[A-Za-z0-9_#]+)/i.test(clean)) {
+        return "Steam sign-in failed. Try again.";
+    }
+    if (/^\/api\//i.test(clean)) {
+        return "Could not complete sign-in. Try again.";
+    }
+    return formatUmaError(clean);
+}
 
 function readSteamToken() {
     try {
@@ -227,10 +437,18 @@ async function pushBrainKey(session) {
     }
     try {
         await api("/api/config/brain", "POST", { api_key: key });
+        state.keyError = "";
+        state.keyNotice = "";
         bumpSessionEpoch();
         return await refreshSession();
     } catch (error) {
-        setFeedback("key-feedback", error.message, "err");
+        if (isBrainAuthError(error)) {
+            saveBrainKey("");
+            state.keyError = "Invalid or revoked API key.";
+        } else {
+            state.keyError = formatKeyError(error);
+        }
+        renderKeyStatus(session);
         return session;
     }
 }
@@ -286,19 +504,75 @@ function disarmInlineConfirm(btn) {
     if (btn.textContent !== ctrl.idleLabel) {
         btn.textContent = ctrl.idleLabel;
     }
+    if (ctrl.idleAria !== undefined) {
+        if (ctrl.idleAria) btn.setAttribute("aria-label", ctrl.idleAria);
+        else btn.removeAttribute("aria-label");
+    }
 }
 
-function bindInlineConfirm(btn, idleLabel, armedLabel, timeoutMs, onConfirm) {
+function setInlineConfirmLabels(btn, idleLabel, armedLabel, idleAria, armedAria) {
     if (!btn) return;
-    const ctrl = { idleLabel, armedLabel, timeoutMs, armed: false, timer: null };
+    const ctrl = inlineConfirmControls.get(btn);
+    if (!ctrl) {
+        btn.textContent = idleLabel;
+        if (idleAria !== undefined) {
+            if (idleAria) btn.setAttribute("aria-label", idleAria);
+            else btn.removeAttribute("aria-label");
+        }
+        return;
+    }
+    ctrl.idleLabel = idleLabel;
+    ctrl.armedLabel = armedLabel;
+    ctrl.idleAria = idleAria;
+    ctrl.armedAria = armedAria;
+    if (ctrl.armed) {
+        if (btn.textContent !== armedLabel) btn.textContent = armedLabel;
+        if (armedAria !== undefined) {
+            if (armedAria) btn.setAttribute("aria-label", armedAria);
+            else btn.removeAttribute("aria-label");
+        }
+    } else {
+        if (btn.textContent !== idleLabel) btn.textContent = idleLabel;
+        if (idleAria !== undefined) {
+            if (idleAria) btn.setAttribute("aria-label", idleAria);
+            else btn.removeAttribute("aria-label");
+        }
+    }
+}
+
+function bindInlineConfirm(btn, idleLabel, armedLabel, timeoutMs, onConfirm, options) {
+    if (!btn) return;
+    const opts = options || {};
+    const ctrl = {
+        idleLabel,
+        armedLabel,
+        timeoutMs,
+        armed: false,
+        timer: null,
+        shouldConfirm: typeof opts.shouldConfirm === "function" ? opts.shouldConfirm : null,
+        onArm: typeof opts.onArm === "function" ? opts.onArm : null,
+        idleAria: opts.idleAria,
+        armedAria: opts.armedAria,
+    };
     inlineConfirmControls.set(btn, ctrl);
     btn.addEventListener("click", () => {
         if (btn.disabled) return;
+        const needsConfirm = ctrl.shouldConfirm ? Boolean(ctrl.shouldConfirm()) : true;
+        if (!needsConfirm) {
+            disarmInlineConfirm(btn);
+            onConfirm();
+            return;
+        }
         if (!ctrl.armed) {
+            if (ctrl.onArm) ctrl.onArm(btn);
             ctrl.armed = true;
             btn.dataset.armed = "1";
             btn.classList.add("is-armed");
-            btn.textContent = armedLabel;
+            btn.textContent = ctrl.armedLabel;
+            if (ctrl.armedAria !== undefined) {
+                if (ctrl.armedAria) btn.setAttribute("aria-label", ctrl.armedAria);
+                else btn.removeAttribute("aria-label");
+            }
             ctrl.timer = setTimeout(() => disarmInlineConfirm(btn), timeoutMs);
             return;
         }
@@ -311,9 +585,63 @@ function bindInlineConfirm(btn, idleLabel, armedLabel, timeoutMs, onConfirm) {
     btn.addEventListener("keydown", (event) => {
         if (event.key === "Escape" && ctrl.armed) {
             event.preventDefault();
+            event.stopPropagation();
             disarmInlineConfirm(btn);
         }
     });
+}
+
+const switchConfirmControls = new Map();
+
+function disarmSwitchConfirm(btn) {
+    if (!btn) return;
+    const ctrl = switchConfirmControls.get(btn);
+    if (!ctrl) return;
+    if (ctrl.timer) {
+        clearTimeout(ctrl.timer);
+        ctrl.timer = null;
+    }
+    ctrl.armed = false;
+    btn.classList.remove("is-armed");
+    delete btn.dataset.armed;
+    const lbl = btn.querySelector(".toggle-label");
+    if (lbl && lbl.textContent !== ctrl.idleText) {
+        lbl.textContent = ctrl.idleText;
+    }
+}
+
+function armSwitchConfirm(btn, idleText, armedText, timeoutMs, onConfirm) {
+    if (!btn) return;
+    let ctrl = switchConfirmControls.get(btn);
+    if (!ctrl) {
+        ctrl = { idleText, armedText, timeoutMs, armed: false, timer: null };
+        switchConfirmControls.set(btn, ctrl);
+        btn.addEventListener("blur", () => {
+            if (ctrl.armed) disarmSwitchConfirm(btn);
+        });
+        btn.addEventListener("keydown", (event) => {
+            if (event.key === "Escape" && ctrl.armed) {
+                event.preventDefault();
+                event.stopPropagation();
+                disarmSwitchConfirm(btn);
+            }
+        });
+    } else {
+        ctrl.idleText = idleText;
+        ctrl.armedText = armedText;
+        ctrl.timeoutMs = timeoutMs;
+    }
+    if (!ctrl.armed) {
+        ctrl.armed = true;
+        btn.dataset.armed = "1";
+        btn.classList.add("is-armed");
+        const lbl = btn.querySelector(".toggle-label");
+        if (lbl) lbl.textContent = armedText;
+        ctrl.timer = setTimeout(() => disarmSwitchConfirm(btn), timeoutMs || 3000);
+        return;
+    }
+    disarmSwitchConfirm(btn);
+    onConfirm();
 }
 
 function bindTablistKeys(host) {
@@ -321,7 +649,7 @@ function bindTablistKeys(host) {
     host.dataset.tablistBound = "1";
     host.addEventListener("keydown", (event) => {
         if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-        const tabs = Array.from(host.querySelectorAll('[role="tab"]')).filter((t) => !t.disabled && !t.hidden);
+        const tabs = Array.from(host.querySelectorAll('[role="tab"]')).filter((t) => !t.disabled && !t.hidden && t.getClientRects().length > 0);
         if (tabs.length < 2) return;
         const cur = tabs.indexOf(document.activeElement);
         if (cur === -1) return;
@@ -350,7 +678,7 @@ function make(tag, className, text) {
     return node;
 }
 
-async function api(path, method = "GET", body = null, timeoutMs = 40000) {
+async function api(path, method = "GET", body = null, timeoutMs = 40000, externalSignal = null) {
     const options = { method, headers: { Accept: "application/json" }, credentials: "same-origin" };
     if (body !== null) {
         options.headers["Content-Type"] = "application/json";
@@ -358,8 +686,26 @@ async function api(path, method = "GET", body = null, timeoutMs = 40000) {
     }
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     let timeout = null;
+    let timedOut = false;
+    let externalAborted = false;
+    let onExternalAbort = null;
+    if (externalSignal && externalSignal.aborted) {
+        const abortErr = new Error("Request cancelled.");
+        abortErr.aborted = true;
+        throw abortErr;
+    }
     if (controller) {
-        timeout = setTimeout(() => controller.abort(), timeoutMs);
+        if (externalSignal) {
+            onExternalAbort = () => {
+                externalAborted = true;
+                controller.abort();
+            };
+            externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+        }
+        timeout = setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+        }, timeoutMs);
         options.signal = controller.signal;
     }
     let response;
@@ -370,18 +716,35 @@ async function api(path, method = "GET", body = null, timeoutMs = 40000) {
             response = await Promise.race([
                 fetch(path, options),
                 new Promise((_, reject) => {
-                    timeout = setTimeout(() => reject(new Error(`${path} timed out`)), timeoutMs);
+                    timeout = setTimeout(() => {
+                        timedOut = true;
+                        reject(new Error("Request timed out."));
+                    }, timeoutMs);
                 }),
             ]);
         }
     } catch (error) {
-        if (error && error.name === "AbortError") {
-            throw new Error(`${path} timed out`);
+        if (externalAborted || (externalSignal && externalSignal.aborted)) {
+            const abortErr = new Error("Request cancelled.");
+            abortErr.aborted = true;
+            throw abortErr;
         }
-        throw error;
+        if (timedOut || (error && error.name === "AbortError")) {
+            console.error("API timeout:", path, error);
+            const tErr = new Error("Request timed out.");
+            tErr.timeout = true;
+            throw tErr;
+        }
+        console.error("API network error:", path, error);
+        const nErr = new Error("Could not reach server.");
+        nErr.network = true;
+        throw nErr;
     } finally {
         if (timeout !== null) {
             clearTimeout(timeout);
+        }
+        if (externalSignal && onExternalAbort) {
+            externalSignal.removeEventListener("abort", onExternalAbort);
         }
     }
     const raw = await response.text();
@@ -390,17 +753,26 @@ async function api(path, method = "GET", body = null, timeoutMs = 40000) {
         try {
             payload = JSON.parse(raw);
         } catch (error) {
-            throw new Error(`Malformed JSON from ${path}: ${error.message}`);
+            console.error("Malformed JSON:", path, error);
+            throw new Error("Invalid server response.");
         }
     }
     if (!response.ok) {
         const detail = payload && (payload.detail || payload.error);
-        const err = new Error(detail || `${path} returned HTTP ${response.status}`);
+        if (!detail) {
+            console.error("API HTTP error:", path, response.status);
+        }
+        const err = new Error(detail ? sanitizeText(detail) : ("Request failed (HTTP " + response.status + ")."));
         err.status = response.status;
+        err.payload = payload;
+        err.resultCode = (payload && payload.result_code !== undefined && payload.result_code !== null)
+            ? Number(payload.result_code)
+            : null;
         throw err;
     }
     if (payload === null) {
-        throw new Error(`Empty response from ${path}`);
+        console.error("Empty API response:", path);
+        throw new Error("Invalid server response.");
     }
     return payload;
 }
@@ -411,11 +783,15 @@ function isAndroidBrowser() {
     return /Android/i.test(navigator.userAgent || "");
 }
 
+function isMobileDevice() {
+    return isAndroidBrowser() || /iPhone|iPad|iPod/i.test(navigator.userAgent || "") || (navigator.maxTouchPoints > 1 && window.innerWidth <= 820);
+}
+
 function defaultAuthTab(session) {
     if (!session || !session.password_auth) {
         return "qr";
     }
-    return isAndroidBrowser() ? "credentials" : "qr";
+    return isMobileDevice() ? "credentials" : "qr";
 }
 
 function setStatusDots(node, label, options) {
@@ -427,12 +803,8 @@ function setStatusDots(node, label, options) {
     const clean = label ? String(label) : "";
     node.hidden = !visible;
     node.classList.toggle("is-connecting", Boolean(opts.connecting));
+    node.classList.toggle("is-live", Boolean(clean && (opts.animated || opts.connecting)));
     node.textContent = clean;
-    if (clean && opts.animated) {
-        for (let i = 0; i < 3; i += 1) {
-            node.append(make("span", "dot", "."));
-        }
-    }
 }
 
 function setQrHint(text, options) {
@@ -449,31 +821,80 @@ function nextPollDelaySec(interval, interacted) {
     return interacted ? 1 : Math.min(2, Math.max(1.5, base));
 }
 
+function syncAuthErrorSlot(preferredSlotId) {
+    const msg = $("auth-error-msg");
+    if (!msg) return;
+    let slotId = preferredSlotId || "";
+    if (!slotId) {
+        const bootBtn = $("boot-retry-btn");
+        const finPanel = $("finalize-retry-panel");
+        const credPanel = $("credentials-panel");
+        const guardPanel = $("guard-panel");
+        const qrPanel = $("qr-panel");
+        if (bootBtn && !bootBtn.hidden) {
+            slotId = "auth-error-slot-sheet";
+        } else if (finPanel && !finPanel.hidden) {
+            slotId = "auth-error-slot-finalize";
+        } else if (credPanel && !credPanel.hidden) {
+            slotId = guardPanel && !guardPanel.hidden ? "auth-error-slot-guard" : "auth-error-slot-cred";
+        } else if (qrPanel && !qrPanel.hidden) {
+            slotId = "auth-error-slot-qr";
+        } else {
+            slotId = "auth-error-slot-sheet";
+        }
+    }
+    const slot = $(slotId);
+    if (slot && msg.parentElement !== slot) {
+        slot.append(msg);
+    }
+}
+
 function showAuthError(message) {
     const node = $("auth-error-msg");
     if (!node) {
         return;
     }
-    node.textContent = message || "";
-    node.classList.toggle("is-visible", Boolean(message));
+    const formatted = message ? formatAuthError(message) : "";
+    if (formatted) {
+        syncAuthErrorSlot();
+    }
+    if (node.textContent !== formatted) {
+        node.textContent = formatted;
+    }
+    node.classList.toggle("is-visible", Boolean(formatted));
 }
 
-function setStatus(message, tone, kind) {
+function setStatus(message, tone, kind, action) {
     const node = $("exec-status-line");
     if (!node) {
         return;
     }
-    node.textContent = message || "";
+    const clean = message ? sanitizeText(message) : "";
+    let nextKind = "";
+    if (kind !== undefined) {
+        nextKind = kind || "";
+    } else if (!clean) {
+        nextKind = "";
+    } else if (tone === "ok") {
+        nextKind = "ok";
+    }
+    const actionLabel = action && action.label ? String(action.label) : "";
+    const sig = [clean, tone || "", nextKind, actionLabel].join("\u001f");
+    if (node.dataset.statusSig === sig) {
+        return;
+    }
+    node.dataset.statusSig = sig;
+    node.dataset.statusKind = nextKind;
     node.classList.toggle("error", tone === "error");
     node.classList.toggle("ok", tone === "ok");
-    if (kind !== undefined) {
-        node.dataset.statusKind = kind || "";
-    } else if (!message) {
-        node.dataset.statusKind = "";
-    } else if (tone === "ok") {
-        node.dataset.statusKind = "ok";
+    if (clean && actionLabel && typeof action.onClick === "function") {
+        node.replaceChildren(document.createTextNode(clean + " "));
+        const btn = make("button", "text-btn exec-status-action", actionLabel);
+        btn.type = "button";
+        btn.addEventListener("click", action.onClick);
+        node.append(btn);
     } else {
-        node.dataset.statusKind = "";
+        node.textContent = clean;
     }
 }
 
@@ -482,10 +903,106 @@ function setFeedback(id, message, tone) {
     if (!node) {
         return;
     }
-    node.textContent = message || "";
+    const clean = message ? String(message) : "";
+    if (node.textContent !== clean) {
+        node.textContent = clean;
+    }
     node.classList.remove("ok", "err");
     if (tone) {
         node.classList.add(tone);
+    }
+}
+
+function updateDocumentTitle() {
+    if (!state.session || !state.session.logged_in) {
+        if (document.title !== "SWEEPY 改三") document.title = "SWEEPY 改三";
+        return;
+    }
+    const runner = state.session.runner || {};
+    const brain = state.session.brain || {};
+    const hasKey = Boolean(brain.has_api_key);
+    const online = Boolean(brain.online);
+    const dailiesRunning = Boolean(state.dailies && state.dailies.running);
+    const viewScen = Number(state.selectedScenario || 5);
+    const career = activeCareerInfo(state.session);
+    const careerMatchesView = Boolean(career && Number(career.scenario_id) === viewScen);
+    const finishState = getRunnerFinishState(state.session, viewScen);
+    const runnerTurn = Number(pick(runner.turn, 0));
+    const idleCareerTurn = runnerTurn === 0 && careerMatchesView ? Number(career.turn || 0) : 0;
+    const turn = runnerTurn > 0 ? runnerTurn : idleCareerTurn;
+    const rawStatus = String(runner.status || "idle").toUpperCase();
+    let nextTitle = "SWEEPY 改三";
+    if (state.disconnected) {
+        nextTitle = "Offline · SWEEPY";
+    } else if (runner.running === true) {
+        nextTitle = turn > 0 ? ("T" + turn + "/" + TOTAL_TURNS + " · SWEEPY") : "Running · SWEEPY";
+    } else if (dailiesRunning) {
+        nextTitle = "Dailies · SWEEPY";
+    } else if (finishState.finishedInView) {
+        nextTitle = finishState.earlyEnd
+            ? "Ended · SWEEPY"
+            : (finishState.finishTurn > 0 ? ("T" + finishState.finishTurn + " Done · SWEEPY") : "Done · SWEEPY");
+    } else if (rawStatus === "ERROR" && (careerMatchesView || finishState.finishedInView)) {
+        nextTitle = "Error · SWEEPY";
+    } else if (hasKey && !online) {
+        nextTitle = "Offline · SWEEPY";
+    }
+    if (document.title !== nextTitle) {
+        document.title = nextTitle;
+    }
+}
+
+function needsLocalReconnect() {
+    if (document.hidden || state.authConnecting || !state.session || !state.session.logged_in) {
+        return false;
+    }
+    const runner = state.session.runner || {};
+    const dailies = state.dailies || state.session.dailies || {};
+    if (runner.running === true || dailies.running === true) {
+        return false;
+    }
+    const brain = state.session.brain || {};
+    const brainOfflineTransient = Boolean(brain.has_api_key && !brain.online && state.keyError !== "Invalid or revoked API key.");
+    return Boolean(state.disconnected || brainOfflineTransient);
+}
+
+function syncReconnectTimer() {
+    if (!needsLocalReconnect()) {
+        if (state.reconnectTimer) {
+            clearInterval(state.reconnectTimer);
+            state.reconnectTimer = null;
+        }
+        return;
+    }
+    if (state.reconnectTimer) {
+        return;
+    }
+    state.reconnectTimer = setInterval(() => {
+        if (!needsLocalReconnect()) {
+            syncReconnectTimer();
+            return;
+        }
+        if (state.careerRefreshing || state.recheckingKey || state.savingKey) {
+            return;
+        }
+        refreshSession(false).catch(() => markDisconnected());
+    }, 15000);
+}
+
+function syncRetryCooldownTimer() {
+    if (state.retryNotBeforeAt > Date.now()) {
+        if (!state.retryCooldownTimer) {
+            state.retryCooldownTimer = setInterval(() => {
+                if (state.retryNotBeforeAt <= Date.now()) {
+                    clearInterval(state.retryCooldownTimer);
+                    state.retryCooldownTimer = null;
+                }
+                updateCareerControls();
+            }, 1000);
+        }
+    } else if (state.retryCooldownTimer) {
+        clearInterval(state.retryCooldownTimer);
+        state.retryCooldownTimer = null;
     }
 }
 
@@ -495,6 +1012,14 @@ function markDisconnected() {
     }
     state.disconnected = true;
     setStatus(CONNECTION_LOST, "error", "disconnected");
+    if (state.selectedTab === "utilities") {
+        setBanner("util-account-feedback", CONNECTION_LOST, "error");
+    }
+    if (state.session && state.session.logged_in) {
+        renderRunner(state.session.runner || {});
+    }
+    updateDocumentTitle();
+    syncReconnectTimer();
 }
 
 function markConnected() {
@@ -506,6 +1031,15 @@ function markConnected() {
     if (node && (node.textContent === CONNECTION_LOST || node.dataset.statusKind === "disconnected")) {
         setStatus("", "", "");
     }
+    const utilFb = $("util-account-feedback");
+    if (utilFb && utilFb.textContent === CONNECTION_LOST) {
+        setBanner("util-account-feedback", "", "");
+    }
+    if (state.session && state.session.logged_in) {
+        renderRunner(state.session.runner || {});
+    }
+    updateDocumentTitle();
+    syncReconnectTimer();
 }
 
 function hideLoading() {
@@ -515,9 +1049,8 @@ function hideLoading() {
         if (state.keyFocusPending) {
             state.keyFocusPending = false;
             const editor = $("keybar-editor") || $("key-popover");
-            const inp = $("key-input");
-            if (editor && !editor.hidden && inp) {
-                inp.focus({ preventScroll: true });
+            if (editor && !editor.hidden) {
+                focusKeyPopoverControl();
             }
         }
     };
@@ -530,7 +1063,7 @@ function hideLoading() {
         releaseShell();
         return;
     }
-    const reduced = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    const reduced = prefersReducedMotion();
     if (reduced) {
         node.classList.add("hidden");
         node.setAttribute("aria-hidden", "true");
@@ -589,8 +1122,7 @@ function pill(label, value, tone) {
 const APT_GRADES = ["~", "G", "F", "E", "D", "C", "B", "A", "S"];
 const STYLE_SHORT = ["Auto", "Front", "Pace", "Late", "End", "Runaway"];
 const TURN_SHORT = { 1: "Right", 2: "Left", 4: "Straight" };
-const INOUT_SHORT = { 1: "Inner", 2: "Outer" };
-
+const INOUT_SHORT = { 1: "", 2: "Inner", 3: "Outer", 4: "Outer\u2192Inner" };
 function defaultCmConfig() {
     return {
         cm_mode: false,
@@ -1048,16 +1580,28 @@ function raceAptGrades(race, apts) {
     return { gApt, dApt, min: Math.min(gApt, dApt), sum: gApt + dApt };
 }
 
+const parentTurnMapCache = new WeakMap();
+const parentRaceLookupCache = new WeakMap();
+
 function buildParentTurnMap(catalog) {
+    if (catalog && typeof catalog === "object" && parentTurnMapCache.has(catalog)) {
+        return parentTurnMapCache.get(catalog);
+    }
     const byTurn = new Map();
     const turns = (catalog && Array.isArray(catalog.turns)) ? catalog.turns : [];
     for (const row of turns) {
         byTurn.set(Number(row.turn), row);
     }
+    if (catalog && typeof catalog === "object") {
+        parentTurnMapCache.set(catalog, byTurn);
+    }
     return byTurn;
 }
 
 function buildParentRaceLookup(catalog) {
+    if (catalog && typeof catalog === "object" && parentRaceLookupCache.has(catalog)) {
+        return parentRaceLookupCache.get(catalog);
+    }
     const byTurnPid = new Map();
     const turns = (catalog && Array.isArray(catalog.turns)) ? catalog.turns : [];
     for (const row of turns) {
@@ -1066,7 +1610,112 @@ function buildParentRaceLookup(catalog) {
             byTurnPid.set(`${t}:${Number(r.program_id)}`, { ...r, turn: t, turn_label: row.label });
         }
     }
+    if (catalog && typeof catalog === "object") {
+        parentRaceLookupCache.set(catalog, byTurnPid);
+    }
     return byTurnPid;
+}
+
+const parentG1TurnCountsCache = new WeakMap();
+
+function buildParentG1TurnCounts(catalog) {
+    if (catalog && typeof catalog === "object" && parentG1TurnCountsCache.has(catalog)) {
+        return parentG1TurnCountsCache.get(catalog);
+    }
+    const counts = new Map();
+    const turns = (catalog && Array.isArray(catalog.turns)) ? catalog.turns : [];
+    for (const row of turns) {
+        for (const r of row.races || []) {
+            if (Number(r.grade) === 100) {
+                const rid = Number(r.race_id || 0);
+                if (rid > 0) {
+                    counts.set(rid, (counts.get(rid) || 0) + 1);
+                }
+            }
+        }
+    }
+    if (catalog && typeof catalog === "object") {
+        parentG1TurnCountsCache.set(catalog, counts);
+    }
+    return counts;
+}
+
+function formatCompactFans(n) {
+    const v = Number(n || 0);
+    if (!Number.isFinite(v) || v <= 0) return "0";
+    if (v < 1000) return String(Math.round(v));
+    return `${(v / 1000).toFixed(2).replace(/0+$/, "").replace(/\.$/, "")}k`;
+}
+
+function countActiveParentOptionalRaces(session) {
+    const s = session || state.session;
+    const cfg = getParentConfig(s);
+    const sched = cfg.race_schedule || {};
+    const career = activeCareerInfo(s);
+    const careerActive = Boolean(career && career.active === true);
+    if (!careerActive) {
+        return Object.keys(sched).length;
+    }
+    const catalog = state.parentCatalog || (s && s.parent_catalog) || {};
+    const mandatoryTurns = getParentMandatoryTurns(s, catalog);
+    const lookup = buildParentRaceLookup(catalog);
+    const curTurn = getParentCurrentTurn(s);
+    const raceHistory = getParentRaceHistoryByProgram(s);
+    const histByTurn = new Map();
+    for (const row of raceHistory.values()) {
+        const t = Number(row.turn || 0);
+        if (t > 0 && !histByTurn.has(t)) {
+            histByTurn.set(t, row);
+        }
+    }
+    let count = 0;
+    for (let t = 14; t <= 72; t += 1) {
+        const tk = String(t);
+        if (mandatoryTurns[tk]) continue;
+        if (t < curTurn) {
+            const pastHist = histByTurn.get(t);
+            if (pastHist && (lookup.size === 0 || lookup.has(`${t}:${Number(pastHist.program_id)}`))) {
+                count += 1;
+            }
+        } else if (Number(sched[tk] || 0) > 0) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+function attachBannerFallback(img, fallbackText) {
+    if (!img) return;
+    img.addEventListener("error", () => {
+        if (!img.parentNode) return;
+        const fb = make("span", "parent-banner-fallback", fallbackText || "RACE");
+        img.replaceWith(fb);
+    }, { once: true });
+}
+
+function getParentCurrentTurn(session) {
+    const career = activeCareerInfo(session);
+    if (!career || career.active !== true) return 0;
+    const runnerTurn = Number((session && session.runner && session.runner.turn) || 0);
+    const careerTurn = Number(career.turn || 0);
+    return Math.max(runnerTurn, careerTurn);
+}
+
+function getFutureParentOptionalCount(session) {
+    const s = session || state.session;
+    const cfg = getParentConfig(s);
+    const catalog = state.parentCatalog || (s && s.parent_catalog) || {};
+    const mandatoryTurns = getParentMandatoryTurns(s, catalog);
+    const curTurn = getParentCurrentTurn(s);
+    const firstTurn = Math.max(14, curTurn);
+    let n = 0;
+    for (const tk of Object.keys(cfg.race_schedule || {})) {
+        const t = Number(tk);
+        if (t >= firstTurn && !mandatoryTurns[tk]) {
+            n += 1;
+        }
+    }
+    return n;
 }
 
 function autoSelectParentRaces(maxGrade) {
@@ -1077,17 +1726,55 @@ function autoSelectParentRaces(maxGrade) {
     const minApt = Number(state.parentMinApt || 7);
     const mandatoryTurns = getParentMandatoryTurns(session, catalog);
     const career = activeCareerInfo(session);
-    const firstTurn = Math.max(14, Number(career?.turn || 0));
-    if (session?.runner?.running || firstTurn > 72) return;
-    const raced = new Set(career ? [...getParentRaceHistoryByProgram(session).values()].map(row => Number(row.turn)) : []);
+    const careerActive = Boolean(career && career.active === true);
+    const curTurn = getParentCurrentTurn(session);
+    const firstTurn = Math.max(14, curTurn);
+    if (state.careerStarting || session?.runner?.running || firstTurn > 72) return;
+    const raceHistory = careerActive ? getParentRaceHistoryByProgram(session) : new Map();
+    const histByTurn = new Map();
+    for (const row of raceHistory.values()) {
+        const t = Number(row.turn || 0);
+        if (t > 0 && !histByTurn.has(t)) {
+            histByTurn.set(t, row);
+        }
+    }
+    const raced = new Set([...histByTurn.keys()]);
+    const lookup = buildParentRaceLookup(catalog);
+    const g1TurnCounts = buildParentG1TurnCounts(catalog);
+    const claimedRaceIds = new Set();
+    for (const row of raceHistory.values()) {
+        if (Number(row.result_rank) === 1) {
+            const info = lookup.get(`${Number(row.turn)}:${Number(row.program_id)}`);
+            if (info && Number(info.race_id) > 0) {
+                claimedRaceIds.add(Number(info.race_id));
+            }
+        }
+    }
+    for (const [mtk, mInfo] of Object.entries(mandatoryTurns)) {
+        if (Number(mtk) >= firstTurn && mInfo && Number(mInfo.race_id) > 0) {
+            claimedRaceIds.add(Number(mInfo.race_id));
+        }
+    }
 
-    const bestForTurn = (t) => {
+    const bestForTurn = (t, classicBannedRids) => {
         const tRow = byTurn.get(t);
         if (!tRow || !Array.isArray(tRow.races)) {
             return null;
         }
+        const isSummer = (t >= 37 && t <= 40) || (t >= 61 && t <= 64);
         const compat = tRow.races.filter((r) => {
-            if (Number(r.grade) > maxGrade) {
+            const g = Number(r.grade);
+            if (g > maxGrade) {
+                return false;
+            }
+            if (isSummer && g > 100) {
+                return false;
+            }
+            const rid = Number(r.race_id || 0);
+            if (g === 100 && rid > 0 && claimedRaceIds.has(rid)) {
+                return false;
+            }
+            if (g === 100 && t <= 48 && rid > 0 && classicBannedRids && classicBannedRids.has(rid)) {
                 return false;
             }
             const sc = raceAptGrades(r, apts);
@@ -1099,6 +1786,13 @@ function autoSelectParentRaces(maxGrade) {
         compat.sort((a, b) => {
             if (Number(a.grade) !== Number(b.grade)) {
                 return Number(a.grade) - Number(b.grade);
+            }
+            if (Number(a.grade) === 100) {
+                const aOnce = (g1TurnCounts.get(Number(a.race_id)) || 0) === 1 ? 1 : 0;
+                const bOnce = (g1TurnCounts.get(Number(b.race_id)) || 0) === 1 ? 1 : 0;
+                if (aOnce !== bOnce) {
+                    return bOnce - aOnce;
+                }
             }
             const sa = raceAptGrades(a, apts);
             const sb = raceAptGrades(b, apts);
@@ -1113,98 +1807,134 @@ function autoSelectParentRaces(maxGrade) {
         return compat[0];
     };
 
-    const weightForRace = (t, r) => {
+    const weightForRace = (r) => {
         const g = Number(r.grade || 400);
         const base = g === 100 ? 10000 : (g === 200 ? 2000 : 500);
         const sc = raceAptGrades(r, apts);
-        const isSummer = (t >= 37 && t <= 40) || (t >= 61 && t <= 64);
-        const summerPen = isSummer && g >= 300 ? 120 : 0;
         const fansBonus = Math.min(300, Math.floor(Number(r.fans_1st || 0) / 100));
-        return base + sc.min * 20 + sc.sum * 5 + fansBonus - summerPen;
+        return base + sc.min * 20 + sc.sum * 5 + fansBonus;
     };
 
     const NEG = -1e12;
     const streak = raced.has(firstTurn - 1) ? (raced.has(firstTurn - 2) ? 2 : 1) : 0;
-    let dp = [NEG, NEG, NEG];
-    dp[streak] = 0;
-    const trace = new Map();
-    const cands = new Map();
 
-    for (let t = firstTurn; t <= 72; t += 1) {
-        const isMand = Boolean(mandatoryTurns[String(t)]) || raced.has(t);
-        const cand = isMand ? null : bestForTurn(t);
-        cands.set(t, cand);
-        const ndp = [NEG, NEG, NEG];
-        const step = [null, null, null];
-        if (isMand) {
-            for (const prevS of [0, 1]) {
-                if (dp[prevS] > NEG / 2) {
-                    const ns = prevS + 1;
-                    if (dp[prevS] > ndp[ns]) {
-                        ndp[ns] = dp[prevS];
-                        step[ns] = { prev: prevS, take: false };
+    const runPass = (classicBannedRids) => {
+        let dp = [NEG, NEG, NEG];
+        dp[streak] = 0;
+        const trace = new Map();
+        const cands = new Map();
+
+        for (let t = firstTurn; t <= 72; t += 1) {
+            const isMand = Boolean(mandatoryTurns[String(t)]) || raced.has(t);
+            const cand = isMand ? null : bestForTurn(t, classicBannedRids);
+            cands.set(t, cand);
+            const ndp = [NEG, NEG, NEG];
+            const step = [null, null, null];
+            if (isMand) {
+                for (const prevS of [0, 1, 2]) {
+                    if (dp[prevS] > NEG / 2) {
+                        const ns = Math.min(2, prevS + 1);
+                        if (dp[prevS] > ndp[ns]) {
+                            ndp[ns] = dp[prevS];
+                            step[ns] = { prev: prevS, take: false };
+                        }
                     }
                 }
-            }
-            if (Math.max(ndp[0], ndp[1], ndp[2]) <= NEG / 2) {
-                let bestPrev = 0;
+            } else {
+                let bestSkip = 0;
                 for (const s of [1, 2]) {
-                    if (dp[s] > dp[bestPrev]) bestPrev = s;
+                    if (dp[s] > dp[bestSkip]) bestSkip = s;
                 }
-                ndp[2] = dp[bestPrev];
-                step[2] = { prev: bestPrev, take: false };
-            }
-        } else {
-            let bestSkip = 0;
-            for (const s of [1, 2]) {
-                if (dp[s] > dp[bestSkip]) bestSkip = s;
-            }
-            ndp[0] = dp[bestSkip];
-            step[0] = { prev: bestSkip, take: false };
-            if (cand) {
-                const w = weightForRace(t, cand);
-                for (const prevS of [0, 1]) {
-                    if (dp[prevS] > NEG / 2) {
-                        const ns = prevS + 1;
-                        const val = dp[prevS] + w;
-                        if (val > ndp[ns]) {
-                            ndp[ns] = val;
-                            step[ns] = { prev: prevS, take: true };
+                ndp[0] = dp[bestSkip];
+                step[0] = { prev: bestSkip, take: false };
+                if (cand) {
+                    const w = weightForRace(cand);
+                    for (const prevS of [0, 1]) {
+                        if (dp[prevS] > NEG / 2) {
+                            const ns = prevS + 1;
+                            const val = dp[prevS] + w;
+                            if (val > ndp[ns]) {
+                                ndp[ns] = val;
+                                step[ns] = { prev: prevS, take: true };
+                            }
                         }
                     }
                 }
             }
+            dp = ndp;
+            trace.set(t, step);
         }
-        dp = ndp;
-        trace.set(t, step);
-    }
 
-    let bestEnd = 0;
-    for (const s of [1, 2]) {
-        if (dp[s] > dp[bestEnd]) bestEnd = s;
-    }
-    const nextSched = {};
-    let curS = bestEnd;
-    for (let t = 72; t >= firstTurn; t -= 1) {
-        const info = trace.get(t)[curS];
-        if (!info) {
-            break;
+        let bestEnd = 0;
+        for (const s of [1, 2]) {
+            if (dp[s] > dp[bestEnd]) bestEnd = s;
         }
-        if (info.take) {
-            const c = cands.get(t);
-            if (c) {
-                nextSched[String(t)] = Number(c.program_id);
+        const picked = {};
+        const races = {};
+        let curS = bestEnd;
+        for (let t = 72; t >= firstTurn; t -= 1) {
+            const info = trace.get(t)[curS];
+            if (!info) {
+                break;
+            }
+            if (info.take) {
+                const c = cands.get(t);
+                if (c) {
+                    picked[String(t)] = Number(c.program_id);
+                    races[String(t)] = c;
+                }
+            }
+            curS = info.prev;
+        }
+        return { picked, races };
+    };
+
+    const classicBannedRids = new Set();
+    let pickedFuture = {};
+    for (let pass = 0; pass < 4; pass += 1) {
+        const res = runPass(classicBannedRids);
+        pickedFuture = res.picked;
+        const classicG1s = new Set();
+        const seniorG1s = new Set();
+        for (const [tk, race] of Object.entries(res.races)) {
+            if (Number(race.grade) !== 100) continue;
+            const rid = Number(race.race_id || 0);
+            if (rid <= 0) continue;
+            if (Number(tk) <= 48) classicG1s.add(rid);
+            else seniorG1s.add(rid);
+        }
+        let addedDup = false;
+        for (const rid of classicG1s) {
+            if (seniorG1s.has(rid) && !classicBannedRids.has(rid)) {
+                classicBannedRids.add(rid);
+                addedDup = true;
             }
         }
-        curS = info.prev;
+        if (!addedDup) break;
     }
-    const count = Object.keys(nextSched).length;
-    state.parentAutoNote = count === 0 ? "No matching races for current aptitudes" : "";
-    saveParentConfig({ race_schedule: nextSched, schedule_preset: count ? "custom" : "none" });
+
+    const futureCount = Object.keys(pickedFuture).length;
+    if (futureCount === 0) {
+        state.parentAutoNote = "No matching races";
+        renderParentPanel(state.session);
+        return;
+    }
+    const existingSched = (getParentConfig(session).race_schedule) || {};
+    const nextSched = {};
+    for (const [k, v] of Object.entries(existingSched)) {
+        if (careerActive && Number(k) < firstTurn && histByTurn.has(Number(k))) {
+            nextSched[k] = v;
+        }
+    }
+    for (const [k, v] of Object.entries(pickedFuture)) {
+        nextSched[k] = v;
+    }
+    state.parentAutoNote = `Filled ${futureCount} race${futureCount === 1 ? "" : "s"}`;
+    saveParentConfig({ race_schedule: nextSched, schedule_preset: Object.keys(nextSched).length ? "custom" : "none" });
 }
 
-function summarizeParentConfig(cfg) {
-    const nSched = Object.keys(cfg.race_schedule || {}).length;
+function summarizeParentConfig(cfg, session) {
+    const nSched = session ? countActiveParentOptionalRaces(session) : Object.keys(cfg.race_schedule || {}).length;
     const nSkills = (cfg.target_skills || []).length;
     const nLocks = Object.keys(cfg.event_locks || {}).length;
     const base = nSched === 0 ? "" : `${nSched} race${nSched === 1 ? "" : "s"}`;
@@ -1215,26 +1945,57 @@ function summarizeParentConfig(cfg) {
     return [base, `${totalEv} lock${totalEv === 1 ? "" : "s"}`].filter(Boolean).join(" · ");
 }
 
+function cloneParentConfig(cfg) {
+    const src = cfg || defaultParentConfig();
+    const sortedLocks = {};
+    const rawLocks = src.event_locks || {};
+    for (const k of Object.keys(rawLocks).sort()) {
+        sortedLocks[k] = rawLocks[k];
+    }
+    return {
+        ...src,
+        filter_masks: Array.isArray(src.filter_masks) ? [...src.filter_masks] : [...PARENT_FULL_MASKS],
+        race_schedule: { ...(src.race_schedule || {}) },
+        skill_whitelist: Array.isArray(src.skill_whitelist) ? [...src.skill_whitelist] : [],
+        target_skills: Array.isArray(src.target_skills) ? [...src.target_skills] : [],
+        event_locks: sortedLocks,
+    };
+}
+
 async function saveParentConfig(patch) {
+    if (state.careerStarting || (state.session && state.session.runner && state.session.runner.running === true)) {
+        return;
+    }
     const prev = getParentConfig(state.session);
+    if (!state.parentConfirmedConfig) {
+        state.parentConfirmedConfig = cloneParentConfig(prev);
+    }
+    const rawLocks = patch.event_locks ? { ...patch.event_locks } : { ...(prev.event_locks || {}) };
+    const sortedLocks = {};
+    for (const k of Object.keys(rawLocks).sort()) {
+        sortedLocks[k] = rawLocks[k];
+    }
     const next = {
         ...prev,
         ...patch,
         filter_masks: patch.filter_masks ? [...patch.filter_masks] : [...prev.filter_masks],
         race_schedule: patch.race_schedule ? { ...patch.race_schedule } : { ...prev.race_schedule },
+        skill_whitelist: patch.skill_whitelist ? [...patch.skill_whitelist] : [...(prev.skill_whitelist || [])],
         target_skills: patch.target_skills ? [...patch.target_skills] : [...(prev.target_skills || [])],
-        event_locks: patch.event_locks ? { ...patch.event_locks } : { ...(prev.event_locks || {}) },
+        event_locks: sortedLocks,
     };
     next.schedule_preset = Object.keys(next.race_schedule || {}).length ? "custom" : "none";
     next.filter_preset = next.filter_masks.every((m, idx) => Number(m) === PARENT_FULL_MASKS[idx]) ? "all" : "custom";
     state.parentSaveError = "";
     state.parentConfig = next;
+    state.parentCalRenderSig = "";
     state.parentEvRenderSig = "";
     if (state.session) {
         state.session.parent_config = next;
     }
     renderParentPanel(state.session);
     renderRunner((state.session || {}).runner);
+    updatePlannerShortcut();
     const seq = ++state.parentSeq;
     state.parentPendingSaves += 1;
     try {
@@ -1244,23 +2005,36 @@ async function saveParentConfig(patch) {
         }
         state.parentSaveError = "";
         if (res && res.parent_config) {
-            state.parentConfig = res.parent_config;
+            const confirmed = cloneParentConfig(getParentConfig({ parent_config: res.parent_config }));
+            state.parentConfig = confirmed;
+            state.parentConfirmedConfig = cloneParentConfig(confirmed);
             if (state.session) {
-                state.session.parent_config = res.parent_config;
+                state.session.parent_config = confirmed;
             }
+            state.parentCalRenderSig = "";
             renderParentPanel(state.session);
             renderRunner((state.session || {}).runner);
+            updatePlannerShortcut();
+        } else {
+            state.parentConfirmedConfig = cloneParentConfig(next);
         }
     } catch (error) {
         if (seq === state.parentSeq) {
-            state.parentConfig = prev;
+            const rollback = cloneParentConfig(state.parentConfirmedConfig || prev);
+            state.parentConfig = rollback;
             if (state.session) {
-                state.session.parent_config = prev;
+                state.session.parent_config = rollback;
             }
             state.parentSaveError = `Save failed: ${error.message}`;
+            state.parentCalRenderSig = "";
             state.parentEvRenderSig = "";
             renderParentPanel(state.session);
             renderRunner((state.session || {}).runner);
+            updatePlannerShortcut();
+            const warn = $("parent-brain-warning");
+            if (warn && warn.style.display !== "none" && warn.getBoundingClientRect().bottom < 64) {
+                warn.scrollIntoView({ behavior: scrollBehaviorMode(), block: "nearest" });
+            }
         }
     } finally {
         state.parentPendingSaves = Math.max(0, state.parentPendingSaves - 1);
@@ -1268,13 +2042,15 @@ async function saveParentConfig(patch) {
 }
 
 function setParentModalBackgroundInert(active) {
-    const lock = Boolean(active);
+    const lock = Boolean(active || state.parentModalTurn);
     const topbar = document.querySelector(".topbar");
+    const keybar = $("keybar-editor") || $("key-popover");
     const cover = document.querySelector("#dashboard-view > .book-cover");
     const parentPanel = $("parent-panel");
     const cmPanel = $("cm-panel");
     const utilPanel = $("utilities-panel");
     if (topbar) topbar.inert = lock;
+    if (keybar) keybar.inert = lock;
     if (lock) {
         if (cover) cover.inert = true;
         if (parentPanel) parentPanel.inert = true;
@@ -1289,27 +2065,69 @@ function setParentModalBackgroundInert(active) {
 }
 
 function focusParentCalendarTurn(turn) {
-    if (!turn) return;
-    const target = document.querySelector(`#parent-calendar-grid [data-turn="${turn}"]`);
-    if (target) target.focus({ preventScroll: true });
+    const grid = $("parent-calendar-grid");
+    if (grid && turn) {
+        const exact = grid.querySelector(`[data-turn="${turn}"]:not(:disabled)`);
+        if (exact) {
+            exact.focus({ preventScroll: true });
+            return;
+        }
+        const cards = Array.from(grid.querySelectorAll("[data-turn]:not(:disabled)"));
+        if (cards.length) {
+            const tNum = Number(turn);
+            let nextCard = cards.find((c) => Number(c.dataset.turn) > tNum);
+            if (!nextCard) {
+                nextCard = cards[cards.length - 1];
+            }
+            if (nextCard) {
+                nextCard.focus({ preventScroll: true });
+                return;
+            }
+        }
+    }
+    const activeTab = document.querySelector('#parent-year-tabs [aria-selected="true"]');
+    if (activeTab) {
+        activeTab.focus({ preventScroll: true });
+    }
 }
 
 function openParentTurnModal(turn) {
-    state.parentModalTurn = Number(turn);
+    const tNum = Number(turn);
+    const catalog = state.parentCatalog || (state.session && state.session.parent_catalog) || {};
+    const byTurn = buildParentTurnMap(catalog);
+    if (!tNum || !byTurn.get(tNum)) {
+        return;
+    }
+    if (state.keyEditorOpen) closeKeyPopover(false);
+    closeUtilitiesPicker();
+    state.parentModalTurn = tNum;
     state.parentModalGrade = 0;
     state.parentModalSig = "";
-    renderParentTurnModal(state.session);
+    renderParentTurnModal(state.session, { initialOpen: true });
     const modal = $("parent-turn-modal");
     if (modal && !modal.hidden) {
         setParentModalBackgroundInert(true);
-        const closeBtn = $("parent-modal-close-btn");
-        if (closeBtn) closeBtn.focus({ preventScroll: true });
+        const listHost = $("parent-modal-list");
+        const selectedCard = listHost ? listHost.querySelector(".parent-pick-card.is-selected") : null;
+        if (selectedCard && typeof selectedCard.scrollIntoView === "function") {
+            selectedCard.scrollIntoView({ block: "nearest" });
+        }
+        const focusTarget = (selectedCard && !selectedCard.disabled)
+            ? selectedCard
+            : (listHost ? listHost.querySelector(".parent-pick-card:not(:disabled)") : null);
+        if (focusTarget) {
+            focusTarget.focus({ preventScroll: true });
+        } else {
+            const closeBtn = $("parent-modal-close-btn");
+            if (closeBtn) closeBtn.focus({ preventScroll: true });
+        }
     }
 }
 
 function closeParentTurnModal(restoreFocus) {
     const turn = state.parentModalTurn;
     const shouldFocus = restoreFocus !== false;
+    disarmInlineConfirm($("parent-modal-clear-btn"));
     state.parentModalTurn = null;
     state.parentModalSig = "";
     const modal = $("parent-turn-modal");
@@ -1321,7 +2139,26 @@ function closeParentTurnModal(restoreFocus) {
     return turn;
 }
 
-function renderParentTurnModal(session) {
+function buildParentCheckSvg() {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("class", "parent-pick-check");
+    svg.setAttribute("width", "12");
+    svg.setAttribute("height", "12");
+    svg.setAttribute("viewBox", "0 0 12 12");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", "M2 6.4L4.7 9L10 3.2");
+    path.setAttribute("stroke", "currentColor");
+    path.setAttribute("stroke-width", "1.8");
+    path.setAttribute("stroke-linecap", "round");
+    path.setAttribute("stroke-linejoin", "round");
+    svg.append(path);
+    return svg;
+}
+
+function renderParentTurnModal(session, opts) {
     const backdrop = $("parent-turn-modal");
     if (!backdrop) {
         return;
@@ -1331,24 +2168,89 @@ function renderParentTurnModal(session) {
         backdrop.hidden = true;
         return;
     }
-    const catalog = state.parentCatalog || (session && session.parent_catalog) || {};
+    const options = opts || {};
+    const activeSession = session || state.session;
+    const catalog = state.parentCatalog || (activeSession && activeSession.parent_catalog) || {};
     const byTurn = buildParentTurnMap(catalog);
     const tRow = byTurn.get(Number(turn));
     if (!tRow) {
+        state.parentModalTurn = null;
+        state.parentModalSig = "";
         backdrop.hidden = true;
         setParentModalBackgroundInert(false);
         return;
     }
     backdrop.hidden = false;
 
-    const cfg = getParentConfig(session);
+    const cfg = getParentConfig(activeSession);
     const sched = cfg.race_schedule || {};
     const tKey = String(turn);
-    const schedPid = Number(sched[tKey] || 0);
-    const apts = getEffectiveParentAptitudes(session);
+    const apts = getEffectiveParentAptitudes(activeSession);
     const minApt = Number(state.parentMinApt || 7);
     const bannerSet = new Set(Array.isArray(catalog.banner_race_ids) ? catalog.banner_race_ids : []);
-    const running = Boolean(session && session.runner && session.runner.running === true);
+    const isLocked = Boolean((activeSession && activeSession.runner && activeSession.runner.running === true) || state.careerStarting);
+    const career = activeCareerInfo(activeSession);
+    const careerActive = Boolean(career && career.active === true);
+    const curTurn = getParentCurrentTurn(activeSession);
+    const isPast = Boolean(careerActive && Number(turn) < curTurn);
+    const readOnly = Boolean(isLocked || isPast);
+    const raceHistory = career ? getParentRaceHistoryByProgram(activeSession) : new Map();
+    const mandatoryTurns = getParentMandatoryTurns(activeSession, catalog);
+    const lookup = buildParentRaceLookup(catalog);
+    const g1TurnCounts = buildParentG1TurnCounts(catalog);
+    let pastHist = null;
+    if (isPast) {
+        for (const row of raceHistory.values()) {
+            if (Number(row.turn) === Number(turn)) {
+                pastHist = row;
+                break;
+            }
+        }
+    }
+    const schedPid = isPast ? Number((pastHist && pastHist.program_id) || 0) : Number(sched[tKey] || 0);
+    const wonRaceIds = new Set();
+    if (careerActive) {
+        for (const row of raceHistory.values()) {
+            if (Number(row.result_rank) === 1 && Number(row.turn) !== Number(turn)) {
+                const info = lookup.get(`${Number(row.turn)}:${Number(row.program_id)}`);
+                if (info && Number(info.race_id) > 0) {
+                    wonRaceIds.add(Number(info.race_id));
+                }
+            }
+        }
+    }
+    const plannedRaceIds = new Set();
+    for (const [tk, pidVal] of Object.entries(sched)) {
+        const otherTurn = Number(tk);
+        if (otherTurn === Number(turn) || mandatoryTurns[tk]) continue;
+        if (careerActive && otherTurn < curTurn) continue;
+        const info = lookup.get(`${otherTurn}:${Number(pidVal)}`);
+        if (info && Number(info.race_id) > 0) {
+            plannedRaceIds.add(Number(info.race_id));
+        }
+    }
+    for (const [mtk, mInfo] of Object.entries(mandatoryTurns)) {
+        const otherTurn = Number(mtk);
+        if (otherTurn === Number(turn)) continue;
+        if (careerActive && otherTurn < curTurn) continue;
+        if (mInfo && Number(mInfo.race_id) > 0) {
+            plannedRaceIds.add(Number(mInfo.race_id));
+        }
+    }
+    const rStats = activeSession && activeSession.runner && activeSession.runner.running === true && activeSession.runner.stats
+        ? activeSession.runner.stats
+        : null;
+    let liveFans = null;
+    if (rStats && rStats.fans != null) {
+        liveFans = Number(rStats.fans);
+    } else if (career && career.stats && career.stats.fans != null) {
+        liveFans = Number(career.stats.fans);
+    } else if (career && career.fans != null) {
+        liveFans = Number(career.fans);
+    }
+    if (liveFans !== null && !Number.isFinite(liveFans)) {
+        liveFans = null;
+    }
     const rawSearch = String(state.parentCalSearch || "").trim();
     const q = rawSearch.toLowerCase();
     const allTurnRaces = Array.isArray(tRow.races) ? tRow.races : [];
@@ -1363,7 +2265,39 @@ function renderParentTurnModal(session) {
     }
     const runTag = $("parent-modal-run-tag");
     if (runTag) {
-        runTag.hidden = !running;
+        runTag.hidden = !isLocked;
+        runTag.textContent = "Locked · running";
+    }
+    const metaTag = $("parent-modal-meta-tag");
+    if (metaTag) {
+        let metaText = "";
+        if (isPast) {
+            metaText = pastHist && Number(pastHist.result_rank) === 1 ? "Past · Won" : "Past turn";
+        } else {
+            const occ = new Set(careerActive ? [...raceHistory.values()].map((r) => Number(r.turn)) : []);
+            const optSet = new Set();
+            for (const tk of Object.keys(sched)) {
+                const tn = Number(tk);
+                if (tn >= curTurn && !mandatoryTurns[tk]) {
+                    occ.add(tn);
+                    optSet.add(tn);
+                }
+            }
+            for (const mtk of Object.keys(mandatoryTurns)) {
+                const mn = Number(mtk);
+                if (mn >= curTurn) occ.add(mn);
+            }
+            const tN = Number(turn);
+            const formsStreak = (occ.has(tN - 2) && occ.has(tN - 1)) ||
+                (occ.has(tN - 1) && optSet.has(tN + 1)) ||
+                (occ.has(tN + 1) && optSet.has(tN + 2));
+            if (formsStreak) {
+                metaText = "3+ streak";
+            }
+        }
+        metaTag.hidden = !metaText;
+        metaTag.textContent = metaText;
+        metaTag.classList.toggle("is-warn", metaText === "3+ streak");
     }
     const searchNote = $("parent-modal-search-note");
     if (searchNote) {
@@ -1372,8 +2306,11 @@ function renderParentTurnModal(session) {
     }
     const clearBtn = $("parent-modal-clear-btn");
     if (clearBtn) {
-        clearBtn.hidden = schedPid <= 0;
-        clearBtn.disabled = running;
+        clearBtn.hidden = readOnly || schedPid <= 0;
+        clearBtn.disabled = readOnly;
+        if (clearBtn.hidden || clearBtn.disabled) {
+            disarmInlineConfirm(clearBtn);
+        }
     }
 
     const gradeBuckets = { 0: allTurnRaces.length, 100: 0, 200: 0, 300: 0, 400: 0 };
@@ -1407,6 +2344,23 @@ function renderParentTurnModal(session) {
                 });
                 gradeHost.append(btn);
             }
+            if (gradeHost.dataset.navBound !== "1") {
+                gradeHost.dataset.navBound = "1";
+                gradeHost.addEventListener("keydown", (event) => {
+                    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+                    const btns = Array.from(gradeHost.querySelectorAll("button:not(:disabled)"));
+                    const cur = btns.indexOf(document.activeElement);
+                    if (cur === -1 || btns.length < 2) return;
+                    event.preventDefault();
+                    let idx = cur;
+                    if (event.key === "ArrowRight") idx = (cur + 1) % btns.length;
+                    else if (event.key === "ArrowLeft") idx = (cur - 1 + btns.length) % btns.length;
+                    else if (event.key === "Home") idx = 0;
+                    else if (event.key === "End") idx = btns.length - 1;
+                    btns[idx].focus();
+                    btns[idx].click();
+                });
+            }
         }
         Array.from(gradeHost.children).forEach((btn, idx) => {
             const gi = gradeItems[idx];
@@ -1416,6 +2370,7 @@ function renderParentTurnModal(session) {
             btn.disabled = empty;
             btn.classList.toggle("is-selected", active);
             btn.setAttribute("aria-pressed", String(active));
+            btn.title = empty ? `No ${gi.label} races this turn` : "";
         });
     }
 
@@ -1469,9 +2424,25 @@ function renderParentTurnModal(session) {
         if (Number(a.grade) !== Number(b.grade)) {
             return Number(a.grade) - Number(b.grade);
         }
+        if (Number(a.grade) === 100) {
+            const aRid = Number(a.race_id || 0);
+            const bRid = Number(b.race_id || 0);
+            const aUnclaimed = (!wonRaceIds.has(aRid) && !plannedRaceIds.has(aRid)) ? 1 : 0;
+            const bUnclaimed = (!wonRaceIds.has(bRid) && !plannedRaceIds.has(bRid)) ? 1 : 0;
+            if (aUnclaimed !== bUnclaimed) {
+                return bUnclaimed - aUnclaimed;
+            }
+            const aOnce = (g1TurnCounts.get(aRid) || 0) === 1 ? 1 : 0;
+            const bOnce = (g1TurnCounts.get(bRid) || 0) === 1 ? 1 : 0;
+            if (aOnce !== bOnce) {
+                return bOnce - aOnce;
+            }
+        }
         return Number(b.fans_1st || 0) - Number(a.fans_1st || 0);
     });
 
+    const filterSig = `${turn}|${state.parentModalGrade}|${state.parentModalCompatOnly ? 1 : 0}`;
+    const filterChanged = options.initialOpen || listHost.dataset.filterSig !== filterSig;
     const modalSig = JSON.stringify([
         turn,
         schedPid,
@@ -1479,23 +2450,51 @@ function renderParentTurnModal(session) {
         state.parentModalCompatOnly,
         q,
         minApt,
-        running,
+        readOnly,
         apts.ground,
         apts.distance,
+        Number(turn) === curTurn ? liveFans : null,
+        raceHistory.size,
+        sched,
+        Object.keys(mandatoryTurns),
         races.map((r) => r.program_id),
     ]);
     if (modalSig === state.parentModalSig) {
         return;
     }
     state.parentModalSig = modalSig;
+    listHost.dataset.filterSig = filterSig;
 
-    const prevScroll = listHost.scrollTop;
+    const prevScroll = filterChanged ? 0 : listHost.scrollTop;
+    const activeEl = document.activeElement;
+    const prevFocusedPid = activeEl && listHost.contains(activeEl) && activeEl.dataset && activeEl.dataset.pid
+        ? String(activeEl.dataset.pid)
+        : null;
+    const wasInList = Boolean(activeEl && listHost.contains(activeEl));
     listHost.innerHTML = "";
 
     const schedRace = schedPid > 0 ? allTurnRaces.find((r) => Number(r.program_id) === schedPid) : null;
     const schedHiddenByFilter = Boolean(schedRace && !races.some((r) => Number(r.program_id) === schedPid));
     if (schedHiddenByFilter) {
-        listHost.append(make("div", "parent-modal-hidden-note", `Scheduled: ${sanitizeText(schedRace.name)} (hidden by filter)`));
+        const noteRow = make("div", "parent-modal-hidden-note");
+        noteRow.append(make("span", "", `Scheduled: ${sanitizeText(schedRace.name)} (hidden by filter)`));
+        const showBtn = make("button", "text-btn", "Show");
+        showBtn.type = "button";
+        showBtn.addEventListener("click", () => {
+            const gMatch = state.parentModalGrade === 0 ||
+                (state.parentModalGrade === 400 ? Number(schedRace.grade) >= 400 : Number(schedRace.grade) === state.parentModalGrade);
+            const cMatch = !state.parentModalCompatOnly || raceAptGrades(schedRace, apts).min >= minApt;
+            if (!gMatch) state.parentModalGrade = 0;
+            if (!cMatch) state.parentModalCompatOnly = false;
+            state.parentModalSig = "";
+            renderParentTurnModal(state.session);
+            const shownCard = listHost.querySelector(`[data-pid="${schedPid}"]`);
+            if (shownCard && !shownCard.disabled) {
+                shownCard.focus({ preventScroll: true });
+            }
+        });
+        noteRow.append(showBtn);
+        listHost.append(noteRow);
     }
 
     if (races.length === 0) {
@@ -1505,19 +2504,34 @@ function renderParentTurnModal(session) {
             const resetFiltersBtn = make("button", "text-btn", "Reset filters");
             resetFiltersBtn.type = "button";
             resetFiltersBtn.addEventListener("click", () => {
-                state.parentModalGrade = 0;
-                state.parentModalCompatOnly = false;
+                if (state.parentModalGrade !== 0) {
+                    const anyCompat = !state.parentModalCompatOnly || allTurnRaces.some((r) => raceAptGrades(r, apts).min >= minApt);
+                    state.parentModalGrade = 0;
+                    if (!anyCompat) {
+                        state.parentModalCompatOnly = false;
+                    }
+                } else {
+                    state.parentModalCompatOnly = false;
+                }
                 state.parentModalSig = "";
                 renderParentTurnModal(state.session);
+                const firstCard = listHost.querySelector(".parent-pick-card:not(:disabled)") || $("parent-modal-close-btn");
+                if (firstCard) firstCard.focus({ preventScroll: true });
             });
             emptyBox.append(" ", resetFiltersBtn);
         }
         listHost.append(emptyBox);
+        listHost.scrollTop = 0;
+        if (wasInList) {
+            const fallback = listHost.querySelector("button") || $("parent-modal-close-btn");
+            if (fallback) fallback.focus({ preventScroll: true });
+        }
         return;
     }
 
-    const colHead = make("div", "parent-modal-col-head", "Surf / Dist");
+    const colHead = make("div", "parent-modal-col-head");
     colHead.setAttribute("aria-hidden", "true");
+    colHead.append(make("span", "", "Surf"), make("span", "", "Dist"));
     listHost.append(colHead);
 
     for (const r of races) {
@@ -1531,7 +2545,8 @@ function renderParentTurnModal(session) {
 
         const card = make("button", `parent-pick-card${selected ? " is-selected" : ""}${incompat ? " is-incompat" : ""}${qHit ? " is-search-hit" : ""}`);
         card.type = "button";
-        card.disabled = running;
+        card.dataset.pid = String(pid);
+        card.disabled = readOnly;
         card.setAttribute("aria-pressed", String(selected));
 
         const thumb = make("div", "parent-pick-thumb");
@@ -1542,6 +2557,7 @@ function renderParentTurnModal(session) {
             img.width = 220;
             img.height = 110;
             img.decoding = "async";
+            attachBannerFallback(img, raceName);
             thumb.append(img);
         } else {
             thumb.append(make("span", "parent-banner-fallback", raceName));
@@ -1552,64 +2568,228 @@ function renderParentTurnModal(session) {
         const top = make("div", "parent-pick-top");
         top.append(buildParentGradeBadge(r.grade, r.grade_label));
         top.append(make("span", "parent-pick-name", raceName));
+        if (selected) {
+            top.append(buildParentCheckSvg());
+        }
         body.append(top);
 
         const surfTxt = Number(r.ground) === 2 ? "Dirt" : "Turf";
-        const meta = make("div", "parent-pick-meta", `${surfTxt} ${r.distance}m · ${normalizeTrackLabel(r.track)} · +${Number(r.fans_1st || 0).toLocaleString()} fans`);
+        const meta = make("div", "parent-pick-meta");
+        meta.append(document.createTextNode(`${surfTxt} ${r.distance}m · ${normalizeTrackLabel(r.track)} · +${Number(r.fans_1st || 0).toLocaleString()}\u00a0fans`));
+        const needFans = Number(r.need_fans || 0);
+        if (needFans > 0) {
+            meta.append(document.createTextNode(" · "));
+            const reqTxt = `Req\u00a0${formatCompactFans(needFans)}`;
+            if (careerActive && Number(turn) === curTurn && liveFans !== null && liveFans < needFans) {
+                meta.append(make("span", "is-warn", reqTxt));
+            } else {
+                meta.append(document.createTextNode(reqTxt));
+            }
+        }
+        if (wonRaceIds.has(rid)) {
+            meta.append(document.createTextNode(" · Won"));
+        } else if (plannedRaceIds.has(rid)) {
+            meta.append(document.createTextNode(" · Planned"));
+        }
         body.append(meta);
         card.append(body);
 
         const gGrade = APT_GRADES[sc.gApt] || "?";
         const dGrade = APT_GRADES[sc.dApt] || "?";
         const aptBox = make("div", `parent-pick-apt${incompat ? " is-warn" : ""}`);
-        aptBox.title = `Surface ${gGrade} / Distance ${dGrade}`;
-        aptBox.append(
-            make("span", sc.gApt >= minApt ? "apt-ok" : "apt-bad", gGrade),
-            make("span", "apt-sep", " / "),
-            make("span", sc.dApt >= minApt ? "apt-ok" : "apt-bad", dGrade)
-        );
+        aptBox.title = `Surface ${gGrade}, Distance ${dGrade}`;
+        const srApt = make("span", "sr-only", `Surface ${gGrade}, Distance ${dGrade}`);
+        const gSpan = make("span", sc.gApt >= minApt ? "apt-ok" : "apt-bad", gGrade);
+        gSpan.setAttribute("aria-hidden", "true");
+        const dSpan = make("span", sc.dApt >= minApt ? "apt-ok" : "apt-bad", dGrade);
+        dSpan.setAttribute("aria-hidden", "true");
+        aptBox.append(srApt, gSpan, dSpan);
         card.append(aptBox);
 
         card.addEventListener("click", () => {
-            if (running) {
+            const liveLocked = Boolean((state.session && state.session.runner && state.session.runner.running === true) || state.careerStarting);
+            const livePast = Boolean(activeCareerInfo(state.session) && Number(turn) < getParentCurrentTurn(state.session));
+            if (liveLocked || livePast) {
                 return;
             }
-            const nextSched = { ...sched };
-            if (selected) {
-                delete nextSched[tKey];
-            } else {
-                nextSched[tKey] = pid;
+            const latestCfg = getParentConfig(state.session);
+            const latestSched = { ...(latestCfg.race_schedule || {}) };
+            if (Number(latestSched[tKey] || 0) === pid) {
+                closeParentTurnModal(true);
+                return;
             }
+            latestSched[tKey] = pid;
             state.parentAutoNote = "";
             closeParentTurnModal(false);
-            saveParentConfig({ race_schedule: nextSched });
+            saveParentConfig({ race_schedule: latestSched });
             focusParentCalendarTurn(turn);
         });
         listHost.append(card);
     }
     listHost.scrollTop = prevScroll;
+    if (prevFocusedPid) {
+        const nextCard = listHost.querySelector(`button.parent-pick-card[data-pid="${prevFocusedPid}"]:not(:disabled)`);
+        if (nextCard) {
+            nextCard.focus({ preventScroll: true });
+        } else {
+            const fallback = listHost.querySelector("button.parent-pick-card:not(:disabled)") || $("parent-modal-close-btn");
+            if (fallback) fallback.focus({ preventScroll: true });
+        }
+    }
+}
+
+function normalizeSkillSearch(raw) {
+    return String(raw || "")
+        .toLowerCase()
+        .replace(/[,'"\-]/g, "")
+        .replace(/[○◎]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+function computeParentTraineeFitInfo(session, cfg) {
+    const apts = getEffectiveParentAptitudes(session);
+    if (!apts || apts.source === "manual") {
+        return { available: false, mask: 0, label: "" };
+    }
+    const minApt = Number(state.parentMinApt || 7);
+    let mask = 0;
+    const gNames = [];
+    const dNames = [];
+    const sNames = [];
+    const gLabels = ["Turf", "Dirt"];
+    const dLabels = ["Sprint", "Mile", "Med", "Long"];
+    const sLabels = ["Front", "Pace", "Late", "End"];
+    for (let i = 0; i < 2; i += 1) {
+        if ((apts.ground[i] || 1) >= minApt) {
+            mask |= (1 << i);
+            gNames.push(gLabels[i]);
+        }
+    }
+    for (let i = 0; i < 4; i += 1) {
+        if ((apts.distance[i] || 1) >= minApt) {
+            mask |= (1 << (2 + i));
+            dNames.push(dLabels[i]);
+        }
+    }
+    const chosenStyle = Number((cfg && cfg.running_style) || 0);
+    if (chosenStyle >= 1 && chosenStyle <= 4) {
+        mask |= (1 << (5 + chosenStyle));
+        sNames.push(sLabels[chosenStyle - 1]);
+    } else if (apts.hasWire) {
+        for (let i = 0; i < 4; i += 1) {
+            if ((apts.style[i] || 1) >= minApt) {
+                mask |= (1 << (6 + i));
+                sNames.push(sLabels[i]);
+            }
+        }
+    }
+    if (!mask) {
+        return { available: false, mask: 0, label: "" };
+    }
+    const parts = [];
+    if (gNames.length) parts.push(gNames.join("/"));
+    if (dNames.length) parts.push(dNames.join("/"));
+    if (sNames.length) parts.push(sNames.join("/"));
+    return { available: true, mask, label: parts.join(" · ") };
+}
+
+function skillFitsMask(skill, fitMask) {
+    const sm = Number((skill && skill.fitMask) || 0);
+    if (!sm || !fitMask) return true;
+    if ((sm & 3) && (fitMask & 3) && !(sm & fitMask & 3)) return false;
+    if ((sm & 60) && (fitMask & 60) && !(sm & fitMask & 60)) return false;
+    if ((sm & 960) && (fitMask & 960) && !(sm & fitMask & 960)) return false;
+    return true;
+}
+
+function canonicalizeParentWhitelist(ids) {
+    const next = new Set(ids);
+    if (!state.parentShop || !state.parentShop.size) return [...next];
+    for (const id of [...next]) {
+        const sk = state.parentShop.get(id);
+        for (let prev = sk && state.parentShop.get(sk.lower); prev; prev = state.parentShop.get(prev.lower)) {
+            next.delete(prev.id);
+        }
+    }
+    return [...next];
+}
+
+function getMissingEventTargetSkills(cfg) {
+    if (!state.parentShop || !state.parentShop.size || !cfg) return [];
+    const targets = Array.isArray(cfg.target_skills) ? cfg.target_skills : [];
+    if (!targets.length) return [];
+    const selected = new Set(cfg.skill_whitelist || []);
+    const covered = new Set(selected);
+    for (const id of selected) {
+        const sk = state.parentShop.get(id);
+        for (let prev = sk && state.parentShop.get(sk.lower); prev; prev = state.parentShop.get(prev.lower)) {
+            covered.add(prev.id);
+        }
+    }
+    const missing = [];
+    const seen = new Set();
+    for (const rawId of targets) {
+        const id = Number(rawId);
+        if (!state.parentShop.has(id) || covered.has(id) || seen.has(id)) continue;
+        seen.add(id);
+        missing.push(id);
+    }
+    return missing;
+}
+
+function parentSkillEffectWords(effects, rarity) {
+    const words = [rarity === 2 ? "gold" : "white"];
+    const mask = Number(effects || 0);
+    if (mask & 1) words.push("speed");
+    if (mask & 2) words.push("accel acceleration");
+    if (mask & 4) words.push("recovery stamina heal");
+    if (mask & 8) words.push("debuff");
+    if (mask & 16) words.push("passive green");
+    if (!(mask & 31)) words.push("other");
+    return words.join(" ");
 }
 
 async function loadParentShop() {
     if (state.parentShopLoading || state.parentShop) return;
     state.parentShopLoading = true;
+    state.parentShopError = "";
     try {
         const res = await fetch("/data/parent_skills.json");
         if (!res.ok) throw new Error("Skill catalog unavailable");
         const data = await res.json();
         if (!Array.isArray(data) || !data.length) throw new Error("Empty skill catalog");
-        const skills = new Map(data.map(([id, rawName, rarity, icon, lower, effects]) => {
+        const skills = new Map(data.map(([id, rawName, rarity, icon, lower, effects, rawCond, rawFit]) => {
             const name = sanitizeText(rawName);
-            return [id, { id, name, rarity, icon, lower, effects, key: name.toLowerCase() }];
+            const key = name.toLowerCase();
+            const norm = normalizeSkillSearch(name);
+            const cond = sanitizeText(rawCond || "");
+            const condNorm = normalizeSkillSearch(cond || "universal any");
+            const metaWords = parentSkillEffectWords(effects, rarity);
+            const ownNorm = [norm, condNorm, metaWords].filter(Boolean).join(" ");
+            const fitMask = Number(rawFit || 0);
+            return [id, { id, name, rarity, icon, lower, effects, cond, condNorm, ownNorm, fitMask, key, norm, familyNorm: ownNorm }];
         }));
         for (const skill of skills.values()) {
             const base = skills.get(skill.lower);
             if (base) base.upgrade = skill;
         }
+        for (const skill of skills.values()) {
+            const parts = [skill.ownNorm];
+            for (let prev = skills.get(skill.lower); prev; prev = skills.get(prev.lower)) {
+                parts.push(prev.norm, prev.condNorm);
+            }
+            for (let up = skill.upgrade; up; up = up.upgrade) {
+                parts.push(up.norm, up.condNorm);
+            }
+            skill.familyNorm = parts.filter(Boolean).join(" ");
+        }
         state.parentShop = skills;
+        state.parentShopError = "";
     } catch (error) {
         state.parentShop = new Map();
-        setStatus(error.message, "error", "shop_error");
+        state.parentShopError = sanitizeText((error && error.message) || "Skill catalog unavailable.");
+        setStatus(state.parentShopError, "error", "shop_error");
     } finally {
         state.parentShopLoading = false;
         if (state.parentFolio === "events") state.parentEvRenderSig = "";
@@ -1633,47 +2813,89 @@ function parentSkillRow(skill, picked, query, showIncludes) {
     row.dataset.skill = String(skill.id);
     const text = make("span");
     if (query) {
-        const at = skill.key.indexOf(query);
-        const end = at + query.length;
-        text.append(skill.name.slice(0, at), make("mark", "", skill.name.slice(at, end)), skill.name.slice(end));
+        const at = skill.key ? skill.key.indexOf(query) : -1;
+        if (at !== -1) {
+            const end = at + query.length;
+            text.append(skill.name.slice(0, at), make("mark", "", skill.name.slice(at, end)), skill.name.slice(end));
+        } else {
+            text.textContent = skill.name;
+        }
     } else {
         text.textContent = skill.name;
     }
     if (picked) row.setAttribute("aria-label", "Remove " + skill.name);
+    const subParts = [];
+    if (skill.cond) subParts.push(skill.cond);
     if (picked || query || showIncludes) {
         const required = [];
         for (let prev = state.parentShop && state.parentShop.get(skill.lower); prev; prev = state.parentShop.get(prev.lower)) {
             required.unshift(prev.name);
         }
-        if (required.length) text.append(make("small", "", "Includes " + required.join(", ")));
+        if (required.length) subParts.push("Includes " + required.join(", "));
+    }
+    if (subParts.length) {
+        text.append(make("small", "", subParts.join(" · ")));
     }
     if (skill.icon) row.append(parentSkillIcon(skill.icon));
     row.append(text);
     return row;
 }
 
-function parentCatalogRows(query) {
+function parentCatalogRows(query, fitInfo) {
     const rows = document.createDocumentFragment();
     const effect = state.parentEffect;
+    const useFits = Boolean(state.parentFitsOnly && fitInfo && fitInfo.available);
+    const normQ = normalizeSkillSearch(query);
+    const tokens = normQ ? normQ.split(" ").filter(Boolean) : [];
     const matches = (skill) =>
         (!state.parentRarity || skill.rarity === state.parentRarity) &&
-        (!effect || (effect === 32 ? !(skill.effects & 31) : skill.effects & effect));
+        (!effect || (effect === 32 ? !(skill.effects & 31) : skill.effects & effect)) &&
+        (!useFits || skillFitsMask(skill, fitInfo.mask));
+    const matchesQuery = (skill) => {
+        if (!tokens.length) return true;
+        return tokens.every((tok) => skill.familyNorm.includes(tok) || skill.key.includes(tok));
+    };
     const paired = !query && !state.parentRarity;
     const list = $("parent-shop-list");
     list.classList.toggle("has-families", paired);
+    let count = 0;
     if (!paired) {
-        const showInc = state.parentRarity === 2;
+        const showInc = state.parentRarity === 2 || state.parentRarity === 1;
+        const matched = [];
         for (const skill of state.parentShop.values()) {
-            if (matches(skill) && skill.key.includes(query)) rows.append(parentSkillRow(skill, false, query, showInc));
+            if (!matches(skill) || !matchesQuery(skill)) continue;
+            let rank = 4;
+            if (!tokens.length) {
+                rank = 0;
+            } else if (skill.norm === normQ) {
+                rank = 0;
+            } else if (skill.norm.startsWith(normQ)) {
+                rank = 1;
+            } else if (tokens.every((tok) => skill.norm.includes(tok))) {
+                rank = 2;
+            } else if (tokens.every((tok) => skill.ownNorm.includes(tok))) {
+                rank = 3;
+            }
+            matched.push({ skill, rank });
         }
+        if (tokens.length) {
+            matched.sort((a, b) => a.rank - b.rank || a.skill.key.localeCompare(b.skill.key));
+        }
+        matched.forEach(({ skill }, idx) => {
+            const rowEl = parentSkillRow(skill, false, query, showInc);
+            if (query && idx === 0) rowEl.classList.add("is-enter-target");
+            rows.append(rowEl);
+            count += 1;
+        });
     } else {
         for (const root of state.parentShop.values()) {
             if (root.lower) continue;
             const family = make("div", "parent-skill-family");
             for (let skill = root; skill; skill = skill.upgrade) {
                 if (!matches(skill)) continue;
+                count += 1;
                 if (skill.rarity === 1 && skill.lower && family.childElementCount) {
-                    const level = make("button", "parent-double", "◎");
+                    const level = make("button", "parent-double", "◎ +");
                     level.type = "button";
                     level.dataset.skill = String(skill.id);
                     level.title = skill.name;
@@ -1703,12 +2925,27 @@ function parentCatalogRows(query) {
             if (search) search.value = "";
             state.parentRarity = 0;
             state.parentEffect = 0;
-            renderParentShop(getParentConfig(state.session), Boolean(state.session?.runner?.running));
+            state.parentFitsOnly = false;
+            renderParentShop(getParentConfig(state.session), Boolean(state.session?.runner?.running || state.careerStarting));
+            if (search) search.focus({ preventScroll: true });
         });
         emptyWrap.append(" ", resetBtn);
         rows.append(emptyWrap);
     }
-    return rows;
+    return { frag: rows, count };
+}
+
+function flushParentExtraInput() {
+    const input = $("parent-extra");
+    if (!input || input.disabled) return;
+    const cfg = getParentConfig(state.session);
+    if (cfg.purchase_mode !== "whitelist") return;
+    const raw = input.valueAsNumber;
+    const extra = Number.isFinite(raw) ? Math.max(0, Math.min(99, Math.trunc(raw))) : cfg.extra_skills;
+    input.value = String(extra);
+    if (extra !== cfg.extra_skills) {
+        saveParentConfig({ extra_skills: extra });
+    }
 }
 
 function renderParentShop(cfg, running) {
@@ -1719,70 +2956,55 @@ function renderParentShop(cfg, running) {
     const input = $("parent-extra");
     if (document.activeElement !== input) input.value = String(cfg.extra_skills);
     input.disabled = running;
+    const extraHint = $("parent-extra-hint");
+    if (extraHint) {
+        extraHint.textContent = cfg.extra_skills > 0 ? "After whitelist" : "Whitelist only";
+    }
     for (const button of $("parent-extra-line").querySelectorAll("[data-step]")) {
         button.disabled = running || (button.dataset.step === "-1" ? cfg.extra_skills === 0 : cfg.extra_skills === 99);
     }
     const query = $("parent-shop-search").value.trim().toLowerCase();
     $("parent-search-reset").hidden = !$("parent-shop-search").value;
-    for (const button of $("parent-rarity").children) {
+    for (const button of $("parent-rarity").querySelectorAll("button[data-rarity]")) {
         button.setAttribute("aria-pressed", String(state.parentRarity === Number(button.dataset.rarity)));
     }
-    for (const button of $("parent-types").children) {
+    const fitInfo = computeParentTraineeFitInfo(state.session, cfg);
+    const fitsBtn = $("parent-shop-fits");
+    if (fitsBtn) {
+        fitsBtn.hidden = !fitInfo.available;
+        const fitsActive = Boolean(state.parentFitsOnly && fitInfo.available);
+        fitsBtn.setAttribute("aria-pressed", String(fitsActive));
+        fitsBtn.title = fitInfo.available ? ("Show skills fitting " + fitInfo.label) : "";
+    }
+    for (const button of $("parent-types").querySelectorAll("button[data-effect]")) {
         button.setAttribute("aria-pressed", String(state.parentEffect === Number(button.dataset.effect)));
     }
     $("parent-selected-count").textContent = selected.size;
-    $("parent-selected-label").textContent = selected.size ? selected.size + " selected" : "No skills selected";
+    const zeroBuyWarn = selected.size === 0 && cfg.extra_skills === 0;
+    const selLabel = $("parent-selected-label");
+    if (selLabel) {
+        selLabel.textContent = selected.size
+            ? (selected.size + " selected")
+            : (zeroBuyWarn ? "No skills (0 extra · bot buys none)" : "No skills selected");
+        selLabel.classList.toggle("is-warn", zeroBuyWarn);
+    }
+    const syncEvBtn = $("parent-sync-events-btn");
+    if (syncEvBtn) {
+        const missingEv = getMissingEventTargetSkills(cfg);
+        syncEvBtn.hidden = running || !missingEv.length;
+        if (missingEv.length) {
+            syncEvBtn.textContent = "+ " + missingEv.length + " from events";
+            syncEvBtn.title = "Add " + missingEv.length + " Event Choices target skill" + (missingEv.length === 1 ? "" : "s") + " to whitelist";
+        }
+    }
     const clearShopBtn = $("parent-shop-clear");
     clearShopBtn.hidden = !selected.size || running;
     if (clearShopBtn.hidden) disarmInlineConfirm(clearShopBtn);
     if (!selected.size) view.setAttribute("aria-expanded", "false");
     view.disabled = !selected.size;
-    if (!state.parentShop) {
-        list.replaceChildren(make("span", "empty", "Loading skills…"));
-        loadParentShop();
-        return;
-    }
-    if (!state.parentShop.size) {
-        const retry = make("button", "text-btn", "Reload skill list");
-        retry.type = "button";
-        retry.onclick = () => { state.parentShop = null; loadParentShop(); };
-        list.replaceChildren(retry);
-        return;
-    }
-    const reSig = state.parentRarity + ":" + state.parentEffect;
-    if (state.parentShopPrevFilter !== null && state.parentShopPrevFilter !== reSig) {
-        delete list.dataset.queryScroll;
-    }
-    state.parentShopPrevFilter = reSig;
-    const filter = JSON.stringify([query, state.parentRarity, state.parentEffect]);
-    if (list.dataset.filter !== filter) {
-        if (query && !list.dataset.queryScroll) list.dataset.queryScroll = String(list.scrollTop);
-        list.replaceChildren(parentCatalogRows(query));
-        list.scrollTop = query ? 0 : Number(list.dataset.queryScroll || 0);
-        if (!query) delete list.dataset.queryScroll;
-        list.dataset.filter = filter;
-        delete list.dataset.selection;
-    }
-    const coveredSet = new Set();
-    for (const id of selected) {
-        const sk = state.parentShop.get(id);
-        for (let prev = sk && state.parentShop.get(sk.lower); prev; prev = state.parentShop.get(prev.lower)) {
-            coveredSet.add(prev.id);
-        }
-    }
-    const selection = JSON.stringify([cfg.skill_whitelist, running]);
-    if (list.dataset.selection !== selection) {
-        for (const row of list.querySelectorAll("[data-skill]")) {
-            const id = Number(row.dataset.skill);
-            const isPicked = selected.has(id);
-            const pressed = String(isPicked);
-            if (row.getAttribute("aria-pressed") !== pressed) row.setAttribute("aria-pressed", pressed);
-            const covered = coveredSet.has(id) && !isPicked ? "true" : "false";
-            if (row.dataset.covered !== covered) row.dataset.covered = covered;
-            if (row.disabled !== running) row.disabled = running;
-        }
-        list.dataset.selection = selection;
-    }
+
+    const shopLoaded = Boolean(state.parentShop && state.parentShop.size > 0);
+    const selection = JSON.stringify([cfg.skill_whitelist, cfg.extra_skills, running, shopLoaded ? 1 : 0]);
     if (picks.dataset.selection !== selection) {
         const preview = $("parent-preview");
         const focused = picks.contains(document.activeElement) ? Array.from(picks.children).indexOf(document.activeElement) : -1;
@@ -1791,7 +3013,7 @@ function renderParentShop(cfg, running) {
         let previewCount = 0;
         const rows = document.createDocumentFragment();
         for (const id of selected) {
-            const skill = state.parentShop.get(id) || { id, name: "Skill " + id };
+            const skill = (state.parentShop && state.parentShop.get(id)) || { id, name: "Skill " + id };
             const row = parentSkillRow(skill, true, "", false);
             row.disabled = running;
             rows.append(row);
@@ -1800,7 +3022,15 @@ function renderParentShop(cfg, running) {
                 previewCount += 1;
             }
         }
-        if (!selected.size) rows.append(make("span", "empty", "No skills selected"));
+        if (selected.size > previewCount) {
+            preview.append(make("span", "parent-preview-more", "+" + (selected.size - previewCount)));
+        }
+        if (!selected.size) {
+            const emptyTxt = cfg.extra_skills === 0
+                ? "No skills selected (0 extra: bot buys none)"
+                : "No skills selected";
+            rows.append(make("span", "empty", emptyTxt));
+        }
         picks.replaceChildren(rows);
         picks.scrollTop = top;
         picks.dataset.selection = selection;
@@ -1808,11 +3038,95 @@ function renderParentShop(cfg, running) {
             const nextPicked = picks.children[Math.min(focused, selected.size - 1)];
             if (nextPicked && nextPicked.matches && nextPicked.matches("[data-skill]")) {
                 nextPicked.focus({ preventScroll: true });
-            } else if (!window.matchMedia || !window.matchMedia("(pointer: coarse)").matches) {
+            } else if (!isCoarsePointer()) {
                 const searchInput = $("parent-shop-search");
                 if (searchInput) searchInput.focus({ preventScroll: true });
             }
         }
+    }
+
+    const shopCountEl = $("parent-shop-count");
+    if (!state.parentShop) {
+        list.replaceChildren(make("span", "empty", "Loading skills..."));
+        if (shopCountEl) shopCountEl.textContent = "";
+        loadParentShop();
+        return;
+    }
+    if (!state.parentShop.size) {
+        const errWrap = make("div", "empty");
+        errWrap.append(make("span", "", state.parentShopError || "Skill catalog unavailable."));
+        const retry = make("button", "text-btn", "Reload skill list");
+        retry.type = "button";
+        retry.onclick = () => {
+            state.parentShop = null;
+            state.parentShopError = "";
+            loadParentShop();
+        };
+        errWrap.append(" ", retry);
+        list.replaceChildren(errWrap);
+        if (shopCountEl) shopCountEl.textContent = "";
+        return;
+    }
+    const fitsSig = state.parentFitsOnly && fitInfo.available ? String(fitInfo.mask) : "0";
+    const reSig = state.parentRarity + ":" + state.parentEffect + ":" + fitsSig;
+    if (state.parentShopPrevFilter !== null && state.parentShopPrevFilter !== reSig) {
+        delete list.dataset.queryScroll;
+    }
+    state.parentShopPrevFilter = reSig;
+    const filter = JSON.stringify([query, state.parentRarity, state.parentEffect, fitsSig]);
+    if (list.dataset.filter !== filter) {
+        if (query && !list.dataset.queryScroll) list.dataset.queryScroll = String(list.scrollTop);
+        const res = parentCatalogRows(query, fitInfo);
+        list.replaceChildren(res.frag);
+        list.scrollTop = query ? 0 : Number(list.dataset.queryScroll || 0);
+        if (!query) delete list.dataset.queryScroll;
+        list.dataset.filter = filter;
+        list.dataset.matchCount = String(res.count);
+        delete list.dataset.selection;
+    }
+    if (shopCountEl) {
+        const cnt = Number(list.dataset.matchCount || 0);
+        shopCountEl.textContent = cnt > 0 ? `${cnt} skill${cnt === 1 ? "" : "s"}` : "";
+    }
+    const coveredByMap = new Map();
+    for (const id of selected) {
+        const sk = state.parentShop.get(id);
+        for (let prev = sk && state.parentShop.get(sk.lower); prev; prev = state.parentShop.get(prev.lower)) {
+            if (!coveredByMap.has(prev.id)) {
+                coveredByMap.set(prev.id, sk);
+            }
+        }
+    }
+    if (list.dataset.selection !== selection) {
+        for (const row of list.querySelectorAll("[data-skill]")) {
+            const id = Number(row.dataset.skill);
+            const isPicked = selected.has(id);
+            const covering = !isPicked ? coveredByMap.get(id) : null;
+            const isCovered = Boolean(covering);
+            const pressed = String(isPicked);
+            if (row.getAttribute("aria-pressed") !== pressed) row.setAttribute("aria-pressed", pressed);
+            const coveredStr = isCovered ? "true" : "false";
+            if (row.dataset.covered !== coveredStr) row.dataset.covered = coveredStr;
+            if (isCovered) {
+                row.dataset.coveredBy = String(covering.id);
+                row.removeAttribute("aria-disabled");
+                row.title = "Included by " + covering.name + " · click to select only this tier";
+            } else {
+                delete row.dataset.coveredBy;
+                row.removeAttribute("aria-disabled");
+                if (row.classList.contains("parent-double")) {
+                    const sk = state.parentShop.get(id);
+                    row.title = sk ? sk.name : "";
+                } else {
+                    row.title = "";
+                }
+            }
+            if (row.classList.contains("parent-double")) {
+                row.textContent = isCovered ? "incl." : (isPicked ? "◎ ✓" : "◎ +");
+            }
+            if (row.disabled !== running) row.disabled = running;
+        }
+        list.dataset.selection = selection;
     }
 }
 
@@ -1871,7 +3185,9 @@ function renderParentPreferences(session, cfg, running, narrowedRows) {
             button.setAttribute("aria-checked", String(selected));
             button.tabIndex = selected ? 0 : -1;
             if (key === "running_style") {
-                button.title = running ? "Stop active run to change running style" : "";
+                button.title = running
+                    ? "Stop active run to change running style"
+                    : (index === 0 ? "Bot picks style per race" : "");
             } else {
                 button.title = running ? "Stop active run to change skill purchases" : "";
             }
@@ -1896,6 +3212,18 @@ function renderParentPreferences(session, cfg, running, narrowedRows) {
     const wire = getLiveWireAptitudes(session);
     const grades = wire && wire.style ? wire.style : null;
     choices("parent-running-style", "running_style", STYLE_SHORT.slice(0, 5), null, grades);
+    const styleWarn = $("parent-style-warn");
+    if (styleWarn) {
+        const rs = Number(cfg.running_style || 0);
+        const rank = rs >= 1 && rs <= 4 && grades ? Number(grades[rs - 1] || 0) : 0;
+        if (rs >= 1 && rs <= 4 && rank >= 1 && rank <= 4) {
+            styleWarn.textContent = `${STYLE_SHORT[rs]} ${APT_GRADES[rank]}`;
+            styleWarn.hidden = false;
+        } else {
+            styleWarn.textContent = "";
+            styleWarn.hidden = true;
+        }
+    }
     choices("parent-purchases", "purchase_mode", ["Auto", "Whitelist", "Manual"], ["auto", "whitelist", "manual"]);
     $("parent-folio-filters").dataset.purchase = cfg.purchase_mode;
     $("parent-conditions-head").hidden = $("parent-filter-rows").hidden = cfg.purchase_mode !== "auto";
@@ -1904,19 +3232,37 @@ function renderParentPreferences(session, cfg, running, narrowedRows) {
     const manualSaved = $("parent-manual-saved");
     if (manualSaved) {
         if (cfg.purchase_mode === "manual") {
-            const parts = [];
+            const links = [];
             if (narrowedRows > 0) {
-                parts.push(narrowedRows + " Auto " + (narrowedRows === 1 ? "condition" : "conditions"));
+                links.push({
+                    mode: "auto",
+                    label: narrowedRows + " Auto " + (narrowedRows === 1 ? "condition" : "conditions"),
+                });
             }
             const wlCount = (cfg.skill_whitelist || []).length;
             if (wlCount > 0) {
-                parts.push(wlCount + " Whitelist " + (wlCount === 1 ? "skill" : "skills"));
+                links.push({
+                    mode: "whitelist",
+                    label: wlCount + " Whitelist " + (wlCount === 1 ? "skill" : "skills"),
+                });
             }
-            if (parts.length) {
-                manualSaved.textContent = "Saved: " + parts.join(", ");
+            if (links.length) {
+                manualSaved.replaceChildren(document.createTextNode("Saved: "));
+                links.forEach((lk, idx) => {
+                    if (idx > 0) manualSaved.append(make("span", "ink-dot", "·"));
+                    const btn = make("button", "text-btn parent-manual-link", lk.label);
+                    btn.type = "button";
+                    btn.disabled = running;
+                    btn.addEventListener("click", () => {
+                        if (!btn.disabled) {
+                            saveParentConfig({ purchase_mode: lk.mode });
+                        }
+                    });
+                    manualSaved.append(btn);
+                });
                 manualSaved.hidden = false;
             } else {
-                manualSaved.textContent = "";
+                manualSaved.replaceChildren();
                 manualSaved.hidden = true;
             }
         } else {
@@ -1927,21 +3273,69 @@ function renderParentPreferences(session, cfg, running, narrowedRows) {
 }
 
 function bindParentShop() {
-    const refresh = () => renderParentShop(getParentConfig(state.session), Boolean(state.session?.runner?.running));
+    const refresh = () => renderParentShop(getParentConfig(state.session), Boolean(state.session?.runner?.running || state.careerStarting));
     const search = $("parent-shop-search");
-    search.addEventListener("input", refresh);
+    let shopSearchTimer = null;
+    search.addEventListener("input", () => {
+        $("parent-search-reset").hidden = !search.value;
+        clearTimeout(shopSearchTimer);
+        shopSearchTimer = setTimeout(refresh, 100);
+    });
+    search.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && search.value.trim()) {
+            event.preventDefault();
+            clearTimeout(shopSearchTimer);
+            refresh();
+            const firstMatch = $("parent-shop-list").querySelector("[data-skill]:not(:disabled)");
+            if (firstMatch) {
+                const alreadyIn = firstMatch.getAttribute("aria-pressed") === "true" || firstMatch.dataset.covered === "true";
+                if (!alreadyIn) {
+                    firstMatch.click();
+                    search.value = "";
+                    refresh();
+                    search.focus({ preventScroll: true });
+                }
+            }
+            return;
+        }
+        if (event.key === "Escape" && search.value) {
+            event.preventDefault();
+            event.stopPropagation();
+            clearTimeout(shopSearchTimer);
+            search.value = "";
+            refresh();
+        }
+    });
     $("parent-search-reset").addEventListener("click", () => {
+        clearTimeout(shopSearchTimer);
         search.value = "";
         search.focus();
         refresh();
     });
-    for (const button of $("parent-rarity").children) {
+    for (const button of $("parent-rarity").querySelectorAll("button[data-rarity]")) {
         button.addEventListener("click", () => {
             state.parentRarity = Number(button.dataset.rarity);
             refresh();
         });
     }
-    for (const button of $("parent-types").children) {
+    const fitsBtn = $("parent-shop-fits");
+    if (fitsBtn) {
+        fitsBtn.addEventListener("click", () => {
+            state.parentFitsOnly = !state.parentFitsOnly;
+            refresh();
+        });
+    }
+    const syncEvBtn = $("parent-sync-events-btn");
+    if (syncEvBtn) {
+        syncEvBtn.addEventListener("click", () => {
+            if (state.session?.runner?.running || state.careerStarting) return;
+            const cfg = getParentConfig(state.session);
+            const missing = getMissingEventTargetSkills(cfg);
+            if (!missing.length) return;
+            saveParentConfig({ skill_whitelist: canonicalizeParentWhitelist([...cfg.skill_whitelist, ...missing]) });
+        });
+    }
+    for (const button of $("parent-types").querySelectorAll("button[data-effect]")) {
         button.addEventListener("click", () => {
             state.parentEffect = Number(button.dataset.effect);
             refresh();
@@ -1953,10 +3347,30 @@ function bindParentShop() {
     });
     $("parent-whitelist").addEventListener("click", (event) => {
         const row = event.target.closest("[data-skill]");
-        if (!row || row.disabled || state.session?.runner?.running) return;
+        if (!row || row.disabled || state.session?.runner?.running || state.careerStarting) return;
         const selected = new Set(getParentConfig(state.session).skill_whitelist);
         const id = Number(row.dataset.skill);
-        if (!selected.delete(id)) selected.add(id);
+        if (row.dataset.covered === "true") {
+            const coverId = Number(row.dataset.coveredBy || 0);
+            if (coverId) selected.delete(coverId);
+            const sk = state.parentShop && state.parentShop.get(id);
+            for (let up = sk && sk.upgrade; up; up = up.upgrade) {
+                selected.delete(up.id);
+            }
+            selected.add(id);
+            for (let prev = sk && state.parentShop.get(sk.lower); prev; prev = state.parentShop.get(prev.lower)) {
+                selected.delete(prev.id);
+            }
+            saveParentConfig({ skill_whitelist: [...selected] });
+            return;
+        }
+        if (!selected.delete(id)) {
+            selected.add(id);
+            const sk = state.parentShop && state.parentShop.get(id);
+            for (let prev = sk && state.parentShop.get(sk.lower); prev; prev = state.parentShop.get(prev.lower)) {
+                selected.delete(prev.id);
+            }
+        }
         saveParentConfig({ skill_whitelist: [...selected] });
     });
     bindInlineConfirm($("parent-shop-clear"), "Clear all", "Confirm clear?", 3500, () => {
@@ -2008,39 +3422,40 @@ function renderParentPanel(session) {
     const filterRows = Array.isArray(catalog.filter_rows) ? catalog.filter_rows : [];
     const bannerSet = new Set(Array.isArray(catalog.banner_race_ids) ? catalog.banner_race_ids : []);
     const running = Boolean(session && session.runner && session.runner.running === true);
+    const locked = Boolean(running || state.careerStarting);
     const apts = getEffectiveParentAptitudes(session);
     const minApt = Number(state.parentMinApt || 7);
     const mandatoryTurns = getParentMandatoryTurns(session, catalog);
     const career = activeCareerInfo(session);
     const raceHistory = career ? getParentRaceHistoryByProgram(session) : new Map();
     const careerActive = Boolean(career && career.active === true);
-    const curTurn = careerActive ? Number(career.turn || 0) : 0;
+    const curTurn = getParentCurrentTurn(session);
 
     const lockNote = $("parent-run-lock-note");
     if (lockNote) {
-        lockNote.hidden = !running;
+        lockNote.hidden = !locked;
+        lockNote.textContent = state.careerStarting ? "Starting career..." : "Locked · Career running";
     }
 
     const summaryPill = $("parent-summary-pill");
     if (summaryPill) {
-        summaryPill.textContent = summarizeParentConfig(cfg);
+        summaryPill.textContent = summarizeParentConfig(cfg, session);
     }
 
     const brain = (session && session.brain) || {};
     const brainWarn = $("parent-brain-warning");
-    const h = brain.health || {};
-    const hasParentModel = Boolean(
-        h.gm_parent ||
-        h.has_gm_parent ||
-        (h.gm && (h.gm.parent_ready || h.gm.parent_model))
-    );
+    const hasParentModel = hasParentModelOnBrain(session);
     if (brainWarn) {
+        const warnParts = [];
         if (brain.online && !hasParentModel) {
+            warnParts.push("Parent Farmer is unavailable on this server.");
+        }
+        if (state.parentSaveError) {
+            warnParts.push(state.parentSaveError);
+        }
+        if (warnParts.length) {
             brainWarn.style.display = "block";
-            brainWarn.textContent = "Parent Farmer is unavailable on this server.";
-        } else if (state.parentSaveError) {
-            brainWarn.style.display = "block";
-            brainWarn.textContent = state.parentSaveError;
+            brainWarn.textContent = warnParts.join(" · ");
         } else {
             brainWarn.style.display = "none";
             brainWarn.textContent = "";
@@ -2051,32 +3466,60 @@ function renderParentPanel(session) {
     const schedKeys = Object.keys(sched).sort((a, b) => Number(a) - Number(b));
     const lookup = buildParentRaceLookup(catalog);
     const byTurn = buildParentTurnMap(catalog);
+    const histByTurn = new Map();
+    if (careerActive) {
+        for (const row of raceHistory.values()) {
+            const t = Number(row.turn || 0);
+            if (t > 0 && !histByTurn.has(t)) {
+                histByTurn.set(t, row);
+            }
+        }
+    }
+    const resolveTurnRace = (t) => {
+        const tKey = String(t);
+        const goalInfo = mandatoryTurns[tKey] || null;
+        if (goalInfo) {
+            const histRow = raceHistory.get(`${t}:${goalInfo.program_id}`) || (careerActive ? histByTurn.get(t) : null) || null;
+            return { goalInfo, schedInfo: null, activeRace: goalInfo, histRow };
+        }
+        if (careerActive && t < curTurn) {
+            const pastHist = histByTurn.get(t) || null;
+            const pastInfo = pastHist ? (lookup.get(`${t}:${Number(pastHist.program_id)}`) || null) : null;
+            return { goalInfo: null, schedInfo: pastInfo, activeRace: pastInfo, histRow: pastHist };
+        }
+        const schedPid = Number(sched[tKey] || 0);
+        const schedInfo = schedPid > 0 ? (lookup.get(`${tKey}:${schedPid}`) || null) : null;
+        const histRow = schedInfo ? (raceHistory.get(`${t}:${schedInfo.program_id}`) || null) : null;
+        return { goalInfo: null, schedInfo, activeRace: schedInfo, histRow };
+    };
 
-    let nG1 = 0;
-    let nG2 = 0;
-    let nG3 = 0;
-    let nOP = 0;
-    const raceTurnsSet = new Set(careerActive ? [...raceHistory.values()].map(row => Number(row.turn)) : []);
+    const allRaceTurns = new Set(careerActive ? [...raceHistory.values()].map((row) => Number(row.turn)) : []);
+    const optionalTurns = new Set();
     for (const tk of schedKeys) {
         const tNum = Number(tk);
-        if (tNum >= curTurn) raceTurnsSet.add(tNum);
-        const info = lookup.get(`${tk}:${Number(sched[tk])}`);
-        const g = info ? Number(info.grade) : 400;
-        if (g === 100) nG1 += 1;
-        else if (g === 200) nG2 += 1;
-        else if (g === 300) nG3 += 1;
-        else nOP += 1;
+        if (mandatoryTurns[tk]) continue;
+        if (!careerActive || tNum >= curTurn) {
+            allRaceTurns.add(tNum);
+            optionalTurns.add(tNum);
+        }
     }
     for (const mtk of Object.keys(mandatoryTurns)) {
-        if (Number(mtk) >= curTurn) raceTurnsSet.add(Number(mtk));
+        const mNum = Number(mtk);
+        if (mNum >= curTurn) allRaceTurns.add(mNum);
     }
     const streakTurns = new Set();
+    let firstStreakTurn = 0;
     for (let t = 14; t <= 72; t += 1) {
-        if (raceTurnsSet.has(t) && raceTurnsSet.has(t - 1) && raceTurnsSet.has(t - 2)) {
+        if (optionalTurns.has(t) && allRaceTurns.has(t - 1) && allRaceTurns.has(t - 2)) {
+            if (!firstStreakTurn) firstStreakTurn = t;
             streakTurns.add(t);
-            streakTurns.add(t - 1);
-            streakTurns.add(t - 2);
         }
+    }
+
+    const autoNoteEl = $("parent-auto-note");
+    if (autoNoteEl) {
+        autoNoteEl.hidden = !state.parentAutoNote;
+        autoNoteEl.textContent = state.parentAutoNote || "";
     }
 
     const schedStats = $("parent-sched-stats");
@@ -2094,13 +3537,14 @@ function renderParentPanel(session) {
             schedStats.textContent = streakYears.length
                 ? `STREAK · 3+ consecutive (${streakYears.join(", ")})`
                 : "STREAK · 3+ consecutive races";
+            schedStats.dataset.firstStreakTurn = String(firstStreakTurn);
             schedStats.classList.add("is-warn");
-        } else if (state.parentAutoNote) {
-            schedStats.textContent = state.parentAutoNote;
-            schedStats.classList.add("is-warn");
+            schedStats.hidden = false;
         } else {
             schedStats.textContent = "";
+            delete schedStats.dataset.firstStreakTurn;
             schedStats.classList.remove("is-warn");
+            schedStats.hidden = true;
         }
     }
 
@@ -2119,10 +3563,27 @@ function renderParentPanel(session) {
         if (aptBar.dataset.built !== "1") {
             aptBar.innerHTML = "";
             aptBar.dataset.built = "1";
-            aptBar.append(make("span", "label parent-apt-label", "Aptitudes"));
+            const summaryRow = make("div", "parent-apt-summary-row");
+            const summarySpan = make("span", "parent-apt-summary", "");
+            summarySpan.id = "parent-apt-summary";
+            const editBtn = make("button", "text-btn btn-sm parent-apt-edit-btn", "Edit");
+            editBtn.id = "parent-apt-edit-btn";
+            editBtn.type = "button";
+            editBtn.setAttribute("aria-expanded", "false");
+            editBtn.addEventListener("click", () => {
+                state.parentAptMobileOpen = !state.parentAptMobileOpen;
+                renderParentPanel(state.session);
+            });
+            summaryRow.append(summarySpan, editBtn);
+            aptBar.append(summaryRow);
+
+            const chipsWrap = make("div", "parent-apt-chips-wrap");
+            chipsWrap.append(make("span", "label parent-apt-label", "Aptitudes"));
             chipDefs.forEach((def, defIdx) => {
                 if (defIdx === 2) {
-                    aptBar.append(make("span", "parent-apt-sep", "·"));
+                    const sep = make("span", "parent-apt-sep", "");
+                    sep.setAttribute("aria-hidden", "true");
+                    chipsWrap.append(sep);
                 }
                 const chip = make("button", "parent-apt-chip");
                 chip.type = "button";
@@ -2131,40 +3592,69 @@ function renderParentPanel(session) {
                 chip.append(make("span", "", def.label));
                 chip.append(make("span", "parent-apt-grade", "~"));
                 chip.addEventListener("click", () => {
+                    if (chip.disabled) return;
                     const cur = getEffectiveParentAptitudes(state.session);
                     const liveCareer = activeCareerInfo(state.session);
                     const liveCardKey = liveCareer && liveCareer.active === true ? String(liveCareer.card_id || liveCareer.name || "") : "";
                     const nextGround = [...cur.ground];
                     const nextDist = [...cur.distance];
                     const arr = def.kind === "ground" ? nextGround : nextDist;
-                    arr[def.idx] = arr[def.idx] <= 1 ? 8 : arr[def.idx] - 1;
+                    arr[def.idx] = arr[def.idx] >= 8 ? 1 : arr[def.idx] + 1;
                     state.parentAptOverride = { ground: nextGround, distance: nextDist };
                     state.parentAptOverrideCard = liveCardKey;
                     state.parentAutoNote = "";
+                    state.parentCalRenderSig = "";
                     renderParentPanel(state.session);
                 });
-                aptBar.append(chip);
+                chipsWrap.append(chip);
             });
             const rst = make("button", "text-btn btn-sm", "Reset");
             rst.type = "button";
             rst.dataset.aptReset = "1";
             rst.hidden = true;
             rst.addEventListener("click", () => {
+                if (rst.disabled) return;
                 state.parentAptOverride = null;
                 state.parentAptOverrideCard = "";
                 state.parentAutoNote = "";
+                state.parentCalRenderSig = "";
                 renderParentPanel(state.session);
                 const firstChip = aptBar.querySelector('[data-apt-key="ground-0"]');
                 if (firstChip) firstChip.focus({ preventScroll: true });
             });
-            aptBar.append(rst);
+            chipsWrap.append(rst);
+            aptBar.append(chipsWrap);
+        }
+        const chipsWrap = aptBar.querySelector(".parent-apt-chips-wrap");
+        if (chipsWrap) {
+            chipsWrap.classList.toggle("is-open", Boolean(state.parentAptMobileOpen));
+        }
+        const editBtn = $("parent-apt-edit-btn");
+        if (editBtn) {
+            editBtn.textContent = state.parentAptMobileOpen ? "Done" : "Edit";
+            editBtn.setAttribute("aria-expanded", String(Boolean(state.parentAptMobileOpen)));
+            editBtn.disabled = locked;
+        }
+        const summarySpan = $("parent-apt-summary");
+        if (summarySpan) {
+            const qualifying = chipDefs.filter((d) => Number(d.val || 1) >= minApt);
+            let shownDefs = qualifying;
+            if (!shownDefs.length) {
+                const bestG = chipDefs[0].val >= chipDefs[1].val ? chipDefs[0] : chipDefs[1];
+                const bestD = chipDefs.slice(2).reduce((a, b) => (b.val > a.val ? b : a));
+                shownDefs = [bestG, bestD];
+            }
+            const parts = shownDefs.map((d) => `${d.label} ${APT_GRADES[d.val] || "~"}`);
+            const simTag = state.parentAptOverride !== null ? " · Sim" : "";
+            summarySpan.textContent = `Aptitudes · ${parts.join(" · ")}${simTag}`;
         }
         for (const def of chipDefs) {
             const chip = aptBar.querySelector(`[data-apt-key="${def.key}"]`);
             if (!chip) continue;
             const baseArr = wireApts ? (def.kind === "ground" ? wireApts.ground : wireApts.distance) : null;
-            const isOver = Boolean(apts.source === "override" && baseArr && baseArr[def.idx] !== def.val);
+            const isOver = Boolean(state.parentAptOverride !== null && (!baseArr || baseArr[def.idx] !== def.val));
             const gLabel = APT_GRADES[def.val] || "~";
+            chip.disabled = locked;
             chip.classList.toggle("is-override", isOver);
             chip.setAttribute("aria-label", `${def.label} aptitude ${gLabel}, tap to cycle`);
             const gSpan = chip.querySelector(".parent-apt-grade");
@@ -2175,7 +3665,8 @@ function renderParentPanel(session) {
         }
         const rstBtn = aptBar.querySelector('[data-apt-reset="1"]');
         if (rstBtn) {
-            rstBtn.hidden = !(apts.source === "override" && apts.hasWire);
+            rstBtn.hidden = state.parentAptOverride === null;
+            rstBtn.disabled = locked;
         }
         if (cardKey && state.parentAptOverride && !state.parentAptOverrideCard) {
             state.parentAptOverrideCard = cardKey;
@@ -2196,7 +3687,9 @@ function renderParentPanel(session) {
                 btn.dataset.minApt = String(item.id);
                 btn.addEventListener("click", () => {
                     state.parentMinApt = item.id;
+                    saveParentMinApt(item.id);
                     state.parentAutoNote = "";
+                    state.parentCalRenderSig = "";
                     renderParentPanel(state.session);
                 });
                 minAptHost.append(btn);
@@ -2211,16 +3704,36 @@ function renderParentPanel(session) {
         });
     }
 
-    for (const id of ["parent-auto-g1-btn", "parent-auto-g2-btn", "parent-auto-g3-btn"]) {
+    const futureOptionalCount = getFutureParentOptionalCount(session);
+    for (const [id, idleLabel] of [
+        ["parent-auto-g1-btn", "G1"],
+        ["parent-auto-g2-btn", "G1-G2"],
+        ["parent-auto-g3-btn", "G1-G3"],
+    ]) {
         const b = $(id);
         if (b) {
-            b.disabled = running || curTurn > 72;
+            b.disabled = locked || curTurn > 72;
+            const armedAria = `Confirm replacing ${futureOptionalCount} scheduled race${futureOptionalCount === 1 ? "" : "s"}`;
+            setInlineConfirmLabels(b, idleLabel, "Replace?", "", armedAria);
+            if (b.disabled) disarmInlineConfirm(b);
         }
     }
     const clearBtn = $("parent-sched-clear-btn");
     if (clearBtn) {
-        clearBtn.disabled = running || schedKeys.length === 0;
+        const clearCount = careerActive ? futureOptionalCount : schedKeys.length;
+        clearBtn.disabled = locked || clearCount === 0;
+        if (clearCount > 0) {
+            const aria = `Clear ${clearCount} optional scheduled race${clearCount === 1 ? "" : "s"}`;
+            setInlineConfirmLabels(clearBtn, `Clear ${clearCount}`, `Clear ${clearCount}?`, aria, `Confirm clearing ${clearCount} optional scheduled races`);
+        } else {
+            setInlineConfirmLabels(clearBtn, "Clear", "Clear", "Clear optional scheduled races", "");
+        }
         if (clearBtn.disabled) disarmInlineConfirm(clearBtn);
+    }
+
+    const raceSearchReset = $("parent-race-search-reset");
+    if (raceSearchReset) {
+        raceSearchReset.hidden = !String(state.parentCalSearch || "");
     }
 
     const q = String(state.parentCalSearch || "").trim().toLowerCase();
@@ -2242,19 +3755,39 @@ function renderParentPanel(session) {
         }
     }
 
+    let totalOptCount = 0;
     let plannedCount = 0;
+    let plannedOptCount = 0;
+    let plannedGoalCount = 0;
+    const plannedG1Ids = new Set();
+    let plannedG1Slots = 0;
+    let plannedLowAptOpt = 0;
     for (const yr of PARENT_YEARS) {
         for (let t = yr.startTurn; t <= yr.endTurn; t += 1) {
-            const tKey = String(t);
-            const schedPid = Number(sched[tKey] || 0);
-            const schedInfo = schedPid > 0 ? lookup.get(`${tKey}:${schedPid}`) : null;
-            const goalInfo = mandatoryTurns[tKey] || null;
-            const activeRace = goalInfo || schedInfo;
+            const resolved = resolveTurnRace(t);
+            const activeRace = resolved.activeRace;
+            const goalInfo = resolved.goalInfo;
             if (!activeRace) continue;
+            if (!goalInfo) totalOptCount += 1;
             if (q && !parentRaceMatchesQuery(activeRace, q)) continue;
             plannedCount += 1;
+            if (goalInfo) {
+                plannedGoalCount += 1;
+            } else {
+                plannedOptCount += 1;
+                const isPastTurn = Boolean(careerActive && t < curTurn);
+                if (!isPastTurn && raceAptGrades(activeRace, apts).min < minApt) {
+                    plannedLowAptOpt += 1;
+                }
+            }
+            if (Number(activeRace.grade) === 100 && Number(activeRace.race_id) > 0) {
+                plannedG1Slots += 1;
+                plannedG1Ids.add(Number(activeRace.race_id));
+            }
         }
     }
+    const uniqG1 = plannedG1Ids.size;
+    const dupG1 = Math.max(0, plannedG1Slots - uniqG1);
 
     const yearTabsHost = $("parent-year-tabs");
     if (yearTabsHost) {
@@ -2266,7 +3799,8 @@ function renderParentPanel(session) {
                 }
                 let yc = 0;
                 for (let t = yr.startTurn; t <= yr.endTurn; t += 1) {
-                    if (sched[String(t)] && !mandatoryTurns[String(t)]) yc += 1;
+                    const resolved = resolveTurnRace(t);
+                    if (!resolved.goalInfo && resolved.activeRace) yc += 1;
                 }
                 return { key: yr.key, label: yr.title, count: yc, isSearch: false };
             }),
@@ -2283,6 +3817,7 @@ function renderParentPanel(session) {
                 tab.append(numSpan);
                 tab.addEventListener("click", () => {
                     state.parentYearView = vi.key;
+                    state.parentCalRenderSig = "";
                     renderParentPanel(state.session);
                 });
                 yearTabsHost.append(tab);
@@ -2306,7 +3841,22 @@ function renderParentPanel(session) {
     }
 
     const calHost = $("parent-calendar-grid");
-    if (calHost) {
+    const calSig = state.parentFolio === "schedule" ? JSON.stringify([
+        state.parentYearView,
+        q,
+        minApt,
+        locked,
+        curTurn,
+        apts.ground,
+        apts.distance,
+        sched,
+        Object.keys(mandatoryTurns),
+        raceHistory.size,
+        [...streakTurns],
+        Boolean(catalog && Array.isArray(catalog.turns) && catalog.turns.length),
+    ]) : "";
+    if (calHost && state.parentFolio === "schedule" && calSig !== state.parentCalRenderSig) {
+        state.parentCalRenderSig = calSig;
         let calFocusSel = "";
         const activeCal = document.activeElement;
         if (activeCal && calHost.contains(activeCal)) {
@@ -2316,21 +3866,44 @@ function renderParentPanel(session) {
         calHost.innerHTML = "";
 
         if (state.parentYearView === "planned") {
+            if (plannedCount > 0) {
+                const sumParts = [];
+                if (plannedOptCount > 0) sumParts.push(`${plannedOptCount} optional`);
+                if (plannedGoalCount > 0) sumParts.push(`${plannedGoalCount} career goal${plannedGoalCount === 1 ? "" : "s"}`);
+                if (uniqG1 > 0) {
+                    sumParts.push(`${uniqG1} unique G1${uniqG1 === 1 ? "" : "s"}${dupG1 > 0 ? ` (${dupG1} repeat)` : ""}`);
+                }
+                if (sumParts.length || plannedLowAptOpt > 0) {
+                    const sumEl = make("div", "parent-plan-summary");
+                    if (sumParts.length) {
+                        sumEl.append(document.createTextNode(sumParts.join(" · ")));
+                    }
+                    if (plannedLowAptOpt > 0) {
+                        if (sumParts.length) sumEl.append(document.createTextNode(" · "));
+                        sumEl.append(make("span", "is-warn", `${plannedLowAptOpt} low-apt`));
+                    }
+                    calHost.append(sumEl);
+                }
+            }
             let renderedAny = false;
             for (const yr of PARENT_YEARS) {
                 const items = [];
                 for (let t = yr.startTurn; t <= yr.endTurn; t += 1) {
                     const tKey = String(t);
-                    const schedPid = Number(sched[tKey] || 0);
-                    const schedInfo = schedPid > 0 ? lookup.get(`${tKey}:${schedPid}`) : null;
-                    const goalInfo = mandatoryTurns[tKey] || null;
-                    const activeRace = goalInfo || schedInfo;
+                    const resolved = resolveTurnRace(t);
+                    const activeRace = resolved.activeRace;
                     if (!activeRace) continue;
                     if (q && !parentRaceMatchesQuery(activeRace, q)) {
                         continue;
                     }
-                    const histRow = raceHistory.get(`${t}:${activeRace.program_id}`) || null;
-                    items.push({ turn: t, tKey, schedInfo, goalInfo, activeRace, histRow });
+                    items.push({
+                        turn: t,
+                        tKey,
+                        schedInfo: resolved.schedInfo,
+                        goalInfo: resolved.goalInfo,
+                        activeRace,
+                        histRow: resolved.histRow,
+                    });
                 }
                 if (items.length === 0) continue;
                 renderedAny = true;
@@ -2344,12 +3917,13 @@ function renderParentPanel(session) {
                     const rid = Number(r.race_id);
                     const sc = raceAptGrades(r, apts);
                     const isGoal = Boolean(it.goalInfo);
+                    const isPast = Boolean(careerActive && it.turn < curTurn);
                     const isWarn = sc.min < minApt;
-                    const isStreak = streakTurns.has(it.turn) && !isGoal;
+                    const isStreak = streakTurns.has(it.turn);
                     const raceName = sanitizeText(r.name);
 
                     const wrap = make("div", "parent-plan-wrap");
-                    const card = make("button", `parent-plan-card${isGoal ? " is-goal" : ""}${isStreak ? " is-streak" : ""}`);
+                    const card = make("button", `parent-plan-card${isGoal ? " is-goal" : ""}${isStreak ? " is-streak" : ""}${isPast ? " is-past" : ""}`);
                     card.type = "button";
                     card.disabled = isGoal;
                     card.dataset.turn = String(it.turn);
@@ -2363,6 +3937,7 @@ function renderParentPanel(session) {
                         img.height = 110;
                         img.loading = "lazy";
                         img.decoding = "async";
+                        attachBannerFallback(img, r.grade_label || "RACE");
                         frame.append(img);
                     } else {
                         frame.append(make("span", "parent-banner-fallback", r.grade_label || "RACE"));
@@ -2372,15 +3947,16 @@ function renderParentPanel(session) {
                     const info = make("div", "parent-plan-info");
                     info.append(make("span", "parent-plan-name", raceName));
                     const surfTxt = Number(r.ground) === 2 ? "Dirt" : "Turf";
-                    info.append(make("span", "parent-plan-sub", `${parentTurnLabel(it.turn)} · ${r.distance}m ${surfTxt}`));
+                    info.append(make("span", "parent-plan-sub", `${parentTurnLabel(it.turn)} · ${surfTxt} ${r.distance}m`));
 
                     const meta = make("div", "parent-plan-meta");
                     meta.append(buildParentGradeBadge(r.grade, r.grade_label));
                     meta.append(make("span", isWarn ? "is-warn" : "", `${APT_GRADES[sc.gApt] || "?"}/${APT_GRADES[sc.dApt] || "?"}`));
                     if (isGoal) {
-                        meta.append(make("span", "parent-goal-pill", it.histRow && Number(it.histRow.result_rank) === 1 ? "Won · Goal" : "Goal"));
+                        const gTxt = it.histRow && Number(it.histRow.result_rank) === 1 ? "WON · GOAL" : "GOAL";
+                        meta.append(make("span", "parent-goal-pill", gTxt));
                     } else if (it.histRow) {
-                        meta.append(make("span", "parent-goal-pill", Number(it.histRow.result_rank) === 1 ? "Won" : `#${it.histRow.result_rank}`));
+                        meta.append(make("span", "parent-goal-pill", Number(it.histRow.result_rank) === 1 ? "WON" : `#${it.histRow.result_rank}`));
                     }
                     if (isStreak) {
                         meta.append(make("span", "parent-streak-pill", "STREAK"));
@@ -2390,21 +3966,25 @@ function renderParentPanel(session) {
 
                     if (!isGoal) {
                         card.addEventListener("click", () => openParentTurnModal(it.turn));
-                        const rm = make("button", "parent-card-rm", "×");
-                        rm.type = "button";
-                        rm.title = `Remove ${raceName}`;
-                        rm.setAttribute("aria-label", `Remove ${raceName}`);
-                        rm.dataset.rmTurn = String(it.turn);
-                        rm.disabled = running;
-                        rm.addEventListener("click", (ev) => {
-                            ev.stopPropagation();
-                            if (running) return;
-                            const nextSched = { ...sched };
-                            delete nextSched[it.tKey];
-                            state.parentAutoNote = "";
-                            saveParentConfig({ race_schedule: nextSched });
-                        });
-                        wrap.append(card, rm);
+                        if (!isPast) {
+                            const rm = make("button", "parent-card-rm", "×");
+                            rm.type = "button";
+                            rm.title = `Remove ${raceName}`;
+                            rm.setAttribute("aria-label", `Remove ${raceName}`);
+                            rm.dataset.rmTurn = String(it.turn);
+                            rm.disabled = locked;
+                            rm.addEventListener("click", (ev) => {
+                                ev.stopPropagation();
+                                if (locked) return;
+                                const latestSched = { ...(getParentConfig(state.session).race_schedule || {}) };
+                                delete latestSched[it.tKey];
+                                state.parentAutoNote = "";
+                                saveParentConfig({ race_schedule: latestSched });
+                            });
+                            wrap.append(card, rm);
+                        } else {
+                            wrap.append(card);
+                        }
                     } else {
                         wrap.append(card);
                     }
@@ -2418,28 +3998,58 @@ function renderParentPanel(session) {
             }
         } else {
             const yr = PARENT_YEARS.find((y) => y.key === state.parentYearView) || PARENT_YEARS[1];
+            const otherMatchYears = q
+                ? PARENT_YEARS.filter((other) => other.key !== yr.key && (yearHits.get(other.key) || 0) > 0)
+                : [];
             if (q && (yearHits.get(yr.key) || 0) === 0) {
-                const otherHits = PARENT_YEARS
-                    .filter((other) => other.key !== yr.key && (yearHits.get(other.key) || 0) > 0)
-                    .map((other) => `${other.title} (${yearHits.get(other.key)})`);
-                const note = otherHits.length
-                    ? `None in ${yr.title}. Matches in ${otherHits.join(", ")}.`
-                    : "No matching races.";
-                calHost.append(make("div", "parent-search-note", note));
+                const noteWrap = make("div", "parent-search-note");
+                if (otherMatchYears.length) {
+                    noteWrap.append(document.createTextNode(`None in ${yr.title}. Matches in `));
+                    otherMatchYears.forEach((other, idx) => {
+                        if (idx > 0) noteWrap.append(document.createTextNode(", "));
+                        const jumpBtn = make("button", "text-btn parent-year-jump-btn", `${other.title} (${yearHits.get(other.key)})`);
+                        jumpBtn.type = "button";
+                        jumpBtn.addEventListener("click", () => {
+                            state.parentYearView = other.key;
+                            state.parentCalRenderSig = "";
+                            renderParentPanel(state.session);
+                        });
+                        noteWrap.append(jumpBtn);
+                    });
+                    noteWrap.append(document.createTextNode("."));
+                } else {
+                    noteWrap.textContent = "No matching races.";
+                }
+                calHost.append(noteWrap);
+            } else if (q && otherMatchYears.length) {
+                const noteWrap = make("div", "parent-search-note");
+                noteWrap.append(document.createTextNode("Also in "));
+                otherMatchYears.forEach((other, idx) => {
+                    if (idx > 0) noteWrap.append(document.createTextNode(", "));
+                    const jumpBtn = make("button", "text-btn parent-year-jump-btn", `${other.title} (${yearHits.get(other.key)})`);
+                    jumpBtn.type = "button";
+                    jumpBtn.addEventListener("click", () => {
+                        state.parentYearView = other.key;
+                        state.parentCalRenderSig = "";
+                        renderParentPanel(state.session);
+                    });
+                    noteWrap.append(jumpBtn);
+                });
+                calHost.append(noteWrap);
             }
-            const grid = make("div", "parent-year-slots");
+            const grid = make("div", `parent-year-slots${q ? " is-searching" : ""}`);
             for (let t = yr.startTurn; t <= yr.endTurn; t += 1) {
                 const tKey = String(t);
                 const tRow = byTurn.get(t);
                 const turnRaces = tRow && Array.isArray(tRow.races) ? tRow.races : [];
                 const hasVolRaces = turnRaces.length > 0;
-                const goalInfo = mandatoryTurns[tKey] || null;
-                const schedPid = Number(sched[tKey] || 0);
-                const schedInfo = schedPid > 0 ? lookup.get(`${tKey}:${schedPid}`) : null;
-                const activeRace = goalInfo || schedInfo;
+                const resolved = resolveTurnRace(t);
+                const goalInfo = resolved.goalInfo;
+                const schedInfo = resolved.schedInfo;
+                const activeRace = resolved.activeRace;
                 const isGoal = Boolean(goalInfo);
-                const histRow = raceHistory.get(`${t}:${activeRace ? activeRace.program_id : 0}`) || null;
-                const isPast = t < curTurn;
+                const histRow = resolved.histRow;
+                const isPast = Boolean(careerActive && t < curTurn);
                 const isCur = curTurn > 0 && curTurn <= 72 && t === curTurn;
                 if (!hasVolRaces && !goalInfo && !schedInfo) {
                     continue;
@@ -2452,10 +4062,12 @@ function renderParentPanel(session) {
                     : [];
                 const goalSearchHit = Boolean(q && isGoal && parentRaceMatchesQuery(goalInfo, q));
                 const isSearchHit = Boolean(q && (isGoal ? goalSearchHit : searchMatches.length > 0));
-                const isSearchMiss = Boolean(q && !isSearchHit);
-                const isStreak = streakTurns.has(t) && !isGoal && Boolean(schedInfo);
+                if (q && !isSearchHit) {
+                    continue;
+                }
+                const isStreak = streakTurns.has(t) && Boolean(activeRace);
 
-                const cell = make("div", `parent-turn-cell${activeRace ? " has-race" : ""}${isCur ? " is-current" : ""}${isSearchMiss ? " is-search-miss" : ""}`);
+                const cell = make("div", `parent-turn-cell${activeRace ? " has-race" : ""}${isCur ? " is-current" : ""}`);
                 const btn = make(
                     "button",
                     `parent-turn-btn${isPast ? " is-past" : ""}${isCur ? " is-current" : ""}${!isGoal && schedInfo ? " has-race" : ""}${isGoal ? " is-goal" : ""}${isStreak ? " is-streak" : ""}${isSearchHit ? " is-search-hit" : ""}`
@@ -2492,13 +4104,17 @@ function renderParentPanel(session) {
                         img.height = 110;
                         img.loading = "lazy";
                         img.decoding = "async";
+                        attachBannerFallback(img, activeRace.grade_label || "RACE");
                         btn.append(img);
                     }
                     if (isGoal) {
                         const tagText = histRow
-                            ? (Number(histRow.result_rank) === 1 ? "WON" : `#${histRow.result_rank}`)
+                            ? (Number(histRow.result_rank) === 1 ? "WON · GOAL" : `#${histRow.result_rank} · GOAL`)
                             : "GOAL";
                         foot.append(make("span", "parent-turn-tag is-goal", tagText));
+                        if (isStreak) {
+                            foot.append(make("span", "parent-streak-pill", "STREAK"));
+                        }
                     } else {
                         if (histRow) {
                             const resTxt = Number(histRow.result_rank) === 1 ? "WON" : `#${histRow.result_rank}`;
@@ -2512,20 +4128,22 @@ function renderParentPanel(session) {
 
                     if (!isGoal) {
                         btn.addEventListener("click", () => openParentTurnModal(t));
-                        rmBtn = make("button", "parent-turn-rm", "×");
-                        rmBtn.type = "button";
-                        rmBtn.title = `Remove ${raceName}`;
-                        rmBtn.setAttribute("aria-label", `Remove ${raceName}`);
-                        rmBtn.dataset.rmTurn = String(t);
-                        rmBtn.disabled = running;
-                        rmBtn.addEventListener("click", (ev) => {
-                            ev.stopPropagation();
-                            if (running) return;
-                            const nextSched = { ...sched };
-                            delete nextSched[tKey];
-                            state.parentAutoNote = "";
-                            saveParentConfig({ race_schedule: nextSched });
-                        });
+                        if (!isPast) {
+                            rmBtn = make("button", "parent-turn-rm", "×");
+                            rmBtn.type = "button";
+                            rmBtn.title = `Remove ${raceName}`;
+                            rmBtn.setAttribute("aria-label", `Remove ${raceName}`);
+                            rmBtn.dataset.rmTurn = String(t);
+                            rmBtn.disabled = locked;
+                            rmBtn.addEventListener("click", (ev) => {
+                                ev.stopPropagation();
+                                if (locked) return;
+                                const latestSched = { ...(getParentConfig(state.session).race_schedule || {}) };
+                                delete latestSched[tKey];
+                                state.parentAutoNote = "";
+                                saveParentConfig({ race_schedule: latestSched });
+                            });
+                        }
                     }
                 } else {
                     const compatRaces = turnRaces.filter((r) => raceAptGrades(r, apts).min >= minApt);
@@ -2595,15 +4213,43 @@ function renderParentPanel(session) {
     }
     const resetBtn = $("parent-filter-reset-btn");
     if (resetBtn) {
-        resetBtn.disabled = running || narrowedRows === 0;
+        resetBtn.disabled = locked || narrowedRows === 0;
+        if (resetBtn.disabled) disarmInlineConfirm(resetBtn);
     }
     const matchUmaBtn = $("parent-filter-match-uma-btn");
     if (matchUmaBtn) {
-        matchUmaBtn.disabled = running || apts.source === "manual";
         const aptLbl = APT_GRADES[minApt] || "A";
+        let alreadyMatched = false;
+        if (apts.source !== "manual") {
+            const targetMasks = [...cfg.filter_masks];
+            let gMask = 0;
+            for (let i = 0; i < 2; i += 1) {
+                if ((apts.ground[i] || 1) >= minApt) gMask |= (1 << i);
+            }
+            let dMask = 0;
+            for (let i = 0; i < 4; i += 1) {
+                if ((apts.distance[i] || 1) >= minApt) dMask |= (1 << i);
+            }
+            if (gMask > 0) targetMasks[4] = gMask;
+            if (dMask > 0) targetMasks[1] = dMask;
+            if (apts.hasWire) {
+                let sMask = 0;
+                for (let i = 0; i < 4; i += 1) {
+                    if ((apts.style[i] || 1) >= minApt) sMask |= (1 << i);
+                }
+                if (sMask > 0) targetMasks[3] = sMask;
+            }
+            alreadyMatched = targetMasks.every((m, idx) => Number(m) === Number(cfg.filter_masks[idx]));
+        }
+        matchUmaBtn.disabled = locked || apts.source === "manual" || alreadyMatched;
+        matchUmaBtn.textContent = apts.source === "manual"
+            ? "Match trainee"
+            : (alreadyMatched ? `Matched ${aptLbl}+` : `Match ${aptLbl}+`);
         const matchTitle = apts.source === "manual"
             ? "Start a career or set aptitudes to match trainee"
-            : `Match ${aptLbl}+ trainee aptitudes${apts.source === "override" ? " (override)" : ""}`;
+            : (alreadyMatched
+                ? `Conditions already match ${aptLbl}+ aptitudes`
+                : `Match ${aptLbl}+ trainee aptitudes${apts.source === "override" ? " (override)" : ""}`);
         matchUmaBtn.title = matchTitle;
         matchUmaBtn.setAttribute("aria-label", matchTitle);
     }
@@ -2657,10 +4303,10 @@ function renderParentPanel(session) {
                     anyBtn.type = "button";
                     anyBtn.dataset.bit = "any";
                     anyBtn.addEventListener("click", () => {
-                        const liveRunning = Boolean(state.session && state.session.runner && state.session.runner.running === true);
+                        const liveLocked = Boolean((state.session && state.session.runner && state.session.runner.running === true) || state.careerStarting);
                         const liveCfg = getParentConfig(state.session);
                         const liveMask = Number(liveCfg.filter_masks[rIdx] || full);
-                        if (liveRunning || liveMask === full) {
+                        if (liveLocked || liveMask === full) {
                             return;
                         }
                         const nextMasks = [...liveCfg.filter_masks];
@@ -2679,8 +4325,8 @@ function renderParentPanel(session) {
                         btn.type = "button";
                         btn.dataset.bit = String(bitNum);
                         btn.addEventListener("click", () => {
-                            const liveRunning = Boolean(state.session && state.session.runner && state.session.runner.running === true);
-                            if (liveRunning) {
+                            const liveLocked = Boolean((state.session && state.session.runner && state.session.runner.running === true) || state.careerStarting);
+                            if (liveLocked) {
                                 return;
                             }
                             const liveCfg = getParentConfig(state.session);
@@ -2726,20 +4372,20 @@ function renderParentPanel(session) {
                     if (bitAttr === "any") {
                         btn.classList.toggle("is-selected", isAll);
                         btn.setAttribute("aria-pressed", String(isAll));
-                        btn.disabled = running;
+                        btn.disabled = locked;
                     } else {
                         const bit = 1 << Number(bitAttr);
                         const on = !isAll && (curMask & bit) !== 0;
                         btn.classList.toggle("is-selected", on);
                         btn.setAttribute("aria-pressed", String(on));
-                        btn.disabled = running;
+                        btn.disabled = locked;
                     }
                 }
             }
         }
     }
 
-    renderParentPreferences(session, cfg, running, narrowedRows);
+    renderParentPreferences(session, cfg, locked, narrowedRows);
     const folioTabsHost = $("parent-folio-tabs");
     const nEvActive = (cfg.target_skills || []).length + Object.keys(cfg.event_locks || {}).length;
     if (folioTabsHost) {
@@ -2753,7 +4399,7 @@ function renderParentPanel(session) {
                 id: "schedule",
                 panelId: "parent-folio-schedule",
                 label: "Race Schedule",
-                meta: schedKeys.length > 0 ? String(schedKeys.length) : "",
+                meta: totalOptCount > 0 ? String(totalOptCount) : "",
             },
             {
                 id: "filters",
@@ -2784,6 +4430,7 @@ function renderParentPanel(session) {
                     if (state.parentFolio === f.id) return;
                     closeParentSkillSuggest(false);
                     state.parentFolio = f.id;
+                    state.parentCalRenderSig = "";
                     state.parentEvRenderSig = "";
                     renderParentPanel(state.session);
                 });
@@ -2818,30 +4465,101 @@ function renderParentPanel(session) {
     }
 
     if (state.parentFolio === "events") {
-        renderParentEventsBlock(session, cfg, running);
-    } else if (nEvActive > 0 && !state.parentEventsCatalog) {
+        renderParentEventsBlock(session, cfg, locked);
+    } else if (nEvActive > 0 && !state.parentEventsCatalog && !state.parentEventsError) {
         ensureParentEventsCatalog();
     }
 }
 
-async function ensureParentEventsCatalog() {
-    if (state.parentEventsCatalog || state.parentEventsLoading) {
-        return;
+function sortEventLocks(locks) {
+    const out = {};
+    if (!locks || typeof locks !== "object") return out;
+    for (const k of Object.keys(locks).sort()) {
+        out[k] = locks[k];
     }
-    state.parentEventsLoading = true;
-    try {
-        const res = await fetch("/data/parent_events.json", { cache: "no-store" });
-        if (res.ok) {
-            const data = await res.json();
-            if (data && typeof data === "object" && data.events) {
-                state.parentEventsCatalog = data;
-                state.parentEvRenderSig = "";
-                if (state.session) {
-                    renderParentPanel(state.session);
+    return out;
+}
+
+function indexParentEventsCatalog(data) {
+    if (!data || typeof data !== "object") return;
+    const skillsMap = data.skills || {};
+    const supportsMap = data.supports || {};
+    const traineesMap = data.trainees || {};
+    const indexOne = (ev) => {
+        if (!ev || typeof ev !== "object") return;
+        const parts = [sanitizeText(ev.title || "")];
+        for (const ch of ev.ch || []) {
+            if (!ch) continue;
+            if (ch.s) parts.push(sanitizeText(ch.s));
+            for (const row of ch.sk || []) {
+                if (Array.isArray(row) && row[0]) {
+                    const sm = skillsMap[String(row[0])];
+                    if (sm && sm.n) parts.push(sanitizeText(sm.n));
                 }
             }
         }
-    } catch (_e) {
+        for (const d of ev.down || []) {
+            if (Array.isArray(d) && d[0]) {
+                const sm = skillsMap[String(d[0])];
+                if (sm && sm.n) parts.push(sanitizeText(sm.n));
+            }
+        }
+        const owners = Array.isArray(ev.owners) ? ev.owners : [];
+        for (const rawId of owners) {
+            const id = String(rawId);
+            const o = ev.kind === "support"
+                ? (supportsMap[id] || traineesMap[id])
+                : (traineesMap[id] || supportsMap[id]);
+            if (o && o.n) parts.push(sanitizeText(o.n));
+        }
+        ev._searchHay = normalizeEventSearch(parts.join(" "));
+    };
+    for (const ev of Object.values(data.events || {})) indexOne(ev);
+    for (const ev of Object.values(data.overrides || {})) indexOne(ev);
+}
+
+function normalizeEventSearch(raw) {
+    return String(raw || "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .replace(/[\[\],'".\-]/g, " ")
+        .replace(/[○◎]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+async function ensureParentEventsCatalog(force) {
+    if (state.parentEventsCatalog || state.parentEventsLoading) {
+        return;
+    }
+    if (!force && state.parentEventsError) {
+        return;
+    }
+    state.parentEventsLoading = true;
+    state.parentEventsError = "";
+    try {
+        const res = await fetch("/data/parent_events.json", { cache: "no-store" });
+        if (!res.ok) {
+            throw new Error("Couldn't load events catalog.");
+        }
+        const data = await res.json();
+        if (!data || typeof data !== "object" || !data.events) {
+            throw new Error("Events catalog is empty.");
+        }
+        indexParentEventsCatalog(data);
+        state.parentEventsCatalog = data;
+        state.parentEventsLockedMemo = null;
+        state.parentEvRenderSig = "";
+        if (state.session) {
+            renderParentPanel(state.session);
+        }
+    } catch (error) {
+        state.parentEventsError = (error && error.message) ? sanitizeText(error.message) : "Couldn't load events catalog.";
+        state.parentEvRenderSig = "";
+        if (state.session) {
+            renderParentPanel(state.session);
+        }
     } finally {
         state.parentEventsLoading = false;
     }
@@ -2889,6 +4607,8 @@ function resolveParentEventLockClient(evCatalog, ev, evKey, targetSkills, eventL
     const isPalUnlock = Boolean(ev.pal_unlock);
     let candidates = choices.map((_c, idx) => idx);
     let topLabel = "";
+    let topSkillName = "";
+    let topIsChain = false;
 
     for (const rawTs of targetSkills) {
         const tSid = Number(rawTs || 0);
@@ -2943,7 +4663,9 @@ function resolveParentEventLockClient(evCatalog, ev, evKey, targetSkills, eventL
         if (winners.length < candidates.length) {
             candidates = winners;
             if (!topLabel) {
-                topLabel = `${tName}${topRank[0] === 1 ? " (chain)" : ""}`;
+                topSkillName = tName;
+                topIsChain = topRank[0] === 1;
+                topLabel = `${tName}${topIsChain ? " (chain)" : ""}`;
             }
             if (candidates.length === 1) break;
         }
@@ -2952,20 +4674,58 @@ function resolveParentEventLockClient(evCatalog, ev, evKey, targetSkills, eventL
         return null;
     }
     if (candidates.length === 1) {
-        return { idx: candidates[0], allowed: candidates, tier: "skill", label: topLabel || "Target skill" };
+        return {
+            idx: candidates[0],
+            allowed: candidates,
+            tier: "skill",
+            label: topLabel || "Target skill",
+            skillName: topSkillName || "Target skill",
+            isChain: topIsChain,
+        };
     }
-    return { idx: -1, allowed: candidates, tier: "skill", label: `${topLabel || "Target"} · Safe` };
+    return {
+        idx: -1,
+        allowed: candidates,
+        tier: "skill",
+        label: `${topLabel || "Target"} · Safe`,
+        skillName: topSkillName || "Target skill",
+        isChain: topIsChain,
+    };
 }
 
 function getActiveDeckInfo(session) {
     const career = session && session.account && session.account.career;
-    const runner = career?.active && session.runner;
+    const runner = career && career.active && session.runner;
     const cardId = String((career && career.card_id) || (runner && runner.card_id) || "");
     const rawSups = (career && Array.isArray(career.support_card_ids) && career.support_card_ids.length)
         ? career.support_card_ids
         : ((runner && Array.isArray(runner.support_card_ids)) ? runner.support_card_ids : []);
     const supportIds = rawSups.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0);
     return { cardId, supportIds };
+}
+
+function parseOwnerName(rawName) {
+    const clean = sanitizeText(rawName || "").trim();
+    const m = clean.match(/^\[([^\]]+)\]\s*(.+)$/);
+    if (m) {
+        return { name: m[2].trim(), epithet: m[1].trim() };
+    }
+    return { name: clean, epithet: "" };
+}
+
+function buildOwnerInfo(rawName, extraCount, stepText) {
+    const parsed = parseOwnerName(rawName);
+    const parts = [parsed.name];
+    if (parsed.epithet) parts.push(parsed.epithet);
+    if (extraCount > 0) parts.push(`+${extraCount} ${extraCount === 1 ? "card" : "cards"}`);
+    if (stepText) parts.push(stepText);
+    return {
+        name: parsed.name,
+        epithet: parsed.epithet,
+        extraCount: extraCount || 0,
+        stepText: stepText || "",
+        plain: parts.filter(Boolean).join(" · "),
+    };
 }
 
 function collectDeckEventRecords(evCatalog, deck) {
@@ -2980,8 +4740,9 @@ function collectDeckEventRecords(evCatalog, deck) {
             const ev = lookupEv(evKey);
             if (!ev || seen.has(evKey)) continue;
             seen.add(evKey);
-            const stepTag = ev.sec === "chain" && ev.step > 0 ? ` · Chain ${ev.step}` : (ev.sec === "date" && ev.step > 0 ? ` · Date ${ev.step}` : "");
-            out.push({ key: evKey, ev, ownerLabel: `${sanitizeText(sup.n)}${stepTag}`, group: "deck" });
+            const stepText = ev.sec === "chain" && ev.step > 0 ? `Chain ${ev.step}` : (ev.sec === "date" && ev.step > 0 ? `Date ${ev.step}` : "");
+            const ownerInfo = buildOwnerInfo(sup.n, 0, stepText);
+            out.push({ key: evKey, ev, ownerLabel: ownerInfo.plain, ownerInfo, group: "deck" });
         }
     }
     if (deck.cardId) {
@@ -2991,13 +4752,15 @@ function collectDeckEventRecords(evCatalog, deck) {
                 const ev = lookupEv(evKey);
                 if (!ev || seen.has(evKey)) continue;
                 seen.add(evKey);
-                out.push({ key: evKey, ev, ownerLabel: sanitizeText(tr.n), group: "deck" });
+                const ownerInfo = buildOwnerInfo(tr.n, 0, "");
+                out.push({ key: evKey, ev, ownerLabel: ownerInfo.plain, ownerInfo, group: "deck" });
             }
         }
     }
     const leg = evCatalog.events && evCatalog.events["400005105"];
     if (leg && !seen.has("400005105")) {
-        out.push({ key: "400005105", ev: leg, ownerLabel: "Grand Masters · T78", group: "scenario" });
+        const ownerInfo = { name: "Grand Masters", epithet: "", extraCount: 0, stepText: "T78", plain: "Grand Masters · T78" };
+        out.unshift({ key: "400005105", ev: leg, ownerLabel: ownerInfo.plain, ownerInfo, group: "scenario" });
     }
     return out;
 }
@@ -3009,31 +4772,104 @@ function eventHasPositiveSkill(ev) {
     return false;
 }
 
-function ownerLabelForEvent(evCatalog, evKey, ev, deck) {
-    if (!ev) return "";
-    if (ev.kind === "scenario") return "Grand Masters · T78";
-    const stepTag = ev.sec === "chain" && ev.step > 0 ? ` · Chain ${ev.step}` : (ev.sec === "date" && ev.step > 0 ? ` · Date ${ev.step}` : "");
+function ownerInfoForEvent(evCatalog, evKey, ev, deck, deckSet) {
+    if (!ev) return { name: "", epithet: "", extraCount: 0, stepText: "", plain: "" };
+    if (ev.kind === "scenario") {
+        return { name: "Grand Masters", epithet: "", extraCount: 0, stepText: "T78", plain: "Grand Masters · T78" };
+    }
+    const stepText = ev.sec === "chain" && ev.step > 0 ? `Chain ${ev.step}` : (ev.sec === "date" && ev.step > 0 ? `Date ${ev.step}` : "");
     if (evKey.includes(":")) {
         const oid = evKey.split(":")[1];
         const o = (evCatalog.supports && evCatalog.supports[oid]) || (evCatalog.trainees && evCatalog.trainees[oid]);
-        if (o && o.n) return `${sanitizeText(o.n)}${stepTag}`;
+        if (o && o.n) return buildOwnerInfo(o.n, 0, stepText);
     }
     const owners = Array.isArray(ev.owners) ? ev.owners : [];
     if (owners.length) {
-        const deckSet = new Set([
+        const activeDeckSet = deckSet || new Set([
             ...((deck && Array.isArray(deck.supportIds)) ? deck.supportIds.map(String) : []),
             ...(deck && deck.cardId ? [String(deck.cardId)] : []),
         ]);
-        const preferredId = owners.map(String).find((id) => deckSet.has(id)) || String(owners[0]);
+        const preferredId = owners.map(String).find((id) => activeDeckSet.has(id)) || String(owners[0]);
         const o = ev.kind === "support"
             ? (evCatalog.supports && evCatalog.supports[preferredId])
             : (evCatalog.trainees && evCatalog.trainees[preferredId]);
         if (o && o.n) {
-            const extra = owners.length > 1 && !deckSet.has(preferredId) ? ` (+${owners.length - 1})` : "";
-            return `${sanitizeText(o.n)}${extra}${stepTag}`;
+            const extraCount = owners.length > 1 && !activeDeckSet.has(preferredId) ? owners.length - 1 : 0;
+            return buildOwnerInfo(o.n, extraCount, stepText);
         }
     }
-    return ev.kind === "support" ? "Support" : "Trainee";
+    const fallbackName = ev.kind === "support" ? "Support" : "Trainee";
+    return buildOwnerInfo(fallbackName, 0, stepText);
+}
+
+function ownerLabelForEvent(evCatalog, evKey, ev, deck, deckSet) {
+    return ownerInfoForEvent(evCatalog, evKey, ev, deck, deckSet).plain;
+}
+
+function buildOwnerLineNode(ownerInfo, autoSrcText, downInfo) {
+    const wrap = make("span", "parent-ev-owner");
+    if (ownerInfo && ownerInfo.name) {
+        wrap.append(make("span", "parent-ev-owner-name", ownerInfo.name));
+    }
+    if (ownerInfo && ownerInfo.epithet) {
+        wrap.append(make("span", "parent-ev-owner-ep", ownerInfo.epithet));
+    }
+    if (ownerInfo && ownerInfo.extraCount > 0) {
+        wrap.append(make("span", "parent-ev-owner-meta", `+${ownerInfo.extraCount} ${ownerInfo.extraCount === 1 ? "card" : "cards"}`));
+    }
+    if (ownerInfo && ownerInfo.stepText) {
+        wrap.append(make("span", "parent-ev-owner-chain", ownerInfo.stepText));
+    }
+    if (autoSrcText) {
+        wrap.append(make("span", "parent-ev-auto-src", `· for ${autoSrcText}`));
+    }
+    if (downInfo && downInfo.text) {
+        const downCls = `parent-ev-owner-down${downInfo.cutsChain ? " is-neg" : (downInfo.isGold ? " is-gold" : "")}`;
+        wrap.append(make("span", downCls, "\u2192 " + downInfo.text));
+    }
+    return wrap;
+}
+
+function appendStructuredOutcomeText(container, rawText, targetSkillNames) {
+    const text = sanitizeText(rawText || "");
+    const clauses = text.split(" · ");
+    const negRe = /^(?:rng:\s*)?(?:ends chain|rng end chain|debuff risk|practice poor|slacker|slow metabolism|migraine|night owl|(?:mood|bond|en|energy|spd|sta|pow|gut|wit|pt|fans?)\s*-\d+)$/i;
+    clauses.forEach((clause, cIdx) => {
+        if (cIdx > 0) {
+            container.append(document.createTextNode(" · "));
+        }
+        const subs = clause.split(", ");
+        subs.forEach((sub, sIdx) => {
+            if (sIdx > 0) {
+                container.append(document.createTextNode(", "));
+            }
+            const trimmed = sub.trim();
+            if (negRe.test(trimmed) || /^(?:ends chain|rng end chain)\b/i.test(trimmed)) {
+                container.append(make("span", "is-neg", sub));
+                return;
+            }
+            let matched = false;
+            if (targetSkillNames && targetSkillNames.length) {
+                const low = sub.toLowerCase();
+                for (const name of targetSkillNames) {
+                    if (!name) continue;
+                    const idx = low.indexOf(name.toLowerCase());
+                    if (idx !== -1) {
+                        if (idx > 0) container.append(document.createTextNode(sub.slice(0, idx)));
+                        container.append(make("span", "is-skill-hit", sub.slice(idx, idx + name.length)));
+                        if (idx + name.length < sub.length) {
+                            container.append(document.createTextNode(sub.slice(idx + name.length)));
+                        }
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched) {
+                container.append(document.createTextNode(sub));
+            }
+        });
+    });
 }
 
 function positionParentSkillSuggest() {
@@ -3046,11 +4882,12 @@ function positionParentSkillSuggest() {
     const viewLeft = vv ? vv.offsetLeft : 0;
     const viewW = vv ? vv.width : window.innerWidth;
     const viewH = vv ? vv.height : window.innerHeight;
+    const insets = readSafeAreaInsets();
     const topbar = document.querySelector(".topbar");
     const tbRect = topbar ? topbar.getBoundingClientRect() : null;
     const topbarBottom = tbRect && tbRect.height > 0 && tbRect.bottom > 0 ? tbRect.bottom : 0;
-    const safeTop = Math.max(viewTop + 8, topbarBottom + 4);
-    let safeBottom = viewTop + viewH - 8;
+    const safeTop = Math.max(viewTop + Math.max(8, insets.top), topbarBottom + 4);
+    let safeBottom = viewTop + viewH - Math.max(8, insets.bottom);
     const dock = document.querySelector("#dashboard-book .stage-cmd-row");
     if (dock) {
         const dockStyle = window.getComputedStyle(dock);
@@ -3061,17 +4898,27 @@ function positionParentSkillSuggest() {
             }
         }
     }
-    if (rect.bottom <= topbarBottom || rect.top >= safeBottom || (rect.width === 0 && rect.height === 0)) {
+    const isInputFocused = document.activeElement === input;
+    if (rect.width === 0 && rect.height === 0) {
         closeParentSkillSuggest(false);
         return;
     }
-    const maxW = Math.max(180, viewW - 16);
+    if (!isInputFocused && (rect.bottom <= topbarBottom || rect.top >= safeBottom)) {
+        closeParentSkillSuggest(false);
+        return;
+    }
+    const padL = Math.max(8, insets.left);
+    const padR = Math.max(8, insets.right);
+    const maxW = Math.max(180, viewW - padL - padR);
     const width = Math.min(maxW, Math.max(Math.ceil(rect.width), Math.min(384, maxW)));
-    const left = Math.max(viewLeft + 8, Math.min(rect.left, viewLeft + viewW - width - 8));
-    const spaceBelow = Math.max(0, safeBottom - rect.bottom - 6);
-    const spaceAbove = Math.max(0, rect.top - safeTop - 6);
-    const flipUp = spaceBelow < 180 && spaceAbove > spaceBelow;
-    const maxH = Math.max(96, Math.min(232, flipUp ? spaceAbove : spaceBelow));
+    const left = Math.max(viewLeft + padL, Math.min(rect.left, viewLeft + viewW - width - padR));
+    const clampedBottom = Math.min(safeBottom, Math.max(safeTop, rect.bottom));
+    const clampedTop = Math.min(safeBottom, Math.max(safeTop, rect.top));
+    const spaceBelow = Math.max(0, safeBottom - clampedBottom - 6);
+    const spaceAbove = Math.max(0, clampedTop - safeTop - 6);
+    const flipUp = spaceBelow < 160 && spaceAbove > spaceBelow;
+    const availH = Math.max(96, flipUp ? spaceAbove : spaceBelow);
+    const maxH = Math.min(232, Math.max(96, Math.min(availH, safeBottom - safeTop)));
     suggestHost.style.position = "fixed";
     suggestHost.style.zIndex = "35";
     suggestHost.style.left = Math.round(left) + "px";
@@ -3079,10 +4926,11 @@ function positionParentSkillSuggest() {
     suggestHost.style.maxHeight = Math.floor(maxH) + "px";
     if (flipUp) {
         const h = Math.min(suggestHost.scrollHeight || maxH, maxH);
-        suggestHost.style.top = Math.max(safeTop, Math.round(rect.top - h - 4)) + "px";
+        suggestHost.style.top = Math.max(safeTop, Math.round(clampedTop - h - 4)) + "px";
         suggestHost.style.bottom = "auto";
     } else {
-        suggestHost.style.top = Math.round(rect.bottom + 4) + "px";
+        const nextTop = Math.min(Math.max(safeTop, Math.round(clampedBottom + 4)), Math.max(safeTop, Math.round(safeBottom - maxH)));
+        suggestHost.style.top = nextTop + "px";
         suggestHost.style.bottom = "auto";
     }
 }
@@ -3134,27 +4982,64 @@ function closeParentSkillSuggest(keepFocus) {
 function renderParentEventsBlock(session, cfg, running) {
     const block = $("parent-events-block");
     if (!block) return;
+    const clearBtn = $("parent-ev-clear-btn");
+    const unpinAllBtn = $("parent-ev-unpin-all-btn");
+    const skillInput = $("parent-skill-search");
+    const skillReset = $("parent-skill-search-reset");
+    const evSearchInput = $("parent-event-search");
+    const evSearchReset = $("parent-event-search-reset");
+    const deckToggleBtn = $("parent-deck-skills-toggle");
+    if (skillInput) skillInput.disabled = Boolean(running);
+    if (deckToggleBtn) deckToggleBtn.disabled = Boolean(running);
+    if (skillReset) skillReset.hidden = !String(state.parentSkillSearch || "");
+    if (evSearchReset) evSearchReset.hidden = !String(state.parentEvSearch || "");
+
     if (!state.parentEventsCatalog) {
-        ensureParentEventsCatalog();
+        if (clearBtn) {
+            clearBtn.disabled = true;
+            disarmInlineConfirm(clearBtn);
+        }
+        if (unpinAllBtn) {
+            unpinAllBtn.disabled = true;
+            disarmInlineConfirm(unpinAllBtn);
+        }
         const list = $("parent-event-list");
-        if (list && !list.childElementCount) {
+        if (state.parentEventsError) {
+            if (list) {
+                list.innerHTML = "";
+                const errWrap = make("div", "parent-pick-empty");
+                errWrap.append(make("span", "", state.parentEventsError));
+                const retryBtn = make("button", "ink-action-btn", "Retry");
+                retryBtn.type = "button";
+                retryBtn.addEventListener("click", () => {
+                    ensureParentEventsCatalog(true);
+                    renderParentEventsBlock(state.session, getParentConfig(state.session), Boolean((state.session && state.session.runner && state.session.runner.running === true) || state.careerStarting));
+                });
+                errWrap.append(retryBtn);
+                list.append(errWrap);
+            }
+            return;
+        }
+        ensureParentEventsCatalog(false);
+        if (list) {
             list.innerHTML = "";
-            list.append(make("div", "parent-pick-empty", "Loading events…"));
+            list.append(make("div", "parent-pick-empty", "Loading events..."));
         }
         return;
     }
 
-    if (!state.parentShop) loadParentShop();
+    if (!state.parentShop && !state.parentShopError) loadParentShop();
     const evCatalog = state.parentEventsCatalog;
     const skillsMap = evCatalog.skills || {};
     const targetSkills = cfg.target_skills || [];
     const eventLocks = cfg.event_locks || {};
+    const sortedLocks = sortEventLocks(eventLocks);
     const deck = getActiveDeckInfo(session);
     const hasDeck = deck.supportIds.length > 0 || Boolean(deck.cardId);
 
-    const sig = JSON.stringify({
+    const buildSig = (limVal) => JSON.stringify({
         ts: targetSkills,
-        el: eventLocks,
+        el: sortedLocks,
         deck,
         tab: state.parentEvTab,
         so: state.parentEvSkillOnly,
@@ -3162,9 +5047,11 @@ function renderParentEventsBlock(session, cfg, running) {
         sf: state.parentSkillFocused,
         eq: state.parentEvSearch,
         dkOpen: state.parentDeckSkillsOpen,
-        lim: state.parentEvLimit,
+        lim: limVal,
         running,
+        shopLoaded: Boolean(state.parentShop && state.parentShop.size > 0),
     });
+    const sig = buildSig(state.parentEvLimit);
     if (sig === state.parentEvRenderSig) {
         return;
     }
@@ -3179,7 +5066,7 @@ function renderParentEventsBlock(session, cfg, running) {
     }
 
     const nSkills = targetSkills.length;
-    const nLocks = Object.keys(eventLocks).length;
+    const nLocks = Object.keys(sortedLocks).length;
     const statsEl = $("parent-ev-stats");
     if (statsEl) {
         const bits = [];
@@ -3187,26 +5074,42 @@ function renderParentEventsBlock(session, cfg, running) {
         if (nLocks > 0) bits.push(`${nLocks} pinned`);
         statsEl.textContent = bits.join(" · ");
     }
-    const clearBtn = $("parent-ev-clear-btn");
-    const hasAnyEvConfig = nSkills > 0 || nLocks > 0;
-    const evHead = (clearBtn && clearBtn.closest(".parent-block-head")) || block.querySelector(":scope > .parent-block-head");
     if (clearBtn) {
-        clearBtn.disabled = running || !hasAnyEvConfig;
-        clearBtn.hidden = !hasAnyEvConfig;
+        clearBtn.hidden = nSkills === 0;
+        clearBtn.disabled = running || nSkills === 0;
+        setInlineConfirmLabels(
+            clearBtn,
+            "Clear skills",
+            `Clear ${nSkills}?`,
+            `Clear ${nSkills} target skill${nSkills === 1 ? "" : "s"}`,
+            `Confirm clearing ${nSkills} target skill${nSkills === 1 ? "" : "s"}`
+        );
         if (clearBtn.hidden || clearBtn.disabled) disarmInlineConfirm(clearBtn);
     }
-    if (evHead) {
-        evHead.hidden = !hasAnyEvConfig;
-        evHead.classList.toggle("is-empty", !hasAnyEvConfig);
+    if (unpinAllBtn) {
+        unpinAllBtn.hidden = nLocks === 0;
+        unpinAllBtn.disabled = running || nLocks === 0;
+        setInlineConfirmLabels(
+            unpinAllBtn,
+            "Unpin all",
+            `Unpin ${nLocks}?`,
+            `Unpin all ${nLocks} pinned event choice${nLocks === 1 ? "" : "s"}`,
+            `Confirm unpinning ${nLocks} event choice${nLocks === 1 ? "" : "s"}`
+        );
+        if (unpinAllBtn.hidden || unpinAllBtn.disabled) disarmInlineConfirm(unpinAllBtn);
     }
 
+    const deckSet = new Set([
+        ...deck.supportIds.map(String),
+        ...(deck.cardId ? [String(deck.cardId)] : []),
+    ]);
     const deckRecords = collectDeckEventRecords(evCatalog, deck);
     const scopedKeys = new Map();
     for (const rec of deckRecords) {
         if (rec.ev.kind !== "support" || rec.key.includes(":")) continue;
-        const owner = deck.supportIds.find(id => (rec.ev.owners || []).includes(Number(id)));
+        const owner = deck.supportIds.find((id) => (rec.ev.owners || []).includes(Number(id)));
         const scoped = `${rec.key}:${owner}`;
-        if (owner && Object.prototype.hasOwnProperty.call(eventLocks, scoped)) {
+        if (owner && Object.prototype.hasOwnProperty.call(sortedLocks, scoped)) {
             scopedKeys.set(rec.key, scoped);
             rec.key = scoped;
         }
@@ -3224,23 +5127,48 @@ function renderParentEventsBlock(session, cfg, running) {
     }
 
     const suggestHost = $("parent-skill-suggest");
-    const skillInput = $("parent-skill-search");
-    const sq = String(state.parentSkillSearch || "").trim().toLowerCase();
+    const sqRaw = String(state.parentSkillSearch || "").trim();
+    const sqTokens = normalizeEventSearch(sqRaw).split(" ").filter(Boolean);
     if (suggestHost) {
         suggestHost.innerHTML = "";
-        if (state.parentSkillFocused) {
+        if (state.parentSkillFocused && !running) {
             const targetSet = new Set(targetSkills);
             const matches = [];
+            const matchedSids = new Set();
             for (const [sidStr, meta] of Object.entries(skillsMap)) {
                 const sid = Number(sidStr);
                 if (targetSet.has(sid)) continue;
                 const nm = sanitizeText(meta.n || "");
-                if (sq && !nm.toLowerCase().includes(sq)) continue;
+                if (sqTokens.length) {
+                    const hay = normalizeEventSearch(nm);
+                    if (!sqTokens.every((tok) => hay.includes(tok))) continue;
+                }
                 const inDeck = deckSkillIds.has(sid) ? 1 : 0;
-                matches.push({ sid, nm, r: Number(meta.r || 1), inDeck });
+                matchedSids.add(sid);
+                matches.push({ sid, nm, r: Number(meta.r || 1), inDeck, aliasOf: "" });
+            }
+            if (sqTokens.length > 0 && state.parentShop && state.parentShop.size > 0) {
+                for (const gold of state.parentShop.values()) {
+                    if (gold.rarity !== 2 || !gold.lower || skillsMap[String(gold.id)]) continue;
+                    const gHay = normalizeEventSearch(gold.name || "");
+                    if (!sqTokens.every((tok) => gHay.includes(tok))) continue;
+                    let baseSid = 0;
+                    for (let prev = state.parentShop.get(gold.lower); prev; prev = state.parentShop.get(prev.lower)) {
+                        if (skillsMap[String(prev.id)]) {
+                            baseSid = Number(prev.id);
+                            break;
+                        }
+                    }
+                    if (!baseSid || targetSet.has(baseSid) || matchedSids.has(baseSid)) continue;
+                    matchedSids.add(baseSid);
+                    const baseMeta = skillsMap[String(baseSid)];
+                    const nm = sanitizeText((baseMeta && baseMeta.n) || "");
+                    const inDeck = deckSkillIds.has(baseSid) ? 1 : 0;
+                    matches.push({ sid: baseSid, nm, r: Number((baseMeta && baseMeta.r) || 1), inDeck, aliasOf: gold.name });
+                }
             }
             matches.sort((a, b) => (b.inDeck - a.inDeck) || (b.r - a.r) || a.nm.localeCompare(b.nm));
-            const top = matches.slice(0, sq ? 18 : 10);
+            const top = matches.slice(0, sqTokens.length ? 18 : 10);
             if (top.length) {
                 suggestHost.hidden = false;
                 top.forEach((m, optIdx) => {
@@ -3250,9 +5178,12 @@ function renderParentEventsBlock(session, cfg, running) {
                     btn.setAttribute("role", "option");
                     btn.setAttribute("aria-selected", "false");
                     btn.disabled = running;
-                    const icon = state.parentShop?.get(m.sid)?.icon;
+                    const icon = state.parentShop && state.parentShop.get(m.sid) ? state.parentShop.get(m.sid).icon : "";
                     if (icon) btn.append(parentSkillIcon(icon));
                     btn.append(make("span", "", m.nm));
+                    if (m.aliasOf) {
+                        btn.append(make("span", "parent-ev-skill-alias", "Base of " + m.aliasOf));
+                    }
                     if (m.inDeck) {
                         btn.append(make("span", "parent-ev-tag", "Deck"));
                     }
@@ -3266,9 +5197,14 @@ function renderParentEventsBlock(session, cfg, running) {
                             skillInput.value = "";
                             skillInput.setAttribute("aria-expanded", "false");
                             skillInput.removeAttribute("aria-activedescendant");
-                            skillInput.blur();
                         }
-                        saveParentConfig({ target_skills: [...targetSkills, m.sid] });
+                        if (skillReset) skillReset.hidden = true;
+                        suggestHost.hidden = true;
+                        const liveCfg = getParentConfig(state.session);
+                        const liveTs = liveCfg.target_skills || [];
+                        if (!liveTs.includes(m.sid)) {
+                            saveParentConfig({ target_skills: [...liveTs, m.sid] });
+                        }
                     });
                     suggestHost.append(btn);
                 });
@@ -3276,7 +5212,7 @@ function renderParentEventsBlock(session, cfg, running) {
                 if (skillInput) skillInput.setAttribute("aria-expanded", "true");
                 positionParentSkillSuggest();
                 syncParentSkillSuggestActive();
-            } else if (sq) {
+            } else if (sqTokens.length) {
                 suggestHost.hidden = false;
                 suggestHost.append(make("div", "parent-pick-empty", "No matching skills"));
                 state.parentSkillActiveIdx = -1;
@@ -3318,7 +5254,7 @@ function renderParentEventsBlock(session, cfg, running) {
             const skillName = sanitizeText(meta.n || `Skill ${sid}`);
             const chip = make("div", `parent-skill-chip${Number(meta.r || 1) === 2 ? " is-gold" : ""}`);
             chip.append(make("span", "parent-skill-rank", String(idx + 1)));
-            const icon = state.parentShop?.get(sid)?.icon;
+            const icon = state.parentShop && state.parentShop.get(sid) ? state.parentShop.get(sid).icon : "";
             if (icon) chip.append(parentSkillIcon(icon));
             chip.append(make("span", "parent-skill-name", skillName));
             if (targetSkills.length > 1) {
@@ -3349,10 +5285,12 @@ function renderParentEventsBlock(session, cfg, running) {
             const rmBtn = make("button", "parent-chip-act is-rm", "×");
             rmBtn.type = "button";
             rmBtn.dataset.tsAct = `${sid}:rm`;
+            rmBtn.dataset.tsIdx = String(idx);
             rmBtn.disabled = running;
             rmBtn.setAttribute("aria-label", `Remove ${skillName}`);
             rmBtn.addEventListener("click", () => {
                 if (running) return;
+                state.parentSkillRemovedIdx = idx;
                 saveParentConfig({ target_skills: targetSkills.filter((x) => x !== sid) });
             });
             chip.append(rmBtn);
@@ -3361,7 +5299,6 @@ function renderParentEventsBlock(session, cfg, running) {
     }
 
     const deckToggleWrap = $("parent-deck-skills-toggle-wrap");
-    const deckToggleBtn = $("parent-deck-skills-toggle");
     const deckSkillsWrap = $("parent-deck-skills-wrap");
     const deckSkillsList = $("parent-deck-skills-list");
     if (deckSkillsWrap && deckSkillsList) {
@@ -3384,7 +5321,7 @@ function renderParentEventsBlock(session, cfg, running) {
                 for (const item of availDeckSkills) {
                     const btn = make("button", `parent-ev-skill-btn${item.r === 2 ? " is-gold" : ""}`);
                     btn.dataset.deckSid = String(item.sid);
-                    const icon = state.parentShop?.get(item.sid)?.icon;
+                    const icon = state.parentShop && state.parentShop.get(item.sid) ? state.parentShop.get(item.sid).icon : "";
                     if (icon) btn.append(parentSkillIcon(icon));
                     btn.append(make("span", "", item.n.replace(/ ([○◎])/g, "\u00a0$1")));
                     btn.type = "button";
@@ -3402,76 +5339,124 @@ function renderParentEventsBlock(session, cfg, running) {
         }
     }
 
-    const activeTab = (!hasDeck && state.parentEvTab === "deck" && !state.parentEvSearch)
+    const activeTab = (!hasDeck && state.parentEvTab === "deck")
         ? (nLocks > 0 || nSkills > 0 ? "locked" : "all")
         : state.parentEvTab;
 
     const allEventsLookup = (k) => {
-        if (evCatalog.overrides?.[k]) return evCatalog.overrides[k];
-        const [sid, owner] = k.split(":");
-        const ev = evCatalog.events?.[sid];
-        if (owner && !ev?.owners?.includes(Number(owner))) return null;
+        if (evCatalog.overrides && evCatalog.overrides[k]) return evCatalog.overrides[k];
+        const parts = k.split(":");
+        const sid = parts[0];
+        const owner = parts[1];
+        const ev = evCatalog.events && evCatalog.events[sid];
+        if (owner && (!ev || !ev.owners || !ev.owners.includes(Number(owner)))) return null;
         return ev;
     };
     const ovSids = new Set(Object.keys(evCatalog.overrides || {}).map((k) => k.split(":")[0]));
 
     const deckKeySet = new Set(deckRecords.map((r) => r.key));
-    const lockedRecords = [];
-    const seenLocked = new Set();
-    for (const evKey of Object.keys(eventLocks)) {
-        const ev = allEventsLookup(evKey);
-        if (!ev || seenLocked.has(evKey)) continue;
-        seenLocked.add(evKey);
-        lockedRecords.push({
-            key: evKey,
-            ev,
-            ownerLabel: ownerLabelForEvent(evCatalog, evKey, ev, deck),
-            prio: deckKeySet.has(evKey) ? 0 : 1,
-        });
-    }
-    if (targetSkills.length) {
-        for (const rec of deckRecords) {
-            if (seenLocked.has(rec.key)) continue;
-            const res = resolveParentEventLockClient(evCatalog, rec.ev, rec.key, targetSkills, eventLocks);
-            if (res && res.tier === "skill") {
-                seenLocked.add(rec.key);
-                lockedRecords.push({ key: rec.key, ev: rec.ev, ownerLabel: rec.ownerLabel, prio: 2 });
+    const deckBaseSet = new Set(deckRecords.map((r) => String(r.ev.sid)));
+    const memoKey = JSON.stringify({ ts: targetSkills, el: sortedLocks, deck });
+    let lockedRecords;
+    if (state.parentEventsLockedMemo && state.parentEventsLockedMemo.catalog === evCatalog && state.parentEventsLockedMemo.key === memoKey) {
+        lockedRecords = state.parentEventsLockedMemo.records;
+    } else {
+        lockedRecords = [];
+        const seenLocked = new Set();
+        for (const evKey of Object.keys(sortedLocks)) {
+            const ev = allEventsLookup(evKey);
+            if (!ev || seenLocked.has(evKey)) continue;
+            seenLocked.add(evKey);
+            const inDeck = hasDeck && (deckKeySet.has(evKey) || deckBaseSet.has(String(ev.sid)));
+            const ownerInfo = ownerInfoForEvent(evCatalog, evKey, ev, deck, deckSet);
+            lockedRecords.push({
+                key: evKey,
+                ev,
+                ownerLabel: ownerInfo.plain,
+                ownerInfo,
+                prio: inDeck ? 0 : 2,
+            });
+        }
+        if (targetSkills.length) {
+            for (const rec of deckRecords) {
+                if (seenLocked.has(rec.key)) continue;
+                const res = resolveParentEventLockClient(evCatalog, rec.ev, rec.key, targetSkills, sortedLocks);
+                if (res && res.tier === "skill") {
+                    seenLocked.add(rec.key);
+                    lockedRecords.push({ key: rec.key, ev: rec.ev, ownerLabel: rec.ownerLabel, ownerInfo: rec.ownerInfo, prio: 1 });
+                }
+            }
+            const scanPool = [];
+            for (const [k, ev] of Object.entries(evCatalog.overrides || {})) scanPool.push([k, ev]);
+            for (const [k, ev] of Object.entries(evCatalog.events || {})) {
+                if (ovSids.has(k)) continue;
+                scanPool.push([scopedKeys.get(k) || k, ev]);
+            }
+            for (const [evKey, ev] of scanPool) {
+                if (seenLocked.has(evKey)) continue;
+                const res = resolveParentEventLockClient(evCatalog, ev, evKey, targetSkills, sortedLocks);
+                if (res && res.tier === "skill") {
+                    seenLocked.add(evKey);
+                    const ownerInfo = ownerInfoForEvent(evCatalog, evKey, ev, deck, deckSet);
+                    lockedRecords.push({
+                        key: evKey,
+                        ev,
+                        ownerLabel: ownerInfo.plain,
+                        ownerInfo,
+                        prio: 3,
+                    });
+                }
             }
         }
-        const scanPool = [];
-        for (const [k, ev] of Object.entries(evCatalog.overrides || {})) scanPool.push([k, ev]);
+        lockedRecords.sort((a, b) => a.prio - b.prio);
+        state.parentEventsLockedMemo = { catalog: evCatalog, key: memoKey, records: lockedRecords };
+    }
+
+    const eqRaw = String(state.parentEvSearch || "").trim();
+    const eqTokens = normalizeEventSearch(eqRaw).split(" ").filter(Boolean);
+    const matchesEvQuery = (rec) => {
+        if (!eqTokens.length) return true;
+        const ev = rec.ev;
+        const hay = (ev._searchHay || "") + " " + normalizeEventSearch(rec.ownerLabel || "");
+        return eqTokens.every((tok) => hay.includes(tok));
+    };
+
+    let allPool = null;
+    const getAllPool = () => {
+        if (allPool) return allPool;
+        const pool = [];
+        for (const [k, ev] of Object.entries(evCatalog.overrides || {})) {
+            const ownerInfo = ownerInfoForEvent(evCatalog, k, ev, deck, deckSet);
+            pool.push({ key: k, ev, ownerLabel: ownerInfo.plain, ownerInfo });
+        }
         for (const [k, ev] of Object.entries(evCatalog.events || {})) {
             if (ovSids.has(k)) continue;
-            scanPool.push([scopedKeys.get(k) || k, ev]);
+            const key = scopedKeys.get(k) || k;
+            const ownerInfo = ownerInfoForEvent(evCatalog, key, ev, deck, deckSet);
+            pool.push({ key, ev, ownerLabel: ownerInfo.plain, ownerInfo });
         }
-        for (const [evKey, ev] of scanPool) {
-            if (seenLocked.has(evKey)) continue;
-            const res = resolveParentEventLockClient(evCatalog, ev, evKey, targetSkills, eventLocks);
-            if (res && res.tier === "skill") {
-                seenLocked.add(evKey);
-                lockedRecords.push({
-                    key: evKey,
-                    ev,
-                    ownerLabel: ownerLabelForEvent(evCatalog, evKey, ev, deck),
-                    prio: 3,
-                });
-            }
-        }
-    }
-    lockedRecords.sort((a, b) => a.prio - b.prio);
+        allPool = pool;
+        return pool;
+    };
 
-    const deckVisibleCount = deckRecords.filter((rec) => {
-        const isPinned = Object.prototype.hasOwnProperty.call(eventLocks, rec.key) ||
-            Object.prototype.hasOwnProperty.call(eventLocks, String(rec.ev.sid));
-        return !state.parentEvSkillOnly || isPinned || eventHasPositiveSkill(rec.ev);
+    const countVisible = (list, applySkillOnly) => list.filter((rec) => {
+        if (!matchesEvQuery(rec)) return false;
+        if (!applySkillOnly) return true;
+        const isPinned = Object.prototype.hasOwnProperty.call(sortedLocks, rec.key) ||
+            Object.prototype.hasOwnProperty.call(sortedLocks, String(rec.ev.sid));
+        return isPinned || eventHasPositiveSkill(rec.ev);
     }).length;
+
+    const deckVisibleCount = hasDeck ? countVisible(deckRecords, Boolean(state.parentEvSkillOnly)) : 0;
+    const lockedVisibleCount = eqTokens.length ? countVisible(lockedRecords, false) : lockedRecords.length;
+    const allVisibleCount = eqTokens.length ? countVisible(getAllPool(), Boolean(state.parentEvSkillOnly)) : 0;
 
     const tabsHost = $("parent-ev-tabs");
     if (tabsHost) {
         const tabs = [
-            { id: "deck", label: "Deck", count: hasDeck ? deckVisibleCount : 0 },
-            { id: "locked", label: "Active", count: lockedRecords.length },
-            { id: "all", label: "All", count: 0 },
+            { id: "deck", label: "Deck", count: hasDeck ? deckVisibleCount : 0, disabled: !hasDeck },
+            { id: "locked", label: "Active", count: lockedVisibleCount, disabled: false },
+            { id: "all", label: "All", count: eqTokens.length ? allVisibleCount : 0, disabled: false },
         ];
         if (!tabsHost.childElementCount) {
             for (const t of tabs) {
@@ -3484,6 +5469,7 @@ function renderParentEventsBlock(session, cfg, running) {
                 numSpan.hidden = true;
                 btn.append(numSpan);
                 btn.addEventListener("click", () => {
+                    if (btn.disabled) return;
                     state.parentEvTab = t.id;
                     state.parentEvLimit = 24;
                     renderParentPanel(state.session);
@@ -3496,146 +5482,301 @@ function renderParentEventsBlock(session, cfg, running) {
             const t = tabs[idx];
             if (!t) return;
             const isAct = activeTab === t.id;
+            btn.disabled = Boolean(t.disabled);
+            btn.title = t.disabled ? "Start a career to view deck events" : "";
             btn.classList.toggle("is-active", isAct);
             btn.setAttribute("aria-selected", String(isAct));
             btn.tabIndex = isAct ? 0 : -1;
             const numSpan = btn.querySelector(".parent-tab-num");
             if (numSpan) {
-                numSpan.hidden = t.count <= 0;
-                numSpan.textContent = t.count > 0 ? String(t.count) : "";
+                const isSearchBadge = Boolean(eqTokens.length && !t.disabled);
+                numSpan.classList.toggle("is-search", isSearchBadge);
+                numSpan.hidden = isSearchBadge ? false : t.count <= 0;
+                numSpan.textContent = (isSearchBadge || t.count > 0) ? String(t.count) : "";
             }
         });
     }
 
-    if ($("parent-ev-skill-only-btn")) {
+    const skillOnlyBtn = $("parent-ev-skill-only-btn");
+    if (skillOnlyBtn) {
+        skillOnlyBtn.hidden = activeTab === "locked";
         setToggle("parent-ev-skill-only-btn", Boolean(state.parentEvSkillOnly));
     }
 
-    const eq = String(state.parentEvSearch || "").trim().toLowerCase();
     let rows = [];
     if (activeTab === "deck") {
         rows = deckRecords;
     } else if (activeTab === "locked") {
         rows = lockedRecords;
     } else {
-        const pool = [];
-        for (const [k, ev] of Object.entries(evCatalog.overrides || {})) {
-            pool.push({ key: k, ev, ownerLabel: ownerLabelForEvent(evCatalog, k, ev, deck) });
-        }
-        for (const [k, ev] of Object.entries(evCatalog.events || {})) {
-            if (ovSids.has(k)) continue;
-            const key = scopedKeys.get(k) || k;
-            pool.push({ key, ev, ownerLabel: ownerLabelForEvent(evCatalog, key, ev, deck) });
-        }
-        rows = pool;
+        rows = getAllPool();
     }
 
+    let hiddenBySkillOnly = 0;
     const filtered = rows.filter((rec) => {
+        if (!matchesEvQuery(rec)) return false;
         const ev = rec.ev;
-        const isPinned = Object.prototype.hasOwnProperty.call(eventLocks, rec.key) ||
-            Object.prototype.hasOwnProperty.call(eventLocks, String(ev.sid));
+        const isPinned = Object.prototype.hasOwnProperty.call(sortedLocks, rec.key) ||
+            Object.prototype.hasOwnProperty.call(sortedLocks, String(ev.sid));
         if (state.parentEvSkillOnly && activeTab !== "locked" && !isPinned && !eventHasPositiveSkill(ev)) {
+            hiddenBySkillOnly += 1;
             return false;
-        }
-        if (eq) {
-            const hay = `${sanitizeText(ev.title || "")} ${rec.ownerLabel || ""} ${(ev.ch || []).map((c) => sanitizeText(c.s || "")).join(" ")}`.toLowerCase();
-            if (!hay.includes(eq)) return false;
         }
         return true;
     });
 
-    const limit = eq ? Math.max(40, state.parentEvLimit) : state.parentEvLimit;
+    const targetSkillNames = [];
+    for (const sid of targetSkills) {
+        const meta = skillsMap[String(sid)];
+        if (!meta || !meta.n) continue;
+        const full = sanitizeText(meta.n);
+        const stripped = full.replace(/\s*[○◎]$/, "").trim();
+        if (full) targetSkillNames.push(full);
+        if (stripped && stripped !== full) targetSkillNames.push(stripped);
+    }
+    targetSkillNames.sort((a, b) => b.length - a.length);
+
+    const buildEventRowNode = (rec) => {
+        const ev = rec.ev;
+        const resolved = resolveParentEventLockClient(evCatalog, ev, rec.key, targetSkills, sortedLocks);
+        const skillFallback = resolveParentEventLockClient(evCatalog, ev, rec.key, targetSkills, null);
+        const hasExactPin = Object.prototype.hasOwnProperty.call(sortedLocks, rec.key);
+        const hasBasePin = !hasExactPin && Object.prototype.hasOwnProperty.call(sortedLocks, String(ev.sid));
+        const hasManual = hasExactPin || hasBasePin;
+        const manualIdx = hasExactPin
+            ? Number(sortedLocks[rec.key])
+            : (hasBasePin ? Number(sortedLocks[String(ev.sid)]) : -1);
+        const fbSkillName = skillFallback ? sanitizeText(skillFallback.skillName || skillFallback.label || "Target skill") : "";
+
+        let autoSrcText = "";
+        if (!hasManual && resolved && resolved.tier === "skill") {
+            const cleanSk = sanitizeText(resolved.skillName || resolved.label || "").replace(/\s*\(chain\)\s*$/i, "").replace(/\s*·\s*Safe\s*$/i, "").trim();
+            const cleanBase = cleanSk.replace(/\s*[○◎]$/, "").trim().toLowerCase();
+            const pickedIndices = resolved.idx >= 0 ? [resolved.idx] : (Array.isArray(resolved.allowed) ? resolved.allowed : []);
+            const pickedText = pickedIndices.map((i) => sanitizeText((ev.ch && ev.ch[i] && ev.ch[i].s) || "")).join(" ").toLowerCase();
+            if (resolved.isChain || !cleanBase || !pickedText.includes(cleanBase)) {
+                autoSrcText = cleanSk;
+            }
+        }
+
+        let downInfo = null;
+        if (Array.isArray(ev.down) && ev.down.length > 0) {
+            const resolvedDown = [];
+            const seenDownSids = new Set();
+            const goldGroups = new Set();
+            for (const d of ev.down) {
+                if (!Array.isArray(d) || !d[0]) continue;
+                const sid = Number(d[0]);
+                if (seenDownSids.has(sid)) continue;
+                const meta = skillsMap[String(sid)];
+                if (!meta || !meta.n) continue;
+                seenDownSids.add(sid);
+                const r = Number(meta.r || 1);
+                const g = Number(meta.g || 0);
+                if (r === 2 && g > 0) goldGroups.add(g);
+                resolvedDown.push({
+                    sid,
+                    name: sanitizeText(meta.n),
+                    r,
+                    g,
+                    guar: Number(d[1] || 0),
+                });
+            }
+            const deduped = resolvedDown.filter((item) => !(item.r !== 2 && item.g > 0 && goldGroups.has(item.g)));
+            deduped.sort((a, b) => (b.r - a.r) || a.name.localeCompare(b.name));
+            if (deduped.length > 0) {
+                const text = deduped.map((item) => `${item.name}${item.guar === 0 ? " (RNG)" : ""}`).join(", ");
+                const isGold = deduped.some((item) => item.r === 2);
+                const activeIndices = hasManual && manualIdx >= 0
+                    ? [manualIdx]
+                    : (!hasManual && resolved ? (resolved.idx >= 0 ? [resolved.idx] : (Array.isArray(resolved.allowed) ? resolved.allowed : [])) : []);
+                const cutsChain = activeIndices.some((ci) => ev.ch && ev.ch[ci] && Number(ev.ch[ci].ce || 0) > 0);
+                downInfo = { text, isGold, cutsChain };
+            }
+        }
+
+        const rowEl = make("div", `parent-ev-row${hasManual ? " is-pinned is-override" : (resolved ? " is-auto" : "")}`);
+        const headEl = make("div", "parent-ev-row-head");
+        const titlesEl = make("div", "parent-ev-titles");
+        titlesEl.append(buildOwnerLineNode(rec.ownerInfo || ownerInfoForEvent(evCatalog, rec.key, ev, deck, deckSet), autoSrcText, downInfo));
+        titlesEl.append(make("span", "parent-ev-title", sanitizeText(ev.title || `Event ${ev.sid}`)));
+        headEl.append(titlesEl);
+        rowEl.append(headEl);
+
+        const choicesEl = make("div", "parent-ev-choices");
+        if (!hasManual && skillFallback) {
+            const autoLbl = make("span", "parent-ev-auto-lbl", "Auto");
+            autoLbl.setAttribute("aria-label", `Auto-picked for ${fbSkillName}`);
+            autoLbl.title = `Auto-picked for ${fbSkillName}`;
+            choicesEl.append(autoLbl);
+        } else {
+            const isBotActive = !hasManual && !skillFallback;
+            const botLabel = hasManual && skillFallback ? "Reset" : "Bot";
+            const botBtn = make("button", `parent-ev-ch-btn parent-ev-bot-btn${isBotActive ? " is-active" : ""}`, botLabel);
+            botBtn.type = "button";
+            botBtn.dataset.evAct = `${rec.key}:bot`;
+            botBtn.disabled = running || !hasManual;
+            botBtn.setAttribute("aria-pressed", String(isBotActive));
+            botBtn.title = hasManual
+                ? (skillFallback ? `Unpin (reverts to ${fbSkillName})` : "Return to bot")
+                : "Bot decides";
+            botBtn.addEventListener("click", () => {
+                if (running || !hasManual) return;
+                const liveLocks = { ...(getParentConfig(state.session).event_locks || {}) };
+                delete liveLocks[rec.key];
+                if (rec.key.includes(":") || hasBasePin) {
+                    delete liveLocks[String(ev.sid)];
+                }
+                saveParentConfig({ event_locks: liveLocks });
+            });
+            choicesEl.append(botBtn);
+        }
+
+        const chList = ev.ch || [];
+        const chRail = make("div", "parent-ev-ch-rail");
+        chRail.style.setProperty("--ch-cols", (chList.length === 3 || chList.length >= 5) ? "3" : "2");
+        for (let ci = 0; ci < chList.length; ci += 1) {
+            const ch = chList[ci];
+            const isPinCh = hasManual && manualIdx === ci;
+            const isAutoCh = !hasManual && resolved && (
+                resolved.idx === ci || (Array.isArray(resolved.allowed) && resolved.allowed.includes(ci))
+            );
+            const cls = `parent-ev-ch-btn${isPinCh ? " is-pinned is-override" : (isAutoCh ? " is-auto-pick" : "")}`;
+            const chBtn = make("button", cls);
+            chBtn.type = "button";
+            chBtn.dataset.evAct = `${rec.key}:${ci}`;
+            chBtn.disabled = running;
+            const chText = sanitizeText((ch && ch.s) || `Choice ${ci + 1}`);
+            chBtn.title = isPinCh ? "Unpin" : `Pin choice ${ci + 1}`;
+            chBtn.setAttribute("aria-pressed", String(isPinCh));
+            if (isPinCh) {
+                chBtn.setAttribute("aria-label", `Choice ${ci + 1}, pinned: ${chText}`);
+            } else if (isAutoCh) {
+                chBtn.setAttribute("aria-label", `Choice ${ci + 1}, auto-picked for ${fbSkillName}: ${chText}`);
+            } else {
+                chBtn.setAttribute("aria-label", `Choice ${ci + 1}: ${chText}`);
+            }
+            chBtn.append(make("span", "parent-ev-ch-num", String(ci + 1)));
+            const textSpan = make("span", "parent-ev-ch-text");
+            appendStructuredOutcomeText(textSpan, chText, targetSkillNames);
+            chBtn.append(textSpan);
+            chBtn.addEventListener("click", () => {
+                if (running) return;
+                const liveLocks = { ...(getParentConfig(state.session).event_locks || {}) };
+                if (isPinCh) {
+                    delete liveLocks[rec.key];
+                    if (rec.key.includes(":") || hasBasePin) {
+                        delete liveLocks[String(ev.sid)];
+                    }
+                } else {
+                    liveLocks[rec.key] = ci;
+                    if (rec.key.includes(":")) {
+                        delete liveLocks[String(ev.sid)];
+                    }
+                }
+                saveParentConfig({ event_locks: liveLocks });
+            });
+            chRail.append(chBtn);
+        }
+        choicesEl.append(chRail);
+        rowEl.append(choicesEl);
+        return rowEl;
+    };
+
+    const limit = eqTokens.length ? Math.max(40, state.parentEvLimit) : state.parentEvLimit;
     const listHost = $("parent-event-list");
     if (listHost) {
         const prevEvScroll = listHost.scrollTop;
         listHost.innerHTML = "";
         if (!filtered.length) {
+            const emptyWrap = make("div", "parent-pick-empty");
             const emptyMsg = activeTab === "deck" && !hasDeck
                 ? "No active career deck."
                 : (activeTab === "locked" ? "No active locks." : "No matching events.");
-            listHost.append(make("div", "parent-pick-empty", emptyMsg));
-        } else {
-            const visible = filtered.slice(0, limit);
-            for (const rec of visible) {
-                const ev = rec.ev;
-                const resolved = resolveParentEventLockClient(evCatalog, ev, rec.key, targetSkills, eventLocks);
-                const hasExactPin = Object.prototype.hasOwnProperty.call(eventLocks, rec.key);
-                const hasBasePin = !hasExactPin && Object.prototype.hasOwnProperty.call(eventLocks, String(ev.sid));
-                const hasManual = hasExactPin || hasBasePin;
-                const manualIdx = hasExactPin
-                    ? Number(eventLocks[rec.key])
-                    : (hasBasePin ? Number(eventLocks[String(ev.sid)]) : -1);
-
-                const rowEl = make("div", `parent-ev-row${hasManual ? " is-pinned is-override" : (resolved ? " is-auto" : "")}`);
-                const headEl = make("div", "parent-ev-row-head");
-                const titlesEl = make("div", "parent-ev-titles");
-                titlesEl.append(make("span", "parent-ev-owner", sanitizeText(rec.ownerLabel)));
-                titlesEl.append(make("span", "parent-ev-title", sanitizeText(ev.title || `Event ${ev.sid}`)));
-                headEl.append(titlesEl);
-                if (!hasManual && resolved && resolved.tier === "skill") {
-                    headEl.append(make("span", "parent-ev-badge is-auto", sanitizeText(resolved.label)));
-                }
-                rowEl.append(headEl);
-
-                const choicesEl = make("div", "parent-ev-choices");
-                const botBtn = make("button", `parent-ev-ch-btn parent-ev-bot-btn${!hasManual && !resolved ? " is-active" : ""}`, "Bot");
-                botBtn.type = "button";
-                botBtn.dataset.evAct = `${rec.key}:bot`;
-                botBtn.disabled = running || !hasManual;
-                botBtn.title = hasManual
-                    ? "Use bot"
-                    : (resolved ? "Set by target skill" : "Auto");
-                botBtn.addEventListener("click", () => {
-                    if (running || !hasManual) return;
-                    const nextLocks = { ...eventLocks };
-                    if (hasExactPin) delete nextLocks[rec.key];
-                    else if (hasBasePin) delete nextLocks[String(ev.sid)];
-                    saveParentConfig({ event_locks: nextLocks });
+            emptyWrap.append(make("span", "", emptyMsg));
+            if (hiddenBySkillOnly > 0) {
+                const showAllBtn = make("button", "text-btn btn-sm", `Show all (${hiddenBySkillOnly} hidden)`);
+                showAllBtn.type = "button";
+                showAllBtn.addEventListener("click", () => {
+                    state.parentEvSkillOnly = false;
+                    renderParentEventsBlock(state.session, getParentConfig(state.session), Boolean((state.session && state.session.runner && state.session.runner.running === true) || state.careerStarting));
                 });
-                choicesEl.append(botBtn);
-
-                for (let ci = 0; ci < (ev.ch || []).length; ci += 1) {
-                    const ch = ev.ch[ci];
-                    const isPinCh = hasManual && manualIdx === ci;
-                    const isAutoCh = !hasManual && resolved && (
-                        resolved.idx === ci || (Array.isArray(resolved.allowed) && resolved.allowed.includes(ci))
-                    );
-                    const cls = `parent-ev-ch-btn${isPinCh ? " is-pinned is-override" : (isAutoCh ? " is-auto-pick" : "")}`;
-                    const chBtn = make("button", cls);
-                    chBtn.type = "button";
-                    chBtn.dataset.evAct = `${rec.key}:${ci}`;
-                    chBtn.disabled = running;
-                    chBtn.title = isPinCh ? "Unpin" : `Pin choice ${ci + 1}`;
-                    chBtn.setAttribute("aria-pressed", String(isPinCh));
-                    chBtn.append(make("span", "parent-ev-ch-num", String(ci + 1)));
-                    chBtn.append(make("span", "parent-ev-ch-text", sanitizeText(ch.s || `Choice ${ci + 1}`)));
-                    chBtn.addEventListener("click", () => {
-                        if (running) return;
-                        const nextLocks = { ...eventLocks };
-                        if (isPinCh) {
-                            if (hasExactPin) delete nextLocks[rec.key];
-                            else if (hasBasePin) delete nextLocks[String(ev.sid)];
-                        } else {
-                            nextLocks[rec.key] = ci;
-                        }
-                        saveParentConfig({ event_locks: nextLocks });
-                    });
-                    choicesEl.append(chBtn);
-                }
-                rowEl.append(choicesEl);
-                listHost.append(rowEl);
+                emptyWrap.append(showAllBtn);
             }
-            if (filtered.length > visible.length) {
+            listHost.append(emptyWrap);
+        } else {
+            const makeHiddenNoteRow = () => {
+                const noteRow = make("div", "parent-ev-more-row");
+                noteRow.append(make("span", "parent-ev-count-note", `${hiddenBySkillOnly} non-skill event${hiddenBySkillOnly === 1 ? "" : "s"} hidden`));
+                const showAllBtn = make("button", "text-btn btn-sm", `Show all (${hiddenBySkillOnly} hidden)`);
+                showAllBtn.type = "button";
+                showAllBtn.addEventListener("click", () => {
+                    state.parentEvSkillOnly = false;
+                    renderParentEventsBlock(state.session, getParentConfig(state.session), Boolean((state.session && state.session.runner && state.session.runner.running === true) || state.careerStarting));
+                });
+                noteRow.append(showAllBtn);
+                return noteRow;
+            };
+            if (hiddenBySkillOnly > 0 && eqTokens.length > 0) {
+                listHost.append(makeHiddenNoteRow());
+            }
+            const showActiveGroups = activeTab === "locked" && hasDeck &&
+                filtered.some((r) => r.prio <= 1) && filtered.some((r) => r.prio >= 2);
+            let activeGroupShown = "";
+            const appendSlice = (startIdx, endIdx, beforeNode) => {
+                const frag = document.createDocumentFragment();
+                let firstNewRow = null;
+                for (let i = startIdx; i < endIdx && i < filtered.length; i += 1) {
+                    const rec = filtered[i];
+                    if (showActiveGroups) {
+                        const grp = rec.prio <= 1 ? "deck" : "other";
+                        if (grp !== activeGroupShown) {
+                            activeGroupShown = grp;
+                            frag.append(make("div", "parent-ev-group-lbl", grp === "deck" ? "In deck" : "Other cards"));
+                        }
+                    }
+                    const rowEl = buildEventRowNode(rec);
+                    if (!firstNewRow) firstNewRow = rowEl;
+                    frag.append(rowEl);
+                }
+                if (beforeNode) {
+                    listHost.insertBefore(frag, beforeNode);
+                } else {
+                    listHost.append(frag);
+                }
+                return firstNewRow;
+            };
+
+            let renderedCount = Math.min(filtered.length, limit);
+            appendSlice(0, renderedCount, null);
+
+            if (filtered.length > renderedCount) {
                 const foot = make("div", "parent-ev-more-row");
-                foot.append(make("span", "parent-ev-count-note", `Showing ${visible.length} of ${filtered.length}`));
+                const countNote = make("span", "parent-ev-count-note", `Showing ${renderedCount} of ${filtered.length}`);
                 const moreBtn = make("button", "ink-action-btn", "Show more");
                 moreBtn.type = "button";
                 moreBtn.addEventListener("click", () => {
-                    state.parentEvLimit += 36;
-                    renderParentPanel(state.session);
+                    const prevCount = renderedCount;
+                    const nextCount = Math.min(filtered.length, prevCount + 60);
+                    const firstNew = appendSlice(prevCount, nextCount, foot);
+                    renderedCount = nextCount;
+                    state.parentEvLimit = Math.max(state.parentEvLimit, nextCount);
+                    state.parentEvRenderSig = buildSig(state.parentEvLimit);
+                    if (renderedCount >= filtered.length) {
+                        foot.remove();
+                    } else {
+                        countNote.textContent = `Showing ${renderedCount} of ${filtered.length}`;
+                    }
+                    if (firstNew) {
+                        const focusTarget = firstNew.querySelector("button:not(:disabled)");
+                        if (focusTarget) focusTarget.focus({ preventScroll: true });
+                    }
                 });
-                foot.append(moreBtn);
+                foot.append(countNote, moreBtn);
                 listHost.append(foot);
+            }
+            if (hiddenBySkillOnly > 0 && activeTab === "deck" && eqTokens.length === 0) {
+                listHost.append(makeHiddenNoteRow());
             }
         }
         listHost.scrollTop = prevEvScroll;
@@ -3645,14 +5786,26 @@ function renderParentEventsBlock(session, cfg, running) {
         let targetEl = null;
         if (evFocusKey.startsWith("ts:")) {
             const actVal = evFocusKey.slice(3);
-            targetEl = block.querySelector(`[data-ts-act="${actVal}"]`);
-            if (!targetEl || targetEl.disabled) {
-                const [sidPart] = actVal.split(":");
-                targetEl = block.querySelector(`[data-ts-act="${sidPart}:dn"]:not(:disabled)`)
-                    || block.querySelector(`[data-ts-act="${sidPart}:up"]:not(:disabled)`)
-                    || block.querySelector(`[data-ts-act="${sidPart}:rm"]:not(:disabled)`)
-                    || block.querySelector('[data-ts-act$=":rm"]:not(:disabled)')
-                    || (!window.matchMedia || !window.matchMedia("(pointer: coarse)").matches ? $("parent-skill-search") : null);
+            if (actVal.endsWith(":rm")) {
+                const rmIdx = Number.isInteger(state.parentSkillRemovedIdx) ? state.parentSkillRemovedIdx : 0;
+                state.parentSkillRemovedIdx = null;
+                const chips = tsHost ? Array.from(tsHost.querySelectorAll(".parent-skill-chip")) : [];
+                if (chips.length) {
+                    const neighborChip = chips[Math.min(rmIdx, chips.length - 1)];
+                    targetEl = neighborChip.querySelector('[data-ts-act$=":dn"]:not(:disabled)')
+                        || neighborChip.querySelector('[data-ts-act$=":up"]:not(:disabled)')
+                        || $("parent-skill-search");
+                } else {
+                    targetEl = $("parent-skill-search");
+                }
+            } else {
+                targetEl = block.querySelector(`[data-ts-act="${actVal}"]`);
+                if (!targetEl || targetEl.disabled) {
+                    const [sidPart] = actVal.split(":");
+                    targetEl = block.querySelector(`[data-ts-act="${sidPart}:dn"]:not(:disabled)`)
+                        || block.querySelector(`[data-ts-act="${sidPart}:up"]:not(:disabled)`)
+                        || $("parent-skill-search");
+                }
             }
         } else if (evFocusKey.startsWith("deck:")) {
             const dVal = evFocusKey.slice(5);
@@ -4165,12 +6318,12 @@ function fitPortraitBox(frame, img) {
     const height = frame.clientHeight;
     const yTopRef = m.yHeadTop !== undefined ? m.yHeadTop : m.y0;
     const yFaceRef = m.yFace !== undefined ? m.yFace : (yTopRef + (m.y1 - yTopRef) * 0.15);
-    const headSpan = Math.max(0.24, (m.y1 - yTopRef) * 0.30);
+    const headSpan = Math.max(0.28, (m.y1 - yTopRef) * 0.35);
     const scale = Math.min(width / (m.natW * Math.max(0.42, m.coreW * 0.92)), height / (m.natH * headSpan));
     const w = m.natW * scale;
     const h = m.natH * scale;
     const x = width / 2 - m.xCore * w;
-    const padTop = Math.max(3, Math.round(height * 0.05));
+    const padTop = Math.max(4, Math.round(height * 0.06));
     const maxTop = padTop - m.y0 * h;
     const faceCenteredTop = height * 0.45 - yFaceRef * h;
     const minTop = padTop - yTopRef * h - Math.round(height * 0.04);
@@ -4263,6 +6416,27 @@ function isRunnerFinishedInView(session, viewScen) {
     return true;
 }
 
+function getRunnerFinishState(session, viewScen) {
+    const finishedInView = isRunnerFinishedInView(session, viewScen);
+    const runner = (session && session.runner) || {};
+    const result = runner.result && typeof runner.result === "object" ? runner.result : {};
+    const runnerTurn = Number(pick(runner.turn, 0));
+    const finishTurn = Number(pick(result.turn, runnerTurn)) || 0;
+    const earlyEnd = Boolean(finishedInView && finishTurn > 0 && finishTurn < TOTAL_TURNS);
+    let skillsAlreadyBought = false;
+    if (finishedInView && !earlyEnd) {
+        const parentCfg = getParentConfig(session);
+        const hist = Array.isArray(runner.history) ? runner.history : [];
+        skillsAlreadyBought = Boolean(
+            runner.parent_active &&
+            parentCfg &&
+            parentCfg.purchase_mode !== "manual" &&
+            hist.some((e) => e && String(e.kind || "").toLowerCase() === "skill")
+        );
+    }
+    return { finishedInView, finishTurn, earlyEnd, skillsAlreadyBought };
+}
+
 function syncScenarioArt(scenarioId) {
     const viewScen = Number(pick(scenarioId, state.selectedScenario)) || 5;
     const session = state.session || {};
@@ -4278,20 +6452,28 @@ function syncScenarioArt(scenarioId) {
             (runner.running === true && Number(runner.scenario_id) === viewScen))
     );
 
-    const finishedInView = isRunnerFinishedInView(session, viewScen);
+    const finishState = getRunnerFinishState(session, viewScen);
+    const finishedInView = finishState.finishedInView;
+    const earlyEnd = finishState.earlyEnd;
+    const finishTurn = finishState.finishTurn;
     const unsupported = Boolean(career && !isSupportedScenario(Number(career.scenario_id || 0), session));
     const summary = $("race-summary");
     const races = careerInView || finishedInView ? [...getParentRaceHistoryByProgram(session).values()] : [];
     const wins = races.filter((race) => Number(race.result_rank) === 1).length;
     const scheduled = careerInView && runner.parent_active ? Number(runner.parent_scheduled_count || 0) : 0;
     if (summary) {
-        summary.hidden = !careerInView && !races.length;
-        summary.replaceChildren();
-        if (!summary.hidden) {
-            summary.append(make("em", "meta-k", "Races"));
-            const valParts = [`${wins}W/${races.length}`];
-            if (scheduled) valParts.push(`${scheduled} scheduled`);
-            summary.append(make("strong", "", valParts.join(" · ")));
+        const hideSummary = !careerInView && !races.length;
+        const summarySig = `${hideSummary ? 0 : 1}|${wins}|${races.length}|${scheduled}`;
+        if (summarySig !== state.lastRaceSummarySig) {
+            state.lastRaceSummarySig = summarySig;
+            summary.hidden = hideSummary;
+            summary.replaceChildren();
+            if (!hideSummary) {
+                summary.append(make("em", "meta-k", "Races"));
+                const valParts = [`${wins}W/${races.length}`];
+                if (scheduled) valParts.push(`${scheduled} scheduled`);
+                summary.append(make("strong", "", valParts.join(" · ")));
+            }
         }
     }
 
@@ -4302,22 +6484,40 @@ function syncScenarioArt(scenarioId) {
         api("/data/lineage.json").then((data) => {
             state.cardNames = data.names || {};
             state.cardBaseNames = data.base || {};
-            if (state.session?.logged_in) syncScenarioArt(state.selectedScenario);
+            if (state.session && state.session.logged_in) syncScenarioArt(state.selectedScenario);
         }).catch(() => {});
     }
     const subject = careerInView
         ? career.name
         : completedCard
-        ? state.cardNames?.[completedCard] || state.cardBaseNames?.[Math.floor(completedCard / 100)]
+        ? (state.cardNames && state.cardNames[completedCard]) || (state.cardBaseNames && state.cardBaseNames[Math.floor(completedCard / 100)])
         : "";
     const slug = slugifyPortraitName(subject);
-    const entry = state.portraitManifest?.[slug];
-    const displayName = sanitizeText(String(subject || "").replace(/^\[[^\]]+\]\s*/, "").replace(/\s*\([^)]+\)\s*$/, ""));
-    const rawVariant = extractPortraitVariant(subject) || String(subject || "").match(/^\[([^\]]+)\]/)?.[1];
-    const variant = rawVariant ? sanitizeText(rawVariant) : "";
+    const entry = state.portraitManifest && state.portraitManifest[slug];
+    let displayName = sanitizeText(String(subject || "").replace(/^\[[^\]]+\]\s*/, "").replace(/\s*\([^)]+\)\s*$/, ""));
+    const rawVariant = extractPortraitVariant(subject) || (String(subject || "").match(/^\[([^\]]+)\]/) || [])[1];
+    let variant = rawVariant ? sanitizeText(rawVariant) : "";
+    let src = entry && entry.file ? entry.file : "";
+    if (careerInView && displayName) {
+        state.lastTrainee = {
+            cardId: Number(career.card_id || 0),
+            displayName,
+            variant,
+            src,
+        };
+    } else if (finishedInView && !displayName && state.lastTrainee) {
+        if (!completedCard || !state.lastTrainee.cardId || state.lastTrainee.cardId === completedCard) {
+            displayName = state.lastTrainee.displayName || "";
+            if (!variant) variant = state.lastTrainee.variant || "";
+            if (!src) src = state.lastTrainee.src || "";
+        }
+    }
     const blockLabel = unsupported ? resolveScenarioLabel(career.scenario_id, career, session) : "";
     const name = $("career-name");
-    name.textContent = displayName || (finishedInView ? "Career complete" : (unsupported ? blockLabel : (career ? scenLabel : "No active career")));
+    const nextNameText = displayName || (finishedInView ? (earlyEnd ? "Career ended" : "Career complete") : (unsupported ? `${blockLabel} unsupported` : (career ? scenLabel : "No active career")));
+    if (name.textContent !== nextNameText) {
+        name.textContent = nextNameText;
+    }
     name.classList.toggle("is-placeholder", !careerInView && !finishedInView && !unsupported);
     name.classList.toggle("long-name", /\S{13}/.test(name.textContent));
     const planner = $("open-planner");
@@ -4328,54 +6528,78 @@ function syncScenarioArt(scenarioId) {
     const runnerTurn = Number(pick(runner.turn, 0));
     const turn = careerInView ? Math.max(runnerTurn, Number(career.turn || 0)) : 0;
 
-    if (finishedInView) {
-        setFolioText("folio-kicker", displayName ? "Career complete" : "");
-        const sub = $("folio-chara-sub");
-        if (sub) {
-            sub.replaceChildren();
-            const result = runner.result || {};
-            let added = false;
-            if (result.rank_score != null) {
-                const scoreItem = make("span", "fin-metric");
-                scoreItem.append(make("span", "meta-k", "SCORE"), " ", make("strong", "fin-score", fmtNum(result.rank_score)));
-                sub.append(scoreItem);
-                added = true;
-            }
-            if (result.rank != null) {
-                if (added) sub.append(make("span", "fin-sep", " · "));
-                const rankItem = make("span", "fin-metric");
-                rankItem.append(make("span", "meta-k", "RANK"), " ", make("strong", "fin-rank", String(result.rank)));
-                sub.append(rankItem);
-                added = true;
-            }
-            if (!added && variant) {
-                sub.textContent = variant;
-            }
-        }
-    } else if (careerInView) {
-        const dateTag = turn > 72 ? "Finals" : (turn > 0 ? parentFullTurnLabel(turn) : "");
-        setFolioText("folio-kicker", dateTag);
-        const apt = career.aptitudes || runner.aptitudes;
-        const grades = apt ? [...(apt.ground || [0, 0]), ...(apt.distance || [0, 0, 0, 0]), ...(apt.style || [])]
+    const sub = $("folio-chara-sub");
+    const renderAptSub = (aptObj, prefix) => {
+        const grades = aptObj ? [...(aptObj.ground || [0, 0]), ...(aptObj.distance || [0, 0, 0, 0]), ...(aptObj.style || [])]
             .map((grade, i) => grade >= 7 ? `${["Turf", "Dirt", "Sprint", "Mile", "Med", "Long", "Front", "Pace", "Late", "End"][i]} ${APT_GRADES[grade]}` : "")
             .filter(Boolean) : [];
-        const sub = $("folio-chara-sub");
-        sub.replaceChildren();
-        if (variant) sub.append(make("span", "career-variant", variant));
-        for (const grade of grades) {
-            const [label, rank] = grade.split(" ");
-            const item = make("span", "career-grade", label + " ");
-            item.append(make("b", rank === "S" ? "is-s" : "", rank));
-            sub.append(item);
+        const subSig = `${prefix}|${variant}|${grades.join(",")}`;
+        if (sub && subSig !== state.lastCharaSubSig) {
+            state.lastCharaSubSig = subSig;
+            sub.replaceChildren();
+            if (variant) sub.append(make("span", "career-variant", variant));
+            for (const grade of grades) {
+                const [label, rank] = grade.split(" ");
+                const item = make("span", "career-grade", label + " ");
+                item.append(make("b", rank === "S" ? "is-s" : "", rank));
+                sub.append(item);
+            }
+            if (!sub.childNodes.length) sub.textContent = "";
         }
-        if (!sub.childNodes.length) sub.textContent = "";
+    };
+    if (finishedInView) {
+        setFolioText("folio-kicker", earlyEnd ? ("Ended · Turn " + finishTurn) : (displayName ? "Career complete" : ""));
+        const result = runner.result || {};
+        if (result.rank_score != null || result.rank != null) {
+            const subSig = `fin|${result.rank_score != null ? result.rank_score : ""}|${result.rank != null ? result.rank : ""}|${variant}`;
+            if (sub && subSig !== state.lastCharaSubSig) {
+                state.lastCharaSubSig = subSig;
+                sub.replaceChildren();
+                let added = false;
+                if (result.rank_score != null) {
+                    const scoreItem = make("span", "fin-metric");
+                    scoreItem.append(make("span", "meta-k", "SCORE"), " ", make("strong", "fin-score", fmtNum(result.rank_score)));
+                    sub.append(scoreItem);
+                    added = true;
+                }
+                if (result.rank != null) {
+                    if (added) sub.append(make("span", "fin-sep", "·"));
+                    const rankItem = make("span", "fin-metric");
+                    rankItem.append(make("span", "meta-k", "RANK"), " ", make("strong", "fin-rank", String(result.rank)));
+                    sub.append(rankItem);
+                }
+            }
+        } else {
+            renderAptSub((career && career.aptitudes) || runner.aptitudes, "finapt");
+        }
+    } else if (careerInView) {
+        const playingState = Number(runner.playing_state || 0);
+        let dateTag = "";
+        if (turn >= 78) {
+            dateTag = playingState === 5 ? "Turn 78 · Skill Shop" : "GM Finale";
+        } else if (turn >= 73) {
+            dateTag = "GM Prep " + (turn - 72) + "/5";
+        } else if (turn > 0) {
+            dateTag = parentFullTurnLabel(turn);
+        }
+        if (runner.running && playingState === 6) {
+            dateTag = dateTag ? (dateTag + " · Claw Machine") : "Claw Machine";
+        }
+        setFolioText("folio-kicker", dateTag);
+        renderAptSub(career.aptitudes || runner.aptitudes, "act");
     } else if (unsupported) {
         const uTurn = Number(career.turn || 0);
         setFolioText("folio-kicker", uTurn > 0 ? `Unsupported · Turn ${uTurn}` : "Unsupported scenario");
-        setFolioText("folio-chara-sub", "");
+        if (sub && state.lastCharaSubSig !== "empty") {
+            state.lastCharaSubSig = "empty";
+            sub.textContent = "";
+        }
     } else {
         setFolioText("folio-kicker", "");
-        setFolioText("folio-chara-sub", "");
+        if (sub && state.lastCharaSubSig !== "empty") {
+            state.lastCharaSubSig = "empty";
+            sub.textContent = "";
+        }
     }
 
     setFolioText("folio-trainer-val", (account && account.trainer_name) || "-");
@@ -4385,7 +6609,6 @@ function syncScenarioArt(scenarioId) {
     const img = $("career-art-img");
     const book = $("dashboard-book");
     const showResult = finishedInView && (runner.turn > 0 || completedCard > 0);
-    const src = entry?.file;
     book.dataset.standby = careerInView || showResult ? "0" : "1";
     book.dataset.finished = finishedInView ? "1" : "0";
     if (unsupported) {
@@ -4400,17 +6623,22 @@ function syncScenarioArt(scenarioId) {
     } else if (img.getAttribute("src") !== src) {
         img.hidden = false;
         img.src = src;
+        if (img.complete && img.naturalWidth) {
+            fitPortraitBox($("folio-showcase"), img);
+        }
     } else if (img.hidden) {
         book.dataset.hasTrainee = "0";
     }
+    const controlsTab = document.querySelector('.career-pages [data-page="controls"]');
+    if (controlsTab) controlsTab.hidden = finishedInView;
     if (finishedInView && book.dataset.pane === "controls") selectCareerPage("overview");
-    fitPortraitToStage();
+    syncRunModifierChip();
 }
 
 function renderGrimoireNav(session) {
     const scenarios = getScenarios(session);
     state.scenarios = scenarios;
-    const running = Boolean(session && session.runner && session.runner.running === true);
+    const running = Boolean((session && session.runner && session.runner.running === true) || state.careerStarting);
 
     const activeScenario = activeScenarioId(session);
     const chapHost = $("scenario-tabs");
@@ -4491,8 +6719,8 @@ function renderGrimoireNav(session) {
                 const tag = make("span", "sealed-tag", "Soon");
                 tag.hidden = model.unlocked === true;
                 btn.append(tag);
-                btn.addEventListener("click", () => {
-                    if (!btn.disabled) selectModel(model.id);
+                btn.addEventListener("click", (event) => {
+                    if (!btn.disabled) selectModel(model.id, event);
                 });
                 folioHost.append(btn);
             }
@@ -4527,7 +6755,7 @@ function renderGrimoireNav(session) {
     syncScenarioArt(state.selectedScenario);
 }
 
-async function persistModeSelection(scenarioId, modeId) {
+async function persistModeSelection(scenarioId, modeId, prevMode) {
     const seq = ++state.modeSeq;
     try {
         const res = await saveSetting("/api/settings/mode", {
@@ -4542,19 +6770,39 @@ async function persistModeSelection(scenarioId, modeId) {
         }
     } catch (error) {
         if (seq === state.modeSeq) {
+            if (prevMode && prevMode !== state.selectedMode) {
+                state.selectedMode = prevMode;
+                if (document.body) {
+                    document.body.dataset.mode = String(state.selectedMode || "scoremaxxer");
+                }
+                renderKeyStatus(state.session);
+                renderGrimoireNav(state.session);
+                renderCmPanel(state.session);
+                renderParentPanel(state.session);
+                renderRunner((state.session || {}).runner);
+                updateCareerStatusLine(state.session);
+            }
             setStatus(`Mode selection failed: ${error.message}`, "error");
         }
     }
 }
 
 function selectUtilitiesTab() {
+    const wasNotUtil = state.selectedTab !== "utilities";
+    if (typeof closeUtilitiesPicker === "function") closeUtilitiesPicker();
     if (state.keyEditorOpen) closeKeyPopover(false);
     closeParentSkillSuggest(false);
     state.selectedTab = "utilities";
     renderGrimoireNav(state.session);
     applyTopViewVisibility(state.session);
     renderUtilitiesPanel(state.session);
-    if (!state.session?.runner?.running) fetchUtilitiesDailiesStatus();
+    fetchUtilitiesDailiesStatus();
+    if (state.disconnected) {
+        setBanner("util-account-feedback", CONNECTION_LOST, "error");
+    }
+    if (wasNotUtil) {
+        window.scrollTo(0, 0);
+    }
     if (window.SweepyArt && typeof window.SweepyArt.triggerFlare === "function") {
         window.SweepyArt.triggerFlare(0.5, 0.14);
     }
@@ -4608,7 +6856,9 @@ function selectScenario(scenarioId) {
     if (!isSupportedScenario(sid, state.session)) {
         return;
     }
+    if (typeof closeUtilitiesPicker === "function") closeUtilitiesPicker();
     if (state.keyEditorOpen) closeKeyPopover(false);
+    closeParentSkillSuggest(false);
     state.selectedTab = "scenario";
     state.userPickedScenario = true;
     state.selectedScenario = sid;
@@ -4630,26 +6880,39 @@ function selectScenario(scenarioId) {
     }
 }
 
-function selectModel(modeId) {
-    if (state.careerStarting || state.session?.runner?.running) {
+function selectModel(modeId, event) {
+    if (state.careerStarting || (state.session && state.session.runner && state.session.runner.running)) {
         return;
     }
     const mod = getModelMeta(state.selectedScenario, modeId, state.session);
     if (!mod || mod.unlocked !== true) {
         return;
     }
+    if (mod.id === state.selectedMode) {
+        if (mod.id === "parent_farmer" && event && event.detail > 0) {
+            const pPanel = $("parent-panel");
+            if (pPanel && pPanel.style.display !== "none") {
+                pPanel.scrollIntoView({ behavior: scrollBehaviorMode(), block: "start" });
+            }
+        }
+        return;
+    }
+    if (typeof closeUtilitiesPicker === "function") closeUtilitiesPicker();
     if (state.keyEditorOpen) closeKeyPopover(false);
     closeParentSkillSuggest(false);
+    const prevMode = state.selectedMode;
     state.userPickedScenario = true;
     state.selectedMode = mod.id;
     if (document.body) {
         document.body.dataset.mode = String(state.selectedMode || "scoremaxxer");
     }
+    renderKeyStatus(state.session);
     renderGrimoireNav(state.session);
     renderCmPanel(state.session);
     renderParentPanel(state.session);
     renderRunner((state.session || {}).runner);
-    persistModeSelection(state.selectedScenario, state.selectedMode);
+    updateCareerStatusLine(state.session);
+    persistModeSelection(state.selectedScenario, state.selectedMode, prevMode);
 }
 
 function syncStandbySwitchButton(session) {
@@ -4695,26 +6958,88 @@ function syncStandbySwitchButton(session) {
     }
 }
 
+function hasParentModelOnBrain(session) {
+    const brain = (session && session.brain) || {};
+    const h = brain.health || {};
+    return Boolean(
+        h.gm_parent ||
+        h.has_gm_parent ||
+        (h.gm && (h.gm.parent_ready || h.gm.parent_model))
+    );
+}
+
+function isSelectedModeBrainUnavailable(session) {
+    const s = session || state.session;
+    const brain = (s && s.brain) || {};
+    if (!brain.has_api_key || !brain.online) {
+        return true;
+    }
+    const h = brain.health || {};
+    const hCm = typeof h.cm_mode === "boolean" ? h.cm_mode : null;
+    const hHasCm = typeof h.has_cm_model === "boolean" ? h.has_cm_model : hCm;
+    if (state.selectedMode === "ace_factory" && s && s.cm_enabled && hCm === false && hHasCm !== true) {
+        return true;
+    }
+    if (state.selectedMode === "parent_farmer" && s && s.parent_enabled && !hasParentModelOnBrain(s)) {
+        return true;
+    }
+    return false;
+}
+
+function openKeyPopover(viaPointer) {
+    const editor = $("keybar-editor") || $("key-popover");
+    state.keyEditorOpen = true;
+    if (editor) {
+        if (viaPointer) {
+            editor.dataset.openVia = "pointer";
+        } else {
+            delete editor.dataset.openVia;
+        }
+    }
+    renderKeyStatus(state.session);
+}
+
 function updateCareerStatusLine(session) {
     syncStandbySwitchButton(session);
     if (!session || !session.logged_in) {
         return;
     }
+    if (state.disconnected) {
+        return;
+    }
     const career = activeCareerInfo(session);
     const viewScen = Number(state.selectedScenario || 5);
-    const finishedInView = isRunnerFinishedInView(session, viewScen);
+    const finishState = getRunnerFinishState(session, viewScen);
+    const finishedInView = finishState.finishedInView;
     const brain = (session && session.brain) || {};
     const hasKey = Boolean(brain.has_api_key);
     const online = Boolean(brain.online);
+    const isInvalidKey = Boolean(hasKey && !online && state.keyError === "Invalid or revoked API key.");
+    const careerRunning = Boolean(session.runner && session.runner.running === true);
+    const dailiesRunning = Boolean(state.dailies && state.dailies.running);
     const errBanner = $("hud-error-banner");
     const hasErrBanner = Boolean(errBanner && errBanner.style.display !== "none" && errBanner.textContent.trim());
+    const setKeyAction = {
+        label: "Set key",
+        onClick: (event) => {
+            if (event) event.stopPropagation();
+            openKeyPopover(Boolean(event && event.detail > 0));
+        },
+    };
+    const recheckAction = { label: "Recheck", onClick: () => recheckKeyStatus() };
+    if (dailiesRunning && !careerRunning) {
+        setStatus("Auto-Dailies running in Utilities.", "", "dailies_lock");
+        return;
+    }
     if (!career) {
         if (finishedInView) {
-            setStatus(STATUS_FINISHED, "", "finished");
+            setStatus(finishState.earlyEnd ? STATUS_FINISHED_EARLY : STATUS_FINISHED, finishState.earlyEnd ? "error" : "", "finished");
         } else if (!hasKey) {
-            setStatus("Add an API key to run.", "", "nokey");
+            setStatus("Start a career in-game, then refresh. Add an API key to run.", "", "nokey", setKeyAction);
+        } else if (isInvalidKey) {
+            setStatus("Invalid or revoked API key.", "error", "invalid_key", setKeyAction);
         } else if (!online) {
-            setStatus("Brain unreachable.", "error", "offline");
+            setStatus("Brain unreachable.", "error", "offline", recheckAction);
         } else {
             setStatus(STATUS_NO_CAREER, "", "nocareer");
         }
@@ -4726,7 +7051,7 @@ function updateCareerStatusLine(session) {
         const msg = traineeClean
             ? `${traineeClean} is active in-game. Finish or retire this run, start Grand Masters, then refresh.`
             : "Finish or retire this run, start Grand Masters, then refresh.";
-        setStatus(msg, "error", "unsupported");
+        setStatus(msg, "", "unsupported");
         return;
     }
     if (activeScen !== viewScen) {
@@ -4735,15 +7060,42 @@ function updateCareerStatusLine(session) {
         return;
     }
     if (finishedInView) {
-        setStatus(STATUS_FINISHED_ACTIVE, "", "finished");
+        if (finishState.earlyEnd) {
+            setStatus(STATUS_FINISHED_EARLY, "error", "finished");
+        } else if (finishState.skillsAlreadyBought) {
+            setStatus(STATUS_FINISHED_BOUGHT, "", "finished");
+        } else {
+            setStatus(STATUS_FINISHED_ACTIVE, "", "finished");
+        }
         return;
     }
     if (!hasKey && !hasErrBanner) {
-        setStatus("Add an API key to run.", "", "nokey");
+        setStatus("Add an API key to run.", "", "nokey", setKeyAction);
+        return;
+    }
+    if (isInvalidKey && !hasErrBanner) {
+        setStatus("Invalid or revoked API key.", "error", "invalid_key", setKeyAction);
         return;
     }
     if (hasKey && !online && !hasErrBanner) {
-        setStatus("Brain unreachable.", "error", "offline");
+        setStatus("Brain unreachable.", "error", "offline", recheckAction);
+        return;
+    }
+    if (!hasErrBanner && state.selectedMode === "ace_factory" && session.cm_enabled && isSelectionUnlocked(session)) {
+        const h = brain.health || {};
+        const hCm = typeof h.cm_mode === "boolean" ? h.cm_mode : null;
+        const hHasCm = typeof h.has_cm_model === "boolean" ? h.has_cm_model : hCm;
+        if (online && hCm === false && hHasCm !== true) {
+            setStatus("Champions Meeting is unavailable on this server.", "error", "ace_unavailable");
+            return;
+        }
+        if (isCmSupportBlocked(session)) {
+            setStatus("Choose two different teammates for this support.", "", "cm_mates");
+            return;
+        }
+    }
+    if (!hasErrBanner && state.selectedMode === "parent_farmer" && session.parent_enabled && online && !hasParentModelOnBrain(session)) {
+        setStatus("Parent Farmer is unavailable on this server.", "error", "parent_unavailable");
         return;
     }
     const statusNode = $("exec-status-line");
@@ -4751,7 +7103,12 @@ function updateCareerStatusLine(session) {
     const statusText = statusNode ? statusNode.textContent || "" : "";
     if (
         hasErrBanner ||
-        ["unsupported", "wrong_scenario", "refresh_error", "offline", "nokey", "nocareer", "finished", "run_error", "stop_error", "delay_error"].includes(kind) ||
+        [
+            "unsupported", "wrong_scenario", "refresh_error", "offline", "invalid_key", "nokey",
+            "nocareer", "finished", "run_error", "stop_error", "delay_error",
+            "clock_error", "clock_warn", "dailies_lock", "ace_unavailable",
+            "parent_unavailable", "cm_mates",
+        ].includes(kind) ||
         CAREER_STATUS_MESSAGES.includes(statusText) ||
         statusText.startsWith("Run failed:") ||
         statusText.startsWith("Stop failed:") ||
@@ -4770,11 +7127,82 @@ function syncKeySaveBtn() {
     saveBtn.disabled = state.savingKey || !input || !input.value.trim();
 }
 
+function positionKeyPopover() {
+    const editor = $("keybar-editor") || $("key-popover");
+    if (!editor || editor.hidden) {
+        return;
+    }
+    const topbar = document.querySelector(".topbar");
+    const badge = $("key-status-badge");
+    const tbRect = topbar ? topbar.getBoundingClientRect() : null;
+    const badgeRect = badge ? badge.getBoundingClientRect() : null;
+    const vv = window.visualViewport;
+    const vvHeight = vv ? vv.height : window.innerHeight;
+    const insets = readSafeAreaInsets();
+    const safeTop = Math.ceil(insets.top);
+    const top = Math.max(safeTop + 6, Math.round(tbRect && tbRect.bottom > safeTop ? tbRect.bottom + 6 : safeTop + 6));
+    if (window.innerWidth > 767) {
+        const padR = Math.max(12, Math.ceil(insets.right));
+        const padL = Math.max(12, Math.ceil(insets.left));
+        const rawRight = badgeRect ? Math.round(window.innerWidth - badgeRect.right) : padR;
+        const edWidth = editor.offsetWidth || 320;
+        const maxRight = Math.max(padR, window.innerWidth - padL - edWidth);
+        const clampedRight = Math.max(padR, Math.min(rawRight, maxRight));
+        editor.style.top = top + "px";
+        editor.style.right = clampedRight + "px";
+        editor.style.left = "auto";
+        editor.style.width = "";
+    } else {
+        const padL = Math.max(12, Math.ceil(insets.left));
+        const padR = Math.max(12, Math.ceil(insets.right));
+        editor.style.top = top + "px";
+        editor.style.left = padL + "px";
+        editor.style.right = padR + "px";
+        editor.style.width = "auto";
+    }
+    if (vvHeight <= 520) {
+        const avail = Math.max(120, Math.floor(vvHeight - top - Math.max(12, Math.ceil(insets.bottom))));
+        editor.style.maxHeight = avail + "px";
+        editor.style.overflowY = "auto";
+    } else {
+        editor.style.maxHeight = "";
+        editor.style.overflowY = "";
+    }
+}
+
+function focusKeyPopoverControl() {
+    const editor = $("keybar-editor") || $("key-popover");
+    if (!editor || editor.hidden) {
+        return;
+    }
+    const brain = (state.session && state.session.brain) || {};
+    const hasKey = Boolean(brain.has_api_key);
+    const online = Boolean(brain.online);
+    const recheckBtn = $("key-recheck-btn");
+    const inp = $("key-input");
+    if (hasKey && !online && recheckBtn && !recheckBtn.hidden && !recheckBtn.disabled) {
+        recheckBtn.focus({ preventScroll: true });
+        return;
+    }
+    if (editor.dataset.openVia === "pointer" && hasKey && online) {
+        editor.focus({ preventScroll: true });
+        return;
+    }
+    if (inp && !inp.disabled) {
+        inp.focus({ preventScroll: true });
+        return;
+    }
+    editor.focus({ preventScroll: true });
+}
+
 function closeKeyPopover(restoreFocus) {
     const editor = $("keybar-editor") || $("key-popover");
     const wasOpen = Boolean(editor && !editor.hidden);
     state.keyEditorOpen = false;
     state.keyPromptDismissed = true;
+    if (editor) {
+        delete editor.dataset.openVia;
+    }
     renderKeyStatus(state.session);
     if (restoreFocus && wasOpen) {
         const badge = $("key-status-badge");
@@ -4788,17 +7216,44 @@ function renderKeyStatus(session) {
     const brain = (session && session.brain) || {};
     const online = Boolean(brain.online);
     const hasKey = Boolean(brain.has_api_key);
-    const link = $("key-link");
-    if (link && brain.api_url) {
-        const host = String(brain.api_url).replace(/^https?:\/\//, "");
-        link.href = brain.api_url;
-        link.title = `${hasKey ? "Manage" : "Get"} key on ${host}`;
+
+    if (hasKey && online && (state.keyError === "Still unreachable." || state.keyError === "Invalid or revoked API key.")) {
+        state.keyError = "";
     }
-    const showEditor = logged && (state.keyEditorOpen || (!hasKey && !state.keyPromptDismissed));
+    const isInvalidKey = Boolean(hasKey && !online && state.keyError === "Invalid or revoked API key.");
+    const link = $("key-link");
+    if (link) {
+        link.textContent = hasKey ? "Manage key" : "Get key";
+        if (brain.api_url) {
+            const host = String(brain.api_url).replace(/^https?:\/\//, "");
+            link.href = brain.api_url;
+            link.title = `${hasKey ? "Manage" : "Get"} key on ${host}`;
+        }
+    }
+    const inp = $("key-input");
+    if (inp) {
+        const host = String(brain.api_url || "").replace(/^https?:\/\//, "").split("/")[0] || "mayano.top";
+        inp.placeholder = hasKey ? "Replace key" : ("Paste " + host + " key");
+    }
+    const allowAutoOpen = !isCoarsePointer();
+    const autoOpen = Boolean(!hasKey && !state.keyPromptDismissed && allowAutoOpen);
+    const showEditor = logged && (state.keyEditorOpen || autoOpen);
     const editor = $("keybar-editor") || $("key-popover");
     const wasOpen = Boolean(editor && !editor.hidden);
     if (editor) {
+        if (!wasOpen && showEditor && autoOpen && !state.keyEditorOpen) {
+            editor.dataset.openVia = "pointer";
+        }
         editor.hidden = !showEditor;
+        if (showEditor) {
+            positionKeyPopover();
+        }
+    }
+    const recheckBtn = $("key-recheck-btn");
+    if (recheckBtn) {
+        const showRecheck = Boolean(hasKey && !isInvalidKey && !online);
+        recheckBtn.hidden = !showRecheck;
+        recheckBtn.disabled = state.recheckingKey || state.savingKey;
     }
     if (!showEditor) {
         state.keyFocusPending = false;
@@ -4807,40 +7262,51 @@ function renderKeyStatus(session) {
         if (appShell && appShell.inert) {
             state.keyFocusPending = true;
         } else {
-            const inp = $("key-input");
-            if (inp) inp.focus({ preventScroll: true });
+            focusKeyPopoverControl();
         }
     }
     const isOpen = editor ? !editor.hidden : showEditor;
     const badge = $("key-status-badge");
     if (badge) {
         const compactPhone = Boolean(window.innerWidth <= 420);
-        badge.textContent = !hasKey ? "NO KEY" : online ? "API KEY" : (compactPhone ? "OFFLINE" : "KEY OFFLINE");
-        badge.className = `status-mark status-trigger ${hasKey && online ? "is-running" : (hasKey ? "is-offline" : "is-idle")}`;
-        badge.title = !hasKey ? "Add API key" : (online ? "API key · Online" : "API key · Offline");
+        state.keyLastCompactPhone = compactPhone;
+        badge.textContent = !hasKey
+            ? "NO KEY"
+            : online
+                ? "API KEY"
+                : isInvalidKey
+                    ? (compactPhone ? "BAD KEY" : "INVALID KEY")
+                    : (compactPhone ? "OFFLINE" : "BRAIN OFFLINE");
+        badge.className = `status-mark status-trigger ${hasKey && online ? "is-ready" : (hasKey ? "is-offline" : "is-idle")}`;
+        if (!hasKey) {
+            badge.title = "Add API key";
+        } else if (isInvalidKey) {
+            badge.title = "Invalid or revoked API key";
+        } else if (!online) {
+            badge.title = "Brain unreachable · API key saved";
+        } else {
+            badge.title = "API key · Online";
+        }
         badge.setAttribute("aria-expanded", String(isOpen));
     }
-    const feedback = $("key-feedback");
-    const staleUnreachable = Boolean(feedback && feedback.textContent.trim() === "Unreachable.");
-    if (hasKey && !online) {
-        if (!state.recheckingKey && !state.savingKey) {
-            setFeedback("key-feedback", "Unreachable.", "err");
-        }
-    } else if (!hasKey || staleUnreachable) {
-        if (!state.savingKey) {
-            setFeedback("key-feedback", "", "");
-        }
+    if (state.savingKey) {
+        setFeedback("key-feedback", "Saving...", "");
+    } else if (state.recheckingKey) {
+        setFeedback("key-feedback", "Checking connection...", "");
+    } else if (state.keyError) {
+        setFeedback("key-feedback", state.keyError, "err");
+    } else if (hasKey && !online) {
+        setFeedback("key-feedback", "Brain server unreachable.", "err");
+    } else if (state.keyNotice) {
+        setFeedback("key-feedback", state.keyNotice, "ok");
+    } else {
+        setFeedback("key-feedback", "", "");
     }
     state.keyMask = hasKey ? String(brain.api_key_masked || "") : "";
     const maskMeta = $("key-mask-meta");
     if (maskMeta) {
-        maskMeta.textContent = hasKey && state.keyMask ? `· ${state.keyMask}` : "";
+        maskMeta.textContent = hasKey && state.keyMask ? state.keyMask : "";
         maskMeta.hidden = !(hasKey && state.keyMask);
-    }
-    const recheckBtn = $("key-recheck-btn");
-    if (recheckBtn) {
-        recheckBtn.hidden = !(hasKey && !online);
-        recheckBtn.disabled = state.recheckingKey || state.savingKey;
     }
     syncKeySaveBtn();
 }
@@ -4850,75 +7316,178 @@ function renderAccountStrip(session) {
     if (!strip) {
         return;
     }
-    strip.innerHTML = "";
-    if (!session.logged_in) {
-        strip.style.display = "none";
+    if (!session || !session.logged_in) {
+        if (state.lastAccountStripSig !== "out") {
+            state.lastAccountStripSig = "out";
+            strip.innerHTML = "";
+            strip.style.display = "none";
+        }
         return;
     }
-    strip.style.display = "flex";
     const account = session.account || {};
     const tp = account.tp || {};
-    strip.append(pill("TP", `${pick(tp.current, 0)}/${pick(tp.max, 0)}`, "pill-tp"));
-    strip.append(pill("CLOCKS", `${pick(account.clocks, 0)}`, "pill-clk"));
+    const tpText = `${pick(tp.current, 0)}/${pick(tp.max, 0)}`;
+    const clkText = `${pick(account.clocks, 0)}`;
+    const sig = `in|${tpText}|${clkText}`;
+    if (sig === state.lastAccountStripSig && strip.querySelector(".pill-tp strong")) {
+        return;
+    }
+    state.lastAccountStripSig = sig;
+    strip.style.display = "flex";
+    const tpVal = strip.querySelector(".pill-tp strong");
+    const clkVal = strip.querySelector(".pill-clk strong");
+    if (tpVal && clkVal) {
+        if (tpVal.textContent !== tpText) tpVal.textContent = tpText;
+        if (clkVal.textContent !== clkText) clkVal.textContent = clkText;
+    } else {
+        strip.innerHTML = "";
+        strip.append(pill("TP", tpText, "pill-tp"));
+        strip.append(pill("CLOCKS", clkText, "pill-clk"));
+    }
 }
 
 function renderRunner(runner) {
-    document.body.dataset.running = runner?.running ? "1" : "0";
+    document.body.dataset.running = runner && runner.running ? "1" : "0";
     if (!runner) return;
     const viewScen = Number(state.selectedScenario || 5);
-    const finishedInView = isRunnerFinishedInView(state.session, viewScen);
+    const finishState = getRunnerFinishState(state.session, viewScen);
+    const finishedInView = finishState.finishedInView;
+    const earlyEnd = finishState.earlyEnd;
     const career = activeCareerInfo(state.session);
     const unsupported = Boolean(career && !isSupportedScenario(Number(career.scenario_id || 0), state.session));
-    const badge = $("hud-runner-badge");
-    if (badge) {
-        const rawStatus = String(runner.status || "idle").toUpperCase();
-        const status = rawStatus === "FINISHED" && !finishedInView ? "IDLE" : rawStatus;
-        const blocked = !runner.running && status === "IDLE" && unsupported;
-        badge.textContent = blocked ? "BLOCKED" : status;
-        badge.classList.toggle("is-running", runner.running === true);
-        badge.classList.toggle("is-finished", finishedInView);
-        badge.classList.toggle("is-error", status === "ERROR" || blocked);
-    }
-    const clocks = $("hud-clocks-used");
-    if (clocks) {
-        clocks.textContent = String(pick(runner.clocks_used, 0));
-    }
     const runnerTurn = Number(pick(runner.turn, 0));
     const careerMatchesView = Boolean(career && Number(career.scenario_id) === viewScen);
     const runnerMatchesView = Boolean(
         (runner.running === true && Number(runner.scenario_id || viewScen) === viewScen) ||
-        (Number(runner.scenario_id || 0) === viewScen && runnerTurn > 0) ||
-        (careerMatchesView && runnerTurn > 0)
+        ((careerMatchesView || finishedInView) && runnerTurn > 0)
     );
     const idleCareerTurn =
         runnerTurn === 0 && careerMatchesView
             ? Number(career.turn || 0)
             : 0;
     const hasData = runnerMatchesView && runnerTurn > 0;
-    const shown = (value) => (hasData ? String(value) : "-");
+    const displayTurn = runnerMatchesView ? (runnerTurn > 0 ? runnerTurn : idleCareerTurn) : (careerMatchesView ? idleCareerTurn : 0);
+    const brain = (state.session && state.session.brain) || {};
+    const hasKey = Boolean(brain.has_api_key);
+    const online = Boolean(brain.online);
+    const dailiesRunning = Boolean(state.dailies && state.dailies.running);
+    const rawStatus = String(runner.status || "idle").toUpperCase();
+    const status = rawStatus === "FINISHED" && !finishedInView ? "IDLE" : rawStatus;
+    const effectiveStatus = (status === "ERROR" && !runner.running && !careerMatchesView && !finishedInView) ? "IDLE" : status;
+    const mateBlocked = isCmSupportBlocked(state.session);
+    const modeUnavailable = isSelectedModeBrainUnavailable(state.session);
+    let badgeText = effectiveStatus;
+    let badgeRunning = false;
+    let badgeFinished = false;
+    let badgeError = false;
+    let badgeBlocked = false;
+    let badgeOffline = false;
+    if (state.disconnected) {
+        badgeText = "OFFLINE";
+        badgeOffline = true;
+    } else if (runner.running === true) {
+        badgeText = effectiveStatus === "IDLE" ? "RUNNING" : effectiveStatus;
+        badgeRunning = true;
+    } else if (dailiesRunning) {
+        badgeText = "DAILIES";
+        badgeRunning = true;
+    } else if (finishedInView) {
+        if (earlyEnd) {
+            badgeText = "ENDED";
+            badgeError = true;
+        } else {
+            badgeText = "FINISHED";
+            badgeFinished = true;
+        }
+    } else if (effectiveStatus === "ERROR") {
+        badgeText = "ERROR";
+        badgeError = true;
+    } else if (unsupported) {
+        badgeText = "BLOCKED";
+        badgeBlocked = true;
+    } else if (hasKey && !online) {
+        badgeText = "OFFLINE";
+        badgeOffline = true;
+    } else if (!hasKey || (careerMatchesView && (mateBlocked || modeUnavailable))) {
+        badgeText = "BLOCKED";
+        badgeBlocked = true;
+    }
+    const badge = $("hud-runner-badge");
+    if (badge) {
+        if (badge.textContent !== badgeText) badge.textContent = badgeText;
+        badge.classList.toggle("is-running", badgeRunning);
+        badge.classList.toggle("is-finished", badgeFinished);
+        badge.classList.toggle("is-error", badgeError);
+        badge.classList.toggle("is-blocked", badgeBlocked);
+        badge.classList.toggle("is-offline", badgeOffline);
+    }
+    const isCompactDock = Boolean(window.innerWidth <= 960);
+    const isPhoneDock = Boolean(window.innerWidth <= 679);
+    state.lastCompactDock = isCompactDock;
+    state.lastPhoneDock = isPhoneDock;
+    let dockLabel = badgeText;
+    if (runner.running === true && !state.disconnected && isCompactDock) {
+        const dockRawAct = sanitizeText(runner.last_action || "");
+        const dockStatusPrefixed = /^(ERROR|FINISHED|STOPPED|FAILED|IDLE|WAITING|RUNNING)\b/i.test(dockRawAct);
+        if (dockRawAct && !dockStatusPrefixed) {
+            dockLabel = dockRawAct;
+        }
+    }
+    const dockBadge = $("dock-runner-badge");
+    if (dockBadge) {
+        const dockText = dockBadge.querySelector(".status-text");
+        if (dockText) {
+            if (dockText.textContent !== dockLabel) dockText.textContent = dockLabel;
+        } else if (dockBadge.textContent !== dockLabel) {
+            dockBadge.textContent = dockLabel;
+        }
+        dockBadge.classList.toggle("is-running", badgeRunning);
+        dockBadge.classList.toggle("is-finished", badgeFinished);
+        dockBadge.classList.toggle("is-error", badgeError);
+        dockBadge.classList.toggle("is-blocked", badgeBlocked);
+        dockBadge.classList.toggle("is-offline", badgeOffline);
+        dockBadge.classList.toggle("is-interactive", Boolean(runner.running === true && !state.disconnected && isPhoneDock));
+    }
+    if (state.pendingBurn === null && typeof runner.burn_clocks === "boolean") {
+        if (state.session) state.session.burn_clocks = runner.burn_clocks;
+        paintBurnClocks(runner.burn_clocks);
+    }
+    const clocks = $("hud-clocks-used");
+    if (clocks) {
+        clocks.textContent = String(pick(runner.clocks_used, 0));
+    }
     const turn = $("hud-turn-val");
     if (turn) {
-        const displayTurn = runnerMatchesView ? (runnerTurn > 0 ? runnerTurn : idleCareerTurn) : (careerMatchesView ? idleCareerTurn : 0);
-        turn.innerHTML = "";
-        const curSpan = displayTurn > 0
-            ? make("span", "turn-cur", String(displayTurn))
-            : make("span", "turn-cur is-standby", "-");
-        const sepSpan = make("span", "turn-sep", "/");
-        const maxSpan = make("span", "turn-max", String(TOTAL_TURNS));
-        turn.append(curSpan, sepSpan, maxSpan);
+        let curSpan = turn.querySelector(".turn-cur");
+        let maxSpan = turn.querySelector(".turn-max");
+        if (!curSpan || !maxSpan) {
+            turn.innerHTML = "";
+            curSpan = make("span", "turn-cur", "-");
+            const sepSpan = make("span", "turn-sep", "/");
+            maxSpan = make("span", "turn-max", String(TOTAL_TURNS));
+            turn.append(curSpan, sepSpan, maxSpan);
+        }
+        const curText = displayTurn > 0 ? String(displayTurn) : "-";
+        if (curSpan.textContent !== curText) curSpan.textContent = curText;
+        curSpan.classList.toggle("is-standby", !(displayTurn > 0));
+        const maxText = String(TOTAL_TURNS);
+        if (maxSpan.textContent !== maxText) maxSpan.textContent = maxText;
     }
-    const currentStats = !runner.running && careerMatchesView && Number(career.turn) >= runnerTurn
+    const currentStats = !runner.running && careerMatchesView && (!hasData || Number(career.turn) > runnerTurn || Boolean(state.session && state.session.account_refreshed === true))
         ? career.stats : null;
     const stats = { ...(hasData ? runner.stats : null), ...currentStats };
     const hpText = $("hud-hp-text");
     if (hpText) {
-        hpText.textContent = stats.hp != null ? `${pick(stats.hp, 0)} / ${pick(stats.max_hp, 100)}` : "- / -";
+        const nextHpText = stats.hp != null ? `${pick(stats.hp, 0)} / ${pick(stats.max_hp, 100)}` : "- / -";
+        if (hpText.textContent !== nextHpText) hpText.textContent = nextHpText;
     }
     const hpFill = $("hud-hp-fill");
     if (hpFill) {
         const max = Number(pick(stats.max_hp, 100)) || 100;
         const pct = Math.max(0, Math.min(100, (Number(pick(stats.hp, 0)) / max) * 100));
-        hpFill.style.width = stats.hp != null ? `${pct}%` : "0%";
+        const nextTransform = `scaleX(${stats.hp != null ? (pct / 100).toFixed(4) : "0"})`;
+        if (hpFill.style.transform !== nextTransform) hpFill.style.transform = nextTransform;
+        if (hpFill.style.width) hpFill.style.width = "";
         hpFill.classList.toggle("is-low", stats.hp != null && pct < 35);
     }
     const moodBadge = $("hud-mood-badge");
@@ -4942,88 +7511,168 @@ function renderRunner(runner) {
         const latest = hist.length ? (hist[0].turn > hist[hist.length - 1].turn ? hist[0] : hist[hist.length - 1]) : null;
         const latestAct = latest ? sanitizeText(latest.action || "") : "";
         const latestDet = latest ? sanitizeText(latest.detail || "") : "";
-        const latestTurnPfx = latest && latest.turn != null ? `Turn ${latest.turn}` : "";
+        const latestTurnStr = latest && Number.isFinite(Number(latest.turn)) ? String(Number(latest.turn)) : "";
+        const strippedAct = latestTurnStr ? rawAct.replace(new RegExp("^(?:Turn\\s+|T)" + latestTurnStr + "(?:\\s*\\u00b7\\s*|\\s+)", "i"), "").trim() : rawAct;
+        const latestCombined = [latestAct, latestDet].filter(Boolean).join(" · ");
         const repeated = Boolean(latest && (
             rawAct === latestAct ||
-            rawAct === [latestAct, latestDet].filter(Boolean).join(" · ") ||
-            (latestTurnPfx && rawAct.startsWith(latestTurnPfx) && (!latestAct || rawAct.includes(latestAct)))
+            rawAct === latestCombined ||
+            strippedAct === latestAct ||
+            strippedAct === latestCombined
         ));
         const redundant = !runner.running || Boolean(runner.error) || finishedInView || !rawAct || statusPrefixed || repeated;
-        lastAction.textContent = redundant ? "" : rawAct;
+        const nextLastAct = redundant ? "" : rawAct;
+        if (lastAction.textContent !== nextLastAct) lastAction.textContent = nextLastAct;
         lastAction.hidden = redundant;
     }
+    const GM_STAT_CAPS = { spd: 1500, sta: 1400, pwr: 1500, gut: 1300, wit: 1300 };
+    const isParentMode = state.selectedMode === "parent_farmer";
     const mapping = { spd: "speed", sta: "stamina", pwr: "power", gut: "guts", wit: "wit", sp: "sp", fans: "fans" };
     for (const [key, field] of Object.entries(mapping)) {
         const node = $(`stat-val-${key}`);
         if (node) {
             const rawVal = stats[field];
-            if (rawVal == null) {
-                node.textContent = "-";
-            } else if (key === "fans" || key === "sp") {
-                const num = Number(rawVal);
-                node.textContent = Number.isFinite(num) ? num.toLocaleString("en-US") : String(rawVal);
-            } else {
-                node.textContent = String(rawVal);
+            let nextText = "-";
+            if (rawVal != null) {
+                if (key === "fans" || key === "sp") {
+                    const num = Number(rawVal);
+                    nextText = Number.isFinite(num) ? num.toLocaleString("en-US") : String(rawVal);
+                } else {
+                    nextText = String(rawVal);
+                }
             }
+            if (node.textContent !== nextText) node.textContent = nextText;
         }
         const barNode = $(`stat-bar-${key}`);
         if (barNode) {
             const num = Math.max(0, Number(stats[field]) || 0);
-            const pct = Math.min(100, (num / 1600) * 100);
-            barNode.style.setProperty("--stat-pct", `${pct.toFixed(1)}%`);
-            barNode.classList.toggle("is-tier1", num >= 800 && num < 1200);
-            barNode.classList.toggle("is-tier2", num >= 1200);
-        }
-    }
-    const tokens = runner.tokens || {};
-    for (const key of ["da", "pa", "vo", "vi", "me"]) {
-        const node = $(`tok-val-${key}`);
-        if (node) {
-            node.textContent = shown(pick(tokens[key], 0));
+            const baseCap = GM_STAT_CAPS[key] || 1500;
+            const cap = Math.max(baseCap, num);
+            const pct = Math.min(100, (num / cap) * 100);
+            const nextPct = `${pct.toFixed(1)}%`;
+            if (barNode.style.getPropertyValue("--stat-pct") !== nextPct) {
+                barNode.style.setProperty("--stat-pct", nextPct);
+            }
+            barNode.classList.toggle("is-tier1", isParentMode ? (num >= 600 && num < 1100) : (num >= 1200 && num < baseCap));
+            barNode.classList.toggle("is-tier2", isParentMode ? (num >= 1100) : (num >= baseCap));
         }
     }
     renderOverview(runner, state.session);
     syncScenarioArt(state.selectedScenario);
+
     renderHistory(runnerMatchesView ? (runner.history || []) : []);
     renderResult(runnerMatchesView && !finishedInView ? runner.result : null);
-    renderError(runnerMatchesView || careerMatchesView ? runner.error : null);
+    renderError(careerMatchesView || finishedInView ? runner.error : null);
     updateCareerControls();
+    updateDocumentTitle();
 }
 
 function updateCareerControls() {
-    const running = Boolean(state.session?.runner?.running);
-    const busy = state.careerRefreshing || state.careerStarting || state.careerStopping || state.dailiesPending || state.dailies?.running;
-    const hasKey = Boolean(state.session && state.session.brain && state.session.brain.has_api_key);
+    const running = Boolean(state.session && state.session.runner && state.session.runner.running);
+    const stopRequested = Boolean(state.session && state.session.runner && state.session.runner.stop_requested);
+    const dailiesRunning = Boolean(state.dailies && state.dailies.running);
+    const logged = Boolean(state.session && state.session.logged_in);
+    const busy = Boolean(state.careerRefreshing || state.careerStarting || state.careerStopping || state.dailiesPending || dailiesRunning);
+    const brain = (state.session && state.session.brain) || {};
+    const hasKey = Boolean(brain.has_api_key);
+    const online = Boolean(brain.online);
+    const isInvalidKey = Boolean(hasKey && !online && state.keyError === "Invalid or revoked API key.");
+    if (!state.loggingOut) {
+        const runActive = Boolean(running || dailiesRunning);
+        setInlineConfirmLabels(
+            $("logout-btn"),
+            "Log out",
+            runActive ? "Stop & exit?" : "Confirm?",
+            "",
+            runActive ? "Stop active run and log out" : "Confirm log out"
+        );
+    }
     const dailyRun = $("util-dailies-run-selected-btn");
-    if (dailyRun) dailyRun.disabled = Boolean(busy || running || !state.session?.logged_in);
+    if (dailyRun) {
+        const selectedCount = typeof selectedDailyTasksFromUi === "function" ? selectedDailyTasksFromUi().length : 1;
+        dailyRun.disabled = Boolean(busy || running || !logged || selectedCount === 0);
+        dailyRun.textContent = state.dailiesStarting
+            ? "Starting..."
+            : (selectedCount > 0 ? `Run ${selectedCount} ${selectedCount === 1 ? "task" : "tasks"}` : "Run tasks");
+        dailyRun.title = running ? "Unavailable while career runs" : (selectedCount === 0 ? "Select a task" : "");
+    }
+    const cooldownSec = state.retryNotBeforeAt > Date.now()
+        ? Math.ceil((state.retryNotBeforeAt - Date.now()) / 1000)
+        : 0;
     const refreshBtn = $("refresh-career-btn");
     if (refreshBtn) {
-        refreshBtn.disabled = Boolean(busy || running || !state.session?.logged_in);
-        refreshBtn.textContent = state.careerRefreshing ? "Refreshing…" : "Refresh";
-        refreshBtn.title = running ? "Disabled while running" : "";
+        refreshBtn.disabled = Boolean(busy || running || !logged || cooldownSec > 0);
+        refreshBtn.textContent = state.careerRefreshing
+            ? "Refreshing..."
+            : (cooldownSec > 0 ? ("Retry in " + cooldownSec + "s") : (state.careerRefreshFlashText || "Refresh"));
+        refreshBtn.title = running
+            ? "Disabled while running"
+            : (dailiesRunning
+                ? "Paused while Auto-Dailies is running"
+                : (cooldownSec > 0 ? ("Rate limited · retry in " + cooldownSec + "s") : (refreshBtn.dataset.refreshedTitle || "")));
     }
     const utilRefreshBtn = $("util-account-refresh-btn");
     if (utilRefreshBtn) {
-        const utilDisabled = Boolean(busy || running || !state.session?.logged_in);
-        utilRefreshBtn.disabled = utilDisabled;
-        utilRefreshBtn.title = running ? "Paused during career run" : (utilRefreshBtn.dataset.refreshedTitle || "");
+        const utilLoading = Boolean(state.careerRefreshing || state.utilVetRefreshing);
+        utilRefreshBtn.disabled = Boolean(busy || running || utilLoading || !logged);
+        utilRefreshBtn.classList.toggle("is-loading", utilLoading);
+        utilRefreshBtn.setAttribute("aria-busy", String(utilLoading));
+        if (utilLoading) {
+            utilRefreshBtn.textContent = "Syncing...";
+        } else if (!state.utilRefreshFlashTimer) {
+            utilRefreshBtn.textContent = "Refresh";
+        }
+        utilRefreshBtn.title = running
+            ? "Paused during career run"
+            : (dailiesRunning ? "Paused while Auto-Dailies is running" : (utilRefreshBtn.dataset.refreshedTitle || ""));
     }
+    document.querySelectorAll(".util-offline-retry").forEach((btn) => {
+        btn.disabled = Boolean(busy || running || !logged);
+        btn.textContent = state.careerRefreshing ? "Retrying..." : "Retry";
+    });
     if (typeof veteranDesk !== "undefined" && veteranDesk.syncRunLock) {
         veteranDesk.syncRunLock();
     }
     const runBtn = $("run-career-btn");
     const stopBtn = $("stop-career-btn");
     if (runBtn) {
-        runBtn.disabled =
-            running || busy ||
-            !state.session ||
-            !state.session.logged_in ||
-            !hasKey ||
-            !activeCareerMatchesSelection(state.session) ||
-            isCmSupportBlocked(state.session);
+        const modeUnavailable = isSelectedModeBrainUnavailable(state.session);
+        const careerMatches = activeCareerMatchesSelection(state.session);
+        const mateBlocked = isCmSupportBlocked(state.session);
+
+        runBtn.disabled = Boolean(
+            running || busy || !logged || !hasKey || !online ||
+            modeUnavailable || !careerMatches || mateBlocked || state.delayInvalid
+        );
+        runBtn.textContent = state.careerStarting ? "Starting..." : "Resume";
+        let runTitle = "";
+        if (running) {
+            runTitle = "Running";
+        } else if (dailiesRunning) {
+            runTitle = "Paused while Auto-Dailies is running";
+        } else if (!hasKey) {
+            runTitle = "Add an API key to run";
+        } else if (isInvalidKey) {
+            runTitle = "Invalid or revoked API key";
+        } else if (!online) {
+            runTitle = "Brain unreachable";
+        } else if (state.selectedMode === "parent_farmer" && state.session && state.session.parent_enabled && !hasParentModelOnBrain(state.session)) {
+            runTitle = "Parent Farmer is unavailable on this server";
+        } else if (mateBlocked) {
+            runTitle = "Choose two different teammates for this support";
+        } else if (state.delayInvalid) {
+            runTitle = "Fix turn delay (0 to 60s)";
+        }
+        runBtn.title = runTitle;
+        if (runBtn.disabled && (dailiesRunning || !hasKey || !online || modeUnavailable || !careerMatches || mateBlocked || state.delayInvalid)) {
+            runBtn.setAttribute("aria-describedby", "exec-status-line");
+        } else {
+            runBtn.removeAttribute("aria-describedby");
+        }
     }
     if (stopBtn) {
-        stopBtn.disabled = !running || state.careerStopping;
+        stopBtn.disabled = !running || state.careerStopping || stopRequested;
+        stopBtn.textContent = (state.careerStopping || stopRequested) ? "Stopping..." : "Stop";
     }
 }
 
@@ -5045,7 +7694,8 @@ function spiritGoddessClass(slot) {
         }
         return "";
     };
-    return check(eff) || check(sid) || (sid > 0 ? ["is-darley", "is-godolphin", "is-byerley"][(sid - 1) % 3] : "");
+    const cls = check(sid) || check(eff);
+    return cls || (sid > 0 || eff > 0 ? "is-filled" : "");
 }
 
 function renderGrandMastersOverview(gmData) {
@@ -5056,7 +7706,14 @@ function renderGrandMastersOverview(gmData) {
         const lvl = Math.max(0, Math.min(5, Number(levels[i] || 0)));
         const fill = $(`gm-fill-${i}`);
         if (fill) {
-            fill.style.width = `${(lvl / 5) * 100}%`;
+            const segs = fill.querySelectorAll(".gm-seg");
+            if (segs.length) {
+                segs.forEach((seg, idx) => {
+                    seg.classList.toggle("is-lit", idx < lvl);
+                });
+            } else {
+                fill.style.width = `${(lvl / 5) * 100}%`;
+            }
         }
         const lvlNode = $(`gm-lvl-${i}`);
         if (lvlNode) {
@@ -5065,11 +7722,28 @@ function renderGrandMastersOverview(gmData) {
         }
     }
 
+    const byNum = new Map();
+    for (const item of gm.pyramid || []) {
+        if (item && item.num) {
+            byNum.set(Number(item.num), item);
+        }
+    }
+
     const gMeta = GODDESS_META[activeG];
+    const shortByCls = { "is-darley": "Darley", "is-godolphin": "Godolphin", "is-byerley": "Byerley" };
+    const apexCls = !gMeta ? spiritGoddessClass(byNum.get(15)) : "";
     const wisdomBadge = $("gm-wisdom-badge");
     if (wisdomBadge) {
-        wisdomBadge.className = `gm-wisdom-badge ${gMeta ? gMeta.cls : ""}`.trim();
-        wisdomBadge.textContent = gMeta ? gMeta.name : "None";
+        if (gMeta) {
+            wisdomBadge.className = `gm-wisdom-badge ${gMeta.cls}`;
+            wisdomBadge.textContent = gMeta.name;
+        } else if (apexCls) {
+            wisdomBadge.className = apexCls === "is-filled" ? "gm-wisdom-badge" : ("gm-wisdom-badge " + apexCls);
+            wisdomBadge.textContent = shortByCls[apexCls] ? (shortByCls[apexCls] + " · Ready") : "Ready";
+        } else {
+            wisdomBadge.className = "gm-wisdom-badge";
+            wisdomBadge.textContent = "None";
+        }
     }
 
     const racesNode = $("gm-races-val");
@@ -5093,27 +7767,21 @@ function renderGrandMastersOverview(gmData) {
             });
             pyHost.dataset.built = "1";
         }
-        const byNum = new Map();
-        for (const item of gm.pyramid || []) {
-            if (item && item.num) {
-                byNum.set(Number(item.num), item);
-            }
-        }
-        let fragments = 0;
+        let baseCount = 0;
         for (const tile of pyHost.querySelectorAll(".gm-tile")) {
             const num = Number(tile.dataset.slotNum || 0);
             const slot = byNum.get(num);
             const gCls = spiritGoddessClass(slot);
-            if (gCls) fragments += 1;
+            if (gCls && num >= 1 && num <= 8) baseCount += 1;
             const cls = ["gm-tile", num === 15 ? "is-apex" : "", gCls].filter(Boolean).join(" ");
             if (tile.className !== cls) tile.className = cls;
-            const gKey = gCls ? gCls.slice(3) : "";
+            const gKey = gCls && gCls !== "is-filled" ? gCls.slice(3) : "";
             if (gKey) {
                 if (tile.dataset.goddess !== gKey) tile.dataset.goddess = gKey;
             } else if (tile.dataset.goddess) {
                 delete tile.dataset.goddess;
             }
-            const goddessName = GODDESS_CLASS_LABEL[gCls] || "Empty";
+            const goddessName = GODDESS_CLASS_LABEL[gCls] || (gCls === "is-filled" ? "Filled" : "Empty");
             const slotLabel = num === 15
                 ? `Apex fragment (${goddessName})`
                 : `Fragment ${num} (${goddessName})`;
@@ -5123,7 +7791,10 @@ function renderGrandMastersOverview(gmData) {
             }
         }
         const fragCount = $("fragment-count");
-        if (fragCount) fragCount.textContent = `${fragments} / 15`;
+        if (fragCount) {
+            fragCount.textContent = baseCount + " / 8";
+            fragCount.setAttribute("aria-label", baseCount + " of 8 base fragments");
+        }
     }
 }
 
@@ -5145,7 +7816,13 @@ function renderOverview(runner, session) {
     const fallbackTurn = career && Number(career.scenario_id) === viewScen ? Number(career.turn || 0) : 0;
     const turn = Math.max(0, Math.min(TOTAL_TURNS, runnerTurn > 0 ? runnerTurn : fallbackTurn));
 
-    const useRunnerGm = runner && Number(runner.scenario_id) === 5 && runnerTurn > 0 && runner.gm && (runner.running || !career?.gm);
+    const useRunnerGm = Boolean(
+        runner &&
+        Number(runner.scenario_id) === 5 &&
+        runnerTurn > 0 &&
+        runner.gm &&
+        (runner.running || (!(session && session.account_refreshed === true) && runnerTurn >= fallbackTurn) || !(career && career.gm))
+    );
     const gmData = useRunnerGm
         ? runner.gm
         : (career && Number(career.scenario_id) === 5 && career.gm)
@@ -5181,12 +7858,13 @@ function renderHistory(history) {
     }
     const signature = history.map((entry) => `${entry.turn}|${entry.kind}|${entry.action}|${pick(entry.detail, "")}`).join("\n");
     if (signature === state.historySig) {
-        syncTurnLogFade();
         return;
     }
     state.historySig = signature;
     const pinned = !wrap || wrap.scrollTop < 16;
     const previousHeight = wrap ? wrap.scrollHeight : 0;
+    const mobileAnchored = Boolean(wrap && window.getComputedStyle(wrap).overflowY === "visible" && window.scrollY > 40);
+    const docBeforeH = mobileAnchored && document.documentElement ? document.documentElement.scrollHeight : 0;
     body.innerHTML = "";
     if (!history.length) {
         const row = make("tr", "log-empty-row");
@@ -5206,7 +7884,10 @@ function renderHistory(history) {
         }
         row.append(make("td", "col-turn", pick(entry.turn, "")));
         row.append(make("td", "col-kind", kindStr));
-        const action = sanitizeText(pick(entry.action, ""));
+        let action = sanitizeText(pick(entry.action, ""));
+        if (kindStr && action.toLowerCase().startsWith(kindStr.toLowerCase() + " · ")) {
+            action = action.slice(kindStr.length + 3).trim();
+        }
         const detail = sanitizeText(pick(entry.detail, ""));
         const actionCell = make("td", "col-action", action);
         if (detail && detail !== "Turn " + entry.turn && detail !== "career_complete") {
@@ -5218,7 +7899,12 @@ function renderHistory(history) {
         row.append(actionCell);
         body.append(row);
     }
-    if (wrap && !pinned) {
+    if (mobileAnchored && document.documentElement) {
+        const delta = document.documentElement.scrollHeight - docBeforeH;
+        if (delta !== 0) {
+            window.scrollBy(0, delta);
+        }
+    } else if (wrap && !pinned) {
         wrap.scrollTop += wrap.scrollHeight - previousHeight;
     }
     syncTurnLogFade();
@@ -5232,10 +7918,11 @@ function renderResult(result) {
     }
     if (!result) {
         banner.style.display = "none";
-        banner.textContent = "";
+        if (banner.textContent !== "") banner.textContent = "";
         return;
     }
     banner.style.display = "flex";
+    let nextText = "";
     if (result.rank != null || result.rank_score != null) {
         const parts = [];
         if (result.rank_score != null) {
@@ -5246,14 +7933,15 @@ function renderResult(result) {
         if (result.rank != null) {
             parts.push(`Rank ${result.rank}`);
         }
-        banner.textContent = parts.join(" · ");
+        nextText = parts.join(" · ");
     } else if (result.reason === "career_complete") {
         const turn = Number(pick(result.turn, 0));
-        banner.textContent = turn > 0 ? `Career complete on turn ${turn}.` : "Career complete.";
+        nextText = turn > 0 ? `Career complete on turn ${turn}.` : "Career complete.";
     } else {
         const reason = String(result.reason || "Complete").replace(/_/g, " ").trim();
-        banner.textContent = reason ? `${reason[0].toUpperCase()}${reason.slice(1)}.` : "Career complete.";
+        nextText = reason ? `${reason[0].toUpperCase()}${reason.slice(1)}.` : "Career complete.";
     }
+    if (banner.textContent !== nextText) banner.textContent = nextText;
 }
 
 function renderError(message) {
@@ -5263,11 +7951,32 @@ function renderError(message) {
     }
     if (!message) {
         banner.style.display = "none";
-        banner.textContent = "";
+        if (banner.dataset.errSig !== "") {
+            banner.dataset.errSig = "";
+            banner.replaceChildren();
+        }
         return;
     }
+    const rawStr = sanitizeText(message);
+    const needsKeyBtn = isBrainAuthError({ message: rawStr });
+    const clean = formatUmaError(rawStr);
+    const sig = clean + "|" + (needsKeyBtn ? "1" : "0");
     banner.style.display = "block";
-    banner.textContent = sanitizeText(message);
+    if (banner.dataset.errSig !== sig) {
+        banner.dataset.errSig = sig;
+        if (needsKeyBtn) {
+            banner.replaceChildren(document.createTextNode(clean + " "));
+            const btn = make("button", "text-btn exec-status-action", "Set key");
+            btn.type = "button";
+            btn.addEventListener("click", (event) => {
+                if (event) event.stopPropagation();
+                openKeyPopover(Boolean(event && event.detail > 0));
+            });
+            banner.append(btn);
+        } else {
+            banner.textContent = clean;
+        }
+    }
     const st = $("exec-status-line");
     if (st && st.classList.contains("error") && st.dataset.statusKind !== "unsupported") {
         setStatus("", "", "");
@@ -5303,41 +8012,111 @@ function setGuardInvalid(bad) {
     }
 }
 
+function abortQrPoll() {
+    if (state.qrAbort) {
+        try {
+            state.qrAbort.abort();
+        } catch (_e) {
+        }
+        state.qrAbort = null;
+    }
+    state.qrPollSeq = 0;
+}
+
+function abortCredPoll() {
+    if (state.credAbort) {
+        try {
+            state.credAbort.abort();
+        } catch (_e) {
+        }
+        state.credAbort = null;
+    }
+    state.credPollSeq = 0;
+}
+
+function resetPasswordToggle() {
+    const passInput = $("steam-pass-input");
+    const passToggle = $("steam-pass-toggle");
+    if (passInput) {
+        passInput.type = "password";
+    }
+    if (passToggle) {
+        passToggle.textContent = "Show";
+        passToggle.setAttribute("aria-label", "Show password");
+        passToggle.setAttribute("aria-pressed", "false");
+    }
+}
+
+function focusCredentialsRecoveryField() {
+    const userInput = $("steam-user-input");
+    const passInput = $("steam-pass-input");
+    if (userInput && userInput.value.trim() && passInput) {
+        passInput.focus({ preventScroll: true });
+        if (typeof passInput.select === "function") passInput.select();
+    } else if (userInput) {
+        userInput.focus({ preventScroll: true });
+        if (typeof userInput.select === "function") userInput.select();
+    }
+}
+
 function syncLoginKeyboardState() {
     const book = $("login-book");
     if (!book) return;
-    const isPreLogin = document.body && document.body.classList.contains("pre-login");
+    const isPreLogin = Boolean(document.body && document.body.classList.contains("pre-login"));
     const vv = window.visualViewport;
-    if (!isPreLogin || !vv || window.innerWidth > 599) {
+    const isCompact = window.innerWidth <= 960 || isCoarsePointer();
+    if (!isPreLogin || !isCompact) {
         book.classList.remove("is-kb-open");
         return;
     }
     const active = document.activeElement;
     const focused = Boolean(active && book.contains(active) && (active.tagName === "INPUT" || active.tagName === "TEXTAREA"));
-    const kbOpen = Boolean(focused && (vv.height < window.innerHeight * 0.72 || vv.height <= 460));
+    const curH = vv ? vv.height : window.innerHeight;
+    const landscape = window.innerWidth > window.innerHeight;
+    if (!focused) {
+        if (state.loginBaseLandscape !== landscape || curH > state.loginBaseHeight) {
+            state.loginBaseLandscape = landscape;
+            state.loginBaseHeight = curH;
+        }
+        if (state.loginBtnPointerActive) {
+            return;
+        }
+        book.classList.remove("is-kb-open");
+        return;
+    }
+    if (state.loginBaseLandscape !== landscape || !state.loginBaseHeight) {
+        state.loginBaseLandscape = landscape;
+        state.loginBaseHeight = Math.max(curH, window.innerHeight);
+    }
+    const kbOpen = Boolean(curH < state.loginBaseHeight * 0.78 || (landscape ? curH <= 300 : (curH <= 460 || window.innerHeight <= 460)));
     book.classList.toggle("is-kb-open", kbOpen);
 }
 
-async function startQr(manual) {
+async function startQr(manual, opts) {
     if (state.authConnecting) {
         return;
     }
+    const preserveError = Boolean(opts && opts.preserveError);
     if (manual) {
         state.qrRetries = 0;
     }
+    abortQrPoll();
     const seq = ++state.authSeq;
     clearTimeout(state.qrTimer);
     state.qrStartInFlight = true;
     const refreshBtn = $("qr-refresh-btn");
     if (refreshBtn) {
         refreshBtn.disabled = true;
+        refreshBtn.textContent = "Refreshing...";
     }
     setQrHint(QR_HINT_IDLE);
     const box = $("qr-svg-box");
     if (box) {
-        box.replaceChildren(make("div", "qr-placeholder", "Loading QR…"));
+        box.replaceChildren(make("div", "qr-placeholder", "Loading QR..."));
     }
-    showAuthError("");
+    if (!preserveError) {
+        showAuthError("");
+    }
     try {
         const response = await api("/api/auth/qr/start", "POST", {});
         if (seq !== state.authSeq) {
@@ -5353,15 +8132,15 @@ async function startQr(manual) {
         state.qrInterval = nextPollDelaySec(response.interval, false);
         scheduleQrPoll(state.qrInterval);
     } catch (error) {
-        if (seq !== state.authSeq) {
+        if ((error && error.aborted) || seq !== state.authSeq) {
             return;
         }
         state.qrActive = false;
         state.qrRetries += 1;
-        showAuthError(error.message);
+        showAuthError(error);
         if (state.qrRetries <= 3) {
             if (box) {
-                box.replaceChildren(make("div", "qr-placeholder", "Retrying QR…"));
+                box.replaceChildren(make("div", "qr-placeholder", "Retrying QR..."));
             }
             setQrHint("Retrying QR", { animated: true });
             clearTimeout(state.qrTimer);
@@ -5379,8 +8158,11 @@ async function startQr(manual) {
     } finally {
         if (seq === state.authSeq) {
             state.qrStartInFlight = false;
-            if (refreshBtn && !state.authConnecting) {
-                refreshBtn.disabled = false;
+            if (refreshBtn) {
+                refreshBtn.textContent = "Refresh QR";
+                if (!state.authConnecting) {
+                    refreshBtn.disabled = false;
+                }
             }
         }
     }
@@ -5398,11 +8180,16 @@ function setAuthConnecting(active, label) {
         "auth-tab-qr",
         "qr-refresh-btn",
         "guard-reset-btn",
+        "guard-mode-toggle",
+        "guard-poll-retry-btn",
         "cred-login-btn",
         "guard-verify-btn",
         "steam-user-input",
         "steam-pass-input",
+        "steam-pass-toggle",
         "steam-guard-input",
+        "auth-retry-finalize-btn",
+        "auth-finalize-back-btn",
     ];
     for (const id of ids) {
         const el = $(id);
@@ -5410,17 +8197,23 @@ function setAuthConnecting(active, label) {
             el.disabled = state.authConnecting;
         }
     }
+    const retryFinBtn = $("auth-retry-finalize-btn");
     if (state.authConnecting) {
         showAuthError("");
         const text = label || "Connecting to Umamusume";
+        const finPanel = $("finalize-retry-panel");
         const qrPanel = $("qr-panel");
         const guardPanel = $("guard-panel");
-        if (qrPanel && !qrPanel.hidden) {
+        if (finPanel && !finPanel.hidden) {
+            if (retryFinBtn) retryFinBtn.textContent = "Connecting...";
+        } else if (qrPanel && !qrPanel.hidden) {
             setQrHint(text, { animated: true, connecting: true });
         } else if (guardPanel && !guardPanel.hidden) {
             const promptNode = $("guard-prompt");
             const codeField = $("guard-code-field");
             const verifyBtn = $("guard-verify-btn");
+            const pollRetryBtn = $("guard-poll-retry-btn");
+            const modeToggle = $("guard-mode-toggle");
             if (promptNode) {
                 promptNode.textContent = "Steam approved.";
             }
@@ -5430,16 +8223,22 @@ function setAuthConnecting(active, label) {
             if (verifyBtn) {
                 verifyBtn.hidden = true;
             }
+            if (pollRetryBtn) {
+                pollRetryBtn.hidden = true;
+            }
+            if (modeToggle) {
+                modeToggle.hidden = true;
+            }
             setGuardStatus(text, { animated: true, connecting: true, visible: true });
         } else {
             const loginBtn = $("cred-login-btn");
             if (loginBtn) {
-                loginBtn.textContent = "Connecting…";
+                loginBtn.textContent = "Connecting...";
             }
         }
     } else {
         const qrPanel = $("qr-panel");
-        if (qrPanel && !qrPanel.hidden) {
+        if (qrPanel && !qrPanel.hidden && !state.pendingFinalize) {
             setQrHint(QR_HINT_IDLE);
         }
         setGuardStatus("", { visible: false });
@@ -5451,6 +8250,42 @@ function setAuthConnecting(active, label) {
         if (verifyBtn) {
             verifyBtn.textContent = "Verify";
         }
+        if (retryFinBtn) {
+            retryFinBtn.textContent = "Retry connection";
+        }
+    }
+}
+
+function hideFinalizeRetryPanel() {
+    state.pendingFinalize = false;
+    const finPanel = $("finalize-retry-panel");
+    if (finPanel) {
+        finPanel.hidden = true;
+    }
+}
+
+function showFinalizeRetryPanel(error) {
+    state.pendingFinalize = true;
+    const box = $("qr-svg-box");
+    if (box) {
+        box.replaceChildren();
+    }
+    const tabs = $("auth-mode-tabs");
+    const credPanel = $("credentials-panel");
+    const qrPanel = $("qr-panel");
+    const bootBtn = $("boot-retry-btn");
+    const finPanel = $("finalize-retry-panel");
+    if (tabs) tabs.hidden = true;
+    if (credPanel) credPanel.hidden = true;
+    if (qrPanel) qrPanel.hidden = true;
+    if (bootBtn) bootBtn.hidden = true;
+    if (finPanel) finPanel.hidden = false;
+    setAuthConnecting(false);
+    syncAuthErrorSlot("auth-error-slot-finalize");
+    showAuthError(error || "Could not finish signing in. Try again.");
+    const retryBtn = $("auth-retry-finalize-btn");
+    if (retryBtn) {
+        retryBtn.focus({ preventScroll: true });
     }
 }
 
@@ -5458,37 +8293,57 @@ async function finalizeApprovedLogin(response, seq) {
     if (seq !== undefined && seq !== state.authSeq) {
         return;
     }
+    if (!state.pendingFinalize) {
+        state.pendingFinalizeFrom = state.authTab || "qr";
+    }
     state.qrActive = false;
     state.credPollActive = false;
     clearTimeout(state.qrTimer);
     clearTimeout(state.credTimer);
+    abortQrPoll();
+    abortCredPoll();
     setAuthConnecting(true, "Connecting to Umamusume");
     try {
         let finalRes = response;
-        if (response.status === "steam_approved") {
+        if (response && response.status === "steam_approved") {
             finalRes = await api("/api/auth/finalize", "POST", {}, 60000);
         }
         await completeSteamApproval(finalRes);
     } catch (error) {
+        if (response && response.status === "steam_approved") {
+            showFinalizeRetryPanel(error);
+            return;
+        }
         const credPanel = $("credentials-panel");
         if (credPanel && !credPanel.hidden) {
             resetCredentialsUi();
         } else {
             setAuthConnecting(false);
         }
-        showAuthError(error.message);
+        showAuthError(error);
     }
 }
 
 async function completeSteamApproval(response) {
+    state.authSeq += 1;
     state.qrActive = false;
     state.credPollActive = false;
+    state.pendingFinalize = false;
+    state.pendingFinalizeFrom = "";
     clearTimeout(state.qrTimer);
     clearTimeout(state.credTimer);
+    abortQrPoll();
+    abortCredPoll();
+    hideFinalizeRetryPanel();
+    const box = $("qr-svg-box");
+    if (box) {
+        box.replaceChildren();
+    }
     const passInput = $("steam-pass-input");
     if (passInput) {
         passInput.value = "";
     }
+    resetPasswordToggle();
     const guardInput = $("steam-guard-input");
     if (guardInput) {
         guardInput.value = "";
@@ -5512,10 +8367,15 @@ async function completeSteamApproval(response) {
     }
 }
 
-function setAuthTab(tab, triggerQr) {
+function setAuthTab(tab, triggerQr, opts) {
     if (state.authConnecting || state.credStartInFlight) {
         return;
     }
+    const options = opts || {};
+    const preserveError = Boolean(options.preserveError);
+    hideFinalizeRetryPanel();
+    const bootBtn = $("boot-retry-btn");
+    if (bootBtn) bootBtn.hidden = true;
     const hasPwd = Boolean(state.session && state.session.password_auth);
     const chosen = hasPwd && tab === "credentials" ? "credentials" : "qr";
     const changed = state.authTab !== chosen;
@@ -5523,16 +8383,20 @@ function setAuthTab(tab, triggerQr) {
     if (chosen === "qr") {
         const guardPanel = $("guard-panel");
         if (state.credPollActive || state.guardCodeInFlight || (guardPanel && !guardPanel.hidden)) {
-            resetCredentialsUi();
+            resetCredentialsUi({ preserveError });
         }
     } else if (changed || state.qrActive || state.qrStartInFlight) {
         state.authSeq += 1;
         state.qrActive = false;
         state.qrStartInFlight = false;
         clearTimeout(state.qrTimer);
+        abortQrPoll();
         const rf = $("qr-refresh-btn");
-        if (rf && !state.authConnecting) {
-            rf.disabled = false;
+        if (rf) {
+            rf.textContent = "Refresh QR";
+            if (!state.authConnecting) {
+                rf.disabled = false;
+            }
         }
     }
     const tabs = $("auth-mode-tabs");
@@ -5540,8 +8404,10 @@ function setAuthTab(tab, triggerQr) {
     const qrPanel = $("qr-panel");
     const credBtn = $("auth-tab-credentials");
     const qrBtn = $("auth-tab-qr");
+    const guardPanel = $("guard-panel");
+    const guardOpen = Boolean(chosen === "credentials" && guardPanel && !guardPanel.hidden);
     if (tabs) {
-        tabs.hidden = !hasPwd;
+        tabs.hidden = !hasPwd || guardOpen;
     }
     if (credPanel) {
         credPanel.hidden = chosen !== "credentials";
@@ -5553,32 +8419,61 @@ function setAuthTab(tab, triggerQr) {
         const credOn = chosen === "credentials";
         credBtn.classList.toggle("is-active", credOn);
         credBtn.classList.remove("btn-brass", "btn-quiet");
-        credBtn.setAttribute("aria-pressed", String(credOn));
+        credBtn.setAttribute("aria-selected", String(credOn));
+        credBtn.tabIndex = credOn ? 0 : -1;
         qrBtn.classList.toggle("is-active", !credOn);
         qrBtn.classList.remove("btn-brass", "btn-quiet");
-        qrBtn.setAttribute("aria-pressed", String(!credOn));
+        qrBtn.setAttribute("aria-selected", String(!credOn));
+        qrBtn.tabIndex = !credOn ? 0 : -1;
     }
-    showAuthError("");
+    syncAuthErrorSlot();
+    if (!preserveError) {
+        showAuthError("");
+    }
     setCredentialsInvalid(false, false);
     setGuardInvalid(false);
     if (chosen === "qr" && triggerQr && !state.qrActive && !state.qrStartInFlight) {
-        startQr(false);
+        startQr(false, { preserveError });
+    }
+    if (chosen === "credentials" && options.focusInput && !guardOpen) {
+        const userInput = $("steam-user-input");
+        const passInput = $("steam-pass-input");
+        if (userInput && !userInput.value.trim()) {
+            userInput.focus({ preventScroll: true });
+        } else if (passInput) {
+            passInput.focus({ preventScroll: true });
+        }
     }
     syncLoginKeyboardState();
 }
 
-function resetCredentialsUi() {
+function resetCredentialsUi(opts) {
+    const preserveError = Boolean(opts && opts.preserveError);
     state.authSeq += 1;
     state.credPollActive = false;
     state.credStartInFlight = false;
     state.guardCodeInFlight = false;
     state.authConnecting = false;
+    state.guardTypes = [];
+    state.guardHint = "";
+    state.guardMode = "push";
     clearTimeout(state.credTimer);
+    abortCredPoll();
+    hideFinalizeRetryPanel();
     setAuthConnecting(false);
+    resetPasswordToggle();
+    const tabs = $("auth-mode-tabs");
+    const hasPwd = Boolean(state.session && state.session.password_auth);
+    if (tabs) {
+        tabs.hidden = !hasPwd;
+    }
     const credForm = $("credentials-form");
     const guardPanel = $("guard-panel");
     const guardInput = $("steam-guard-input");
     const guardBtn = $("guard-verify-btn");
+    const guardResetBtn = $("guard-reset-btn");
+    const guardModeToggle = $("guard-mode-toggle");
+    const guardPollRetry = $("guard-poll-retry-btn");
     const loginBtn = $("cred-login-btn");
     if (credForm) {
         credForm.hidden = false;
@@ -5597,24 +8492,148 @@ function resetCredentialsUi() {
     setGuardStatus("", { visible: false });
     if (guardBtn) {
         guardBtn.disabled = false;
+        guardBtn.hidden = false;
         guardBtn.textContent = "Verify";
+    }
+    if (guardResetBtn) {
+        guardResetBtn.disabled = false;
+        guardResetBtn.textContent = "Back";
+    }
+    if (guardModeToggle) {
+        guardModeToggle.hidden = true;
+        guardModeToggle.disabled = false;
+    }
+    if (guardPollRetry) {
+        guardPollRetry.hidden = true;
+        guardPollRetry.disabled = false;
     }
     if (loginBtn) {
         loginBtn.disabled = false;
         loginBtn.textContent = "Sign in";
     }
+    syncAuthErrorSlot();
+    if (!preserveError) {
+        showAuthError("");
+    }
+}
+
+function applyGuardMode(mode) {
+    const types = Array.isArray(state.guardTypes) ? state.guardTypes : [];
+    const allowsPush = types.includes("device_confirm") || types.includes("email_confirm");
+    const allowsCode = types.includes("device_code") || types.includes("email_code") || types.length === 0;
+    const nextMode = mode === "push" && allowsPush ? "push" : "code";
+    state.guardMode = nextMode;
+    const codeField = $("guard-code-field");
+    const verifyBtn = $("guard-verify-btn");
+    const resetBtn = $("guard-reset-btn");
+    const pollRetryBtn = $("guard-poll-retry-btn");
+    const modeToggle = $("guard-mode-toggle");
+    const promptNode = $("guard-prompt");
+    const guardInput = $("steam-guard-input");
+    const userLabel = state.guardUser ? sanitizeText(state.guardUser) : "";
     showAuthError("");
+    setGuardInvalid(false);
+    syncAuthErrorSlot("auth-error-slot-guard");
+    if (nextMode === "push") {
+        if (codeField) codeField.hidden = true;
+        if (verifyBtn) {
+            verifyBtn.hidden = true;
+            verifyBtn.disabled = false;
+            verifyBtn.textContent = "Verify";
+        }
+        if (pollRetryBtn) {
+            pollRetryBtn.hidden = true;
+            pollRetryBtn.disabled = false;
+        }
+        if (resetBtn) {
+            resetBtn.disabled = false;
+            resetBtn.textContent = "Back to sign in";
+        }
+        if (promptNode) {
+            if (types.includes("device_confirm")) {
+                promptNode.textContent = userLabel
+                    ? ("Approve sign-in for " + userLabel + " using the Steam Mobile app.")
+                    : "Approve this sign-in using the Steam Mobile app.";
+            } else {
+                promptNode.textContent = userLabel
+                    ? ("Approve sign-in for " + userLabel + " using the confirmation link in your email.")
+                    : "Open the confirmation link in your email.";
+            }
+        }
+        if (modeToggle) {
+            modeToggle.hidden = !allowsCode;
+            modeToggle.disabled = false;
+            modeToggle.textContent = "Use code instead";
+        }
+        abortCredPoll();
+        clearTimeout(state.credTimer);
+        state.authSeq += 1;
+        state.credPollActive = true;
+        state.credRetries = 0;
+        setGuardStatus("Waiting for approval", { animated: true, visible: true });
+        scheduleCredPoll(state.credInterval);
+    } else {
+        state.credPollActive = false;
+        clearTimeout(state.credTimer);
+        abortCredPoll();
+        state.authSeq += 1;
+        if (codeField) codeField.hidden = false;
+        if (verifyBtn) {
+            verifyBtn.hidden = false;
+            verifyBtn.disabled = false;
+            verifyBtn.textContent = "Verify";
+        }
+        if (pollRetryBtn) {
+            pollRetryBtn.hidden = true;
+            pollRetryBtn.disabled = false;
+        }
+        if (resetBtn) {
+            resetBtn.disabled = false;
+            resetBtn.textContent = "Back";
+        }
+        setGuardStatus("", { visible: false });
+        if (promptNode) {
+            if (types.includes("email_code")) {
+                if (state.guardHint) {
+                    promptNode.textContent = userLabel
+                        ? ("Enter the code sent to " + state.guardHint + " for " + userLabel + ".")
+                        : ("Enter the code sent to " + state.guardHint + ".");
+                } else {
+                    promptNode.textContent = userLabel
+                        ? ("Enter the email code for " + userLabel + ".")
+                        : "Enter the code sent to your email.";
+                }
+            } else {
+                promptNode.textContent = userLabel
+                    ? ("Enter the code from Steam Mobile for " + userLabel + ".")
+                    : "Enter the code from Steam Mobile.";
+            }
+        }
+        if (modeToggle) {
+            modeToggle.hidden = !allowsPush;
+            modeToggle.disabled = false;
+            modeToggle.textContent = "Wait for approval";
+        }
+        if (guardInput) {
+            guardInput.disabled = false;
+            guardInput.focus({ preventScroll: true });
+        }
+    }
+    syncLoginKeyboardState();
 }
 
 function renderGuardChallenge(res) {
-    const types = Array.isArray(res.guard_types) ? res.guard_types : [];
-    const hint = res.hint ? String(res.hint) : "";
+    state.guardTypes = Array.isArray(res.guard_types) ? res.guard_types.slice() : [];
+    state.guardHint = res.hint ? String(res.hint) : "";
+    state.credInterval = nextPollDelaySec(res.interval, false);
+    const tabs = $("auth-mode-tabs");
     const credForm = $("credentials-form");
     const guardPanel = $("guard-panel");
-    const codeField = $("guard-code-field");
-    const verifyBtn = $("guard-verify-btn");
-    const promptNode = $("guard-prompt");
     const guardInput = $("steam-guard-input");
+    hideFinalizeRetryPanel();
+    if (tabs) {
+        tabs.hidden = true;
+    }
     if (credForm) {
         credForm.hidden = true;
     }
@@ -5622,53 +8641,11 @@ function renderGuardChallenge(res) {
         guardPanel.hidden = false;
     }
     if (guardInput) {
+        guardInput.value = "";
         guardInput.disabled = false;
     }
-    if (verifyBtn) {
-        verifyBtn.disabled = false;
-        verifyBtn.textContent = "Verify";
-    }
-    setGuardInvalid(false);
-
-    const allowsPush = types.includes("device_confirm") || types.includes("email_confirm");
-    const needsCode = !allowsPush && (types.includes("email_code") || types.includes("device_code") || types.length === 0);
-    if (codeField) {
-        codeField.hidden = !needsCode;
-    }
-    if (verifyBtn) {
-        verifyBtn.hidden = !needsCode;
-    }
-
-    let text = "Approve this sign-in using the Steam Mobile app.";
-    if (types.includes("device_confirm")) {
-        text = "Approve this sign-in using the Steam Mobile app.";
-    } else if (types.includes("email_confirm")) {
-        text = "Open the confirmation link in your email.";
-    } else if (types.includes("email_code")) {
-        text = hint
-            ? `Enter the code sent to ${hint}.`
-            : "Enter the code sent to your email.";
-    } else if (needsCode) {
-        text = "Enter the code from Steam Mobile.";
-    }
-    if (promptNode) {
-        promptNode.textContent = text;
-    }
-
-    if (allowsPush) {
-        setGuardStatus("Waiting for approval", { animated: true, visible: true });
-        state.credPollActive = true;
-        state.credRetries = 0;
-        state.credInterval = nextPollDelaySec(res.interval, false);
-        scheduleCredPoll(state.credInterval);
-    } else {
-        setGuardStatus("", { visible: false });
-        state.credPollActive = false;
-        clearTimeout(state.credTimer);
-    }
-    if (needsCode && guardInput) {
-        guardInput.focus();
-    }
+    const allowsPush = state.guardTypes.includes("device_confirm") || state.guardTypes.includes("email_confirm");
+    applyGuardMode(allowsPush ? "push" : "code");
 }
 
 function scheduleCredPoll(seconds) {
@@ -5677,16 +8654,23 @@ function scheduleCredPoll(seconds) {
 }
 
 async function pollCredentials() {
-    if (!state.credPollActive || state.credPollInFlight) {
+    if (!state.credPollActive) {
         return;
     }
     const seq = state.authSeq;
-    state.credPollInFlight = true;
+    if (state.credPollSeq === seq) {
+        return;
+    }
+    abortCredPoll();
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    state.credAbort = controller;
+    state.credPollSeq = seq;
     try {
-        const res = await api("/api/auth/credentials/poll", "POST", { defer_login: true }, 30000);
+        const res = await api("/api/auth/credentials/poll", "POST", { defer_login: true }, 30000, controller ? controller.signal : null);
         if (seq !== state.authSeq) {
             return;
         }
+        showAuthError("");
         if (res.status === "steam_approved" || res.status === "approved" || res.logged_in === true) {
             await finalizeApprovedLogin(res, seq);
             return;
@@ -5694,6 +8678,7 @@ async function pollCredentials() {
         if (String(res.status || "").toLowerCase() === "expired") {
             resetCredentialsUi();
             showAuthError("Session expired. Sign in again.");
+            focusCredentialsRecoveryField();
             return;
         }
         if (res.had_remote_interaction === true) {
@@ -5703,28 +8688,43 @@ async function pollCredentials() {
         state.credRetries = 0;
         scheduleCredPoll(state.credInterval);
     } catch (error) {
-        if (seq !== state.authSeq) {
+        if ((error && error.aborted) || seq !== state.authSeq) {
+            return;
+        }
+        const msg = String((error && error.message) || "");
+        if ((error && error.status === 400) || /(expired|no active|invalid.*session)/i.test(msg)) {
+            resetCredentialsUi();
+            showAuthError("Session expired. Sign in again.");
+            focusCredentialsRecoveryField();
             return;
         }
         state.credRetries += 1;
-        showAuthError(error.message);
-        if (error.status === 400 || state.credRetries > 3) {
+        showAuthError(error);
+        if (state.credRetries > 3) {
             state.credPollActive = false;
-            const guardBtn = $("guard-verify-btn");
-            const guardInput = $("steam-guard-input");
-            if (guardBtn && !state.authConnecting) {
-                guardBtn.disabled = false;
-                guardBtn.textContent = "Verify";
-            }
-            if (guardInput && !state.authConnecting) {
-                guardInput.disabled = false;
-            }
             setGuardStatus("", { visible: false });
+            const pollRetryBtn = $("guard-poll-retry-btn");
+            if (pollRetryBtn && !state.authConnecting) {
+                pollRetryBtn.hidden = false;
+                pollRetryBtn.disabled = false;
+            }
+            const modeToggle = $("guard-mode-toggle");
+            const types = Array.isArray(state.guardTypes) ? state.guardTypes : [];
+            const allowsCode = types.includes("device_code") || types.includes("email_code") || types.length === 0;
+            if (modeToggle && !state.authConnecting) {
+                modeToggle.hidden = !allowsCode;
+                modeToggle.disabled = false;
+            }
             return;
         }
         scheduleCredPoll(Math.max(3, state.credInterval * state.credRetries));
     } finally {
-        state.credPollInFlight = false;
+        if (state.credAbort === controller) {
+            state.credAbort = null;
+        }
+        if (state.credPollSeq === seq) {
+            state.credPollSeq = 0;
+        }
     }
 }
 
@@ -5738,13 +8738,17 @@ async function submitCredentialsLogin(event) {
     const credForm = $("credentials-form");
     const userInput = $("steam-user-input");
     const passInput = $("steam-pass-input");
+    const passToggle = $("steam-pass-toggle");
     const btn = $("cred-login-btn");
     const credTab = $("auth-tab-credentials");
     const qrTab = $("auth-tab-qr");
     const username = userInput ? userInput.value.trim() : "";
     const password = passInput ? passInput.value : "";
     if (!username || !password) {
-        showAuthError("Enter username and password.");
+        const missingMsg = !username && !password
+            ? "Enter your Steam username and password."
+            : (!username ? "Enter your Steam username." : "Enter your password.");
+        showAuthError(missingMsg);
         setCredentialsInvalid(!username, !password);
         if (!username && userInput) {
             userInput.focus();
@@ -5753,18 +8757,22 @@ async function submitCredentialsLogin(event) {
         }
         return;
     }
+    state.guardUser = username;
+    resetPasswordToggle();
     showAuthError("");
     setCredentialsInvalid(false, false);
+    abortCredPoll();
     const seq = ++state.authSeq;
     state.credStartInFlight = true;
+    let shouldRefocus = false;
     if (credForm) {
         credForm.setAttribute("aria-busy", "true");
     }
-    for (const el of [credTab, qrTab, userInput, passInput, btn]) {
+    for (const el of [credTab, qrTab, userInput, passInput, passToggle, btn]) {
         if (el) el.disabled = true;
     }
     if (btn) {
-        btn.textContent = "Signing in…";
+        btn.textContent = "Signing in...";
     }
     try {
         const res = await api("/api/auth/credentials/start", "POST", { username, password, defer_login: true }, 45000);
@@ -5780,22 +8788,26 @@ async function submitCredentialsLogin(event) {
         }
         renderGuardChallenge(res);
     } catch (error) {
-        if (seq !== state.authSeq) {
+        if ((error && error.aborted) || seq !== state.authSeq) {
             return;
         }
-        showAuthError(error.message);
+        showAuthError(error);
         setCredentialsInvalid(true, true);
+        shouldRefocus = true;
     } finally {
         state.credStartInFlight = false;
         if (credForm) {
             credForm.removeAttribute("aria-busy");
         }
         if (!state.authConnecting) {
-            for (const el of [credTab, qrTab, userInput, passInput, btn]) {
+            for (const el of [credTab, qrTab, userInput, passInput, passToggle, btn]) {
                 if (el) el.disabled = false;
             }
             if (btn) {
                 btn.textContent = "Sign in";
+            }
+            if (shouldRefocus) {
+                focusCredentialsRecoveryField();
             }
         }
     }
@@ -5805,26 +8817,31 @@ async function submitGuardCode(event) {
     if (event) {
         event.preventDefault();
     }
-    if (state.guardCodeInFlight || state.authConnecting || state.credPollActive) {
+    if (state.guardCodeInFlight || state.authConnecting || state.guardMode !== "code") {
         return;
     }
     const guardForm = $("guard-panel");
     const input = $("steam-guard-input");
     const btn = $("guard-verify-btn");
-    const code = input ? input.value.trim().toUpperCase() : "";
-    if (input && code) {
+    const modeToggle = $("guard-mode-toggle");
+    const code = input ? input.value.replace(/\s+/g, "").toUpperCase() : "";
+    if (input) {
         input.value = code;
     }
     if (!code) {
-        showAuthError("Enter the code.");
+        showAuthError("Enter your Steam Guard code.");
         setGuardInvalid(true);
         if (input) input.focus();
         return;
     }
     showAuthError("");
     setGuardInvalid(false);
+    abortCredPoll();
+    state.credPollActive = false;
+    clearTimeout(state.credTimer);
     const seq = ++state.authSeq;
     state.guardCodeInFlight = true;
+    let shouldRefocusGuard = false;
     if (guardForm) {
         guardForm.setAttribute("aria-busy", "true");
     }
@@ -5833,7 +8850,10 @@ async function submitGuardCode(event) {
     }
     if (btn) {
         btn.disabled = true;
-        btn.textContent = "Verifying…";
+        btn.textContent = "Verifying...";
+    }
+    if (modeToggle) {
+        modeToggle.disabled = true;
     }
     try {
         const res = await api("/api/auth/credentials/code", "POST", { code, defer_login: true }, 45000);
@@ -5849,11 +8869,20 @@ async function submitGuardCode(event) {
         state.credRetries = 0;
         scheduleCredPoll(1);
     } catch (error) {
-        if (seq !== state.authSeq) {
+        if ((error && error.aborted) || seq !== state.authSeq) {
             return;
         }
-        showAuthError(error.message);
+        const msg = String((error && error.message) || "");
+        const isExpired = Boolean((error && error.resultCode === 27) || /(expired|no active|invalid.*session|not.*active)/i.test(msg));
+        if (isExpired) {
+            resetCredentialsUi();
+            showAuthError("Session expired. Sign in again.");
+            focusCredentialsRecoveryField();
+            return;
+        }
+        showAuthError(error);
         setGuardInvalid(true);
+        shouldRefocusGuard = true;
     } finally {
         state.guardCodeInFlight = false;
         if (guardForm) {
@@ -5867,21 +8896,35 @@ async function submitGuardCode(event) {
             if (input) {
                 input.disabled = false;
             }
+            if (modeToggle) {
+                modeToggle.disabled = false;
+            }
+            if (shouldRefocusGuard && input && !input.hidden) {
+                input.focus({ preventScroll: true });
+                if (typeof input.select === "function") input.select();
+            }
         }
     }
 }
 
 async function pollQr() {
-    if (!state.qrActive || state.qrPollInFlight) {
+    if (!state.qrActive) {
         return;
     }
     const seq = state.authSeq;
-    state.qrPollInFlight = true;
+    if (state.qrPollSeq === seq) {
+        return;
+    }
+    abortQrPoll();
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    state.qrAbort = controller;
+    state.qrPollSeq = seq;
     try {
-        const response = await api("/api/auth/qr/poll", "POST", { defer_login: true }, 120000);
+        const response = await api("/api/auth/qr/poll", "POST", { defer_login: true }, 120000, controller ? controller.signal : null);
         if (seq !== state.authSeq) {
             return;
         }
+        showAuthError("");
         if (response.status === "steam_approved" || response.status === "approved" || response.logged_in === true) {
             await finalizeApprovedLogin(response, seq);
             return;
@@ -5890,6 +8933,11 @@ async function pollQr() {
         if (qrState === "expired" || qrState === "refused") {
             state.qrActive = false;
             clearTimeout(state.qrTimer);
+            const box = $("qr-svg-box");
+            if (box) {
+                box.replaceChildren(make("div", "qr-placeholder", qrState === "refused" ? "Sign-in declined" : "QR expired"));
+            }
+            setQrHint(qrState === "refused" ? "Sign-in declined, refreshing" : "QR expired, refreshing", { animated: true });
             state.qrTimer = setTimeout(() => {
                 if (seq === state.authSeq) {
                     startQr(false);
@@ -5913,20 +8961,29 @@ async function pollQr() {
         state.qrRetries = 0;
         scheduleQrPoll(state.qrInterval);
     } catch (error) {
-        if (seq !== state.authSeq) {
+        if ((error && error.aborted) || seq !== state.authSeq) {
             return;
         }
         state.qrRetries += 1;
         if (state.qrRetries > 3) {
             state.qrActive = false;
-            showAuthError(error.message);
+            const box = $("qr-svg-box");
+            if (box) {
+                box.replaceChildren(make("div", "qr-placeholder", "QR unavailable"));
+            }
+            showAuthError(error);
             setQrHint("QR unavailable");
             return;
         }
-        showAuthError(error.message);
+        showAuthError(error);
         scheduleQrPoll(state.qrInterval * state.qrRetries);
     } finally {
-        state.qrPollInFlight = false;
+        if (state.qrAbort === controller) {
+            state.qrAbort = null;
+        }
+        if (state.qrPollSeq === seq) {
+            state.qrPollSeq = 0;
+        }
     }
 }
 
@@ -5939,20 +8996,24 @@ async function logout() {
     disarmInlineConfirm(logoutBtn);
     if (logoutBtn) {
         logoutBtn.disabled = true;
-        logoutBtn.textContent = "Logging out…";
+        logoutBtn.textContent = "Logging out...";
     }
     state.authSeq += 1;
     state.qrActive = false;
-    state.qrPollInFlight = false;
     state.qrStartInFlight = false;
     state.credPollActive = false;
-    state.credPollInFlight = false;
+    state.pendingFinalize = false;
+    state.pendingFinalizeFrom = "";
     clearTimeout(state.qrTimer);
     clearTimeout(state.credTimer);
+    abortQrPoll();
+    abortCredPoll();
+    closeUtilitiesPicker();
     const passInput = $("steam-pass-input");
     if (passInput) {
         passInput.value = "";
     }
+    resetPasswordToggle();
     resetCredentialsUi();
     try {
         await api("/api/logout", "POST", {});
@@ -5960,11 +9021,53 @@ async function logout() {
         saveSteamToken("");
         saveBrainKey("");
         saveDeviceState(null);
+        const keyInput = $("key-input");
+        if (keyInput) {
+            keyInput.value = "";
+            keyInput.removeAttribute("aria-invalid");
+        }
+        state.keyError = "";
+        state.keyNotice = "";
         state.keyEditorOpen = false;
         state.keyPromptDismissed = false;
+        setFeedback("key-feedback", "", "");
         state.parentSaveError = "";
+        state.parentConfirmedConfig = null;
+        state.parentCalRenderSig = "";
+        state.parentEventsError = "";
+        state.parentEventsLockedMemo = null;
+        state.cmConfig = null;
+        state.cmConfirmedConfig = null;
+        state.pendingCmMode = null;
+        state.mateQuery = "";
+        state.utilitiesFolio = "ledger";
+        state.utilVetRefreshing = false;
+        state.utilRefreshSeq += 1;
+        clearTimeout(state.utilRefreshFlashTimer);
+        state.utilRefreshFlashTimer = null;
+        state.dailiesUiError = "";
+        state.dailiesStarting = false;
+        state.dailiesStopping = false;
+        state.dailiesRunTotal = 0;
+        state.dailiesReconnecting = false;
+        setBanner("util-account-feedback", "", "");
+        setBanner("util-dailies-error", "", "");
+        const utilRefreshBtn = $("util-account-refresh-btn");
+        if (utilRefreshBtn) {
+            delete utilRefreshBtn.dataset.refreshedTitle;
+            utilRefreshBtn.title = "";
+            utilRefreshBtn.textContent = "Refresh";
+            utilRefreshBtn.classList.remove("is-loading");
+            utilRefreshBtn.removeAttribute("aria-busy");
+        }
+        state.lastTrainee = null;
+        state.lastRaceSummarySig = "";
+        state.lastCharaSubSig = "";
+        state.lastAccountStripSig = "";
         state.lastFreshRefreshAt = 0;
         state.retryNotBeforeAt = 0;
+        syncRetryCooldownTimer();
+        syncReconnectTimer();
         state.userPickedScenario = false;
         state.authTab = "";
         applySession({ logged_in: false, password_auth: state.session?.password_auth });
@@ -5977,13 +9080,13 @@ async function logout() {
         if (state.session && state.session.logged_in) {
             setStatus(`Logout failed: ${error.message}`, "error", "logout_error");
         } else {
-            showAuthError(error.message);
+            showAuthError(error);
         }
     } finally {
         state.loggingOut = false;
         if (logoutBtn) {
             logoutBtn.disabled = false;
-            logoutBtn.textContent = "Log out";
+            setInlineConfirmLabels(logoutBtn, "Log out", "Confirm?", "", "Confirm log out");
         }
     }
 }
@@ -6000,13 +9103,19 @@ async function saveKey() {
         return;
     }
     state.savingKey = true;
-    if (input) input.disabled = true;
+    state.keyError = "";
+    state.keyNotice = "";
+    let failed = false;
+    if (input) {
+        input.disabled = true;
+        input.removeAttribute("aria-invalid");
+    }
     if (saveBtn) {
         saveBtn.disabled = true;
-        saveBtn.textContent = "Saving…";
+        saveBtn.textContent = "Saving...";
     }
     if (recheckBtn) recheckBtn.disabled = true;
-    setFeedback("key-feedback", "Saving…", "");
+    setFeedback("key-feedback", "Saving...", "");
     try {
         await api("/api/config/brain", "POST", { api_key: key });
         bumpSessionEpoch();
@@ -6014,18 +9123,32 @@ async function saveKey() {
         if (input) {
             input.value = "";
             input.type = "password";
+            input.removeAttribute("aria-invalid");
         }
-        setFeedback("key-feedback", "Saved.", "ok");
-        state.keyEditorOpen = false;
-        state.keyPromptDismissed = true;
+        state.keyError = "";
+        state.keyNotice = "";
+        state.savingKey = false;
+        if (input) input.disabled = false;
+        if (saveBtn) saveBtn.textContent = "Save";
+        closeKeyPopover(true);
         await refreshSession();
     } catch (error) {
-        setFeedback("key-feedback", error.message, "err");
+        failed = true;
+        state.keyError = formatKeyError(error);
+        state.keyNotice = "";
+        if (input) {
+            input.setAttribute("aria-invalid", "true");
+        }
     } finally {
         state.savingKey = false;
         if (input) input.disabled = false;
         if (saveBtn) saveBtn.textContent = "Save";
         renderKeyStatus(state.session);
+        updateCareerStatusLine(state.session);
+        updateCareerControls();
+        if (failed && input) {
+            input.focus({ preventScroll: true });
+        }
     }
 }
 
@@ -6034,52 +9157,136 @@ async function recheckKeyStatus() {
         return;
     }
     const recheckBtn = $("key-recheck-btn");
+    let invalidAuth = false;
     state.recheckingKey = true;
+    state.keyError = "";
+    state.keyNotice = "";
     if (recheckBtn) {
         recheckBtn.disabled = true;
-        recheckBtn.textContent = "Checking…";
+        recheckBtn.textContent = "Checking...";
     }
-    setFeedback("key-feedback", "Checking connection…", "");
+    setFeedback("key-feedback", "Checking connection...", "");
     try {
-        await refreshSession(true);
+        const savedKey = readBrainKey();
+        if (savedKey) {
+            await api("/api/config/brain", "POST", { api_key: savedKey });
+            bumpSessionEpoch();
+            await refreshSession(false);
+        } else {
+            await refreshSession(false);
+        }
+        const brain = (state.session && state.session.brain) || {};
+        if (brain.online) {
+            state.keyError = "";
+            state.keyNotice = "";
+            if (state.keyEditorOpen) {
+                state.recheckingKey = false;
+                if (recheckBtn) recheckBtn.textContent = "Recheck";
+                closeKeyPopover(true);
+                return;
+            }
+        } else {
+            state.keyError = "Still unreachable.";
+        }
     } catch (error) {
-        setFeedback("key-feedback", (error && error.message) || "Unreachable.", "err");
+        if (isBrainAuthError(error)) {
+            invalidAuth = true;
+            saveBrainKey("");
+            state.keyError = "Invalid or revoked API key.";
+            const inp = $("key-input");
+            if (inp) inp.setAttribute("aria-invalid", "true");
+        } else {
+            state.keyError = formatKeyError(error) || "Still unreachable.";
+        }
     } finally {
         state.recheckingKey = false;
         if (recheckBtn) recheckBtn.textContent = "Recheck";
         renderKeyStatus(state.session);
+        updateCareerStatusLine(state.session);
+        updateCareerControls();
+        syncReconnectTimer();
+        const editor = $("keybar-editor") || $("key-popover");
+        if (editor && !editor.hidden) {
+            if (invalidAuth) {
+                const inp = $("key-input");
+                if (inp && !inp.disabled) {
+                    inp.focus({ preventScroll: true });
+                    if (typeof inp.select === "function") inp.select();
+                }
+            } else if (recheckBtn && !recheckBtn.hidden && !recheckBtn.disabled) {
+                recheckBtn.focus({ preventScroll: true });
+            }
+        }
     }
 }
 
-async function refreshCareer() {
-    if (!state.session?.logged_in) {
+function formatHhMm(dateObj) {
+    const d = dateObj || new Date();
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    return `${hh}:${mm}`;
+}
+
+async function refreshCareer(opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const fallbackError = options.fallbackError || STATUS_REFRESH_FAILED;
+    const silentCareerStatus = Boolean(options.silentCareerStatus);
+    const manual = Boolean(options.manual);
+    if (!state.session || !state.session.logged_in) {
         return { ok: false, skipped: "logged_out" };
     }
     if (state.careerRefreshing || state.careerStarting || state.careerStopping || state.dailiesPending) {
         return { ok: false, skipped: "busy" };
     }
-    if (state.session.runner?.running || state.session.dailies?.running) {
+    if ((state.session.runner && state.session.runner.running) || (state.session.dailies && state.session.dailies.running)) {
         return { ok: false, skipped: "running" };
     }
+    const prevCareer = activeCareerInfo(state.session);
+    const prevKey = `${prevCareer ? prevCareer.single_mode_chara_id : ""}|${prevCareer ? prevCareer.turn : 0}|${state.session.runner ? state.session.runner.turn : 0}`;
     state.careerRefreshing = true;
+    clearTimeout(state.careerRefreshFlashTimer);
+    state.careerRefreshFlashTimer = null;
+    state.careerRefreshFlashText = "";
     updateCareerControls();
     try {
         const session = await refreshSession(true);
-        if (!session?.logged_in) {
+        if (!session || !session.logged_in) {
             return { ok: false, skipped: "logged_out" };
         }
-        if (session.runner?.running || session.dailies?.running) {
+        if ((session.runner && session.runner.running) || (session.dailies && session.dailies.running)) {
             return { ok: false, skipped: "running" };
         }
         if (session.account_refreshed === false) {
-            const errMsg = session.refresh_error ? String(session.refresh_error) : STATUS_REFRESH_FAILED;
-            setStatus(errMsg, "error", "refresh_error");
+            const retrySec = Number(session.retry_after_seconds || 0);
+            const errMsg = retrySec > 0
+                ? `Try again in ${Math.ceil(retrySec)}s.`
+                : (session.refresh_error ? formatUmaError(String(session.refresh_error)) : fallbackError);
+            if (!silentCareerStatus && !state.disconnected) {
+                setStatus(errMsg, "error", "refresh_error");
+            }
             return { ok: false, error: errMsg };
+        }
+        if (manual) {
+            const nextCareer = activeCareerInfo(session);
+            const nextKey = `${nextCareer ? nextCareer.single_mode_chara_id : ""}|${nextCareer ? nextCareer.turn : 0}|${session.runner ? session.runner.turn : 0}`;
+            const refreshBtn = $("refresh-career-btn");
+            if (refreshBtn) {
+                refreshBtn.dataset.refreshedTitle = `Refreshed ${formatHhMm()}`;
+            }
+            state.careerRefreshFlashText = nextKey !== prevKey ? "Updated" : "Up to date";
+            clearTimeout(state.careerRefreshFlashTimer);
+            state.careerRefreshFlashTimer = setTimeout(() => {
+                state.careerRefreshFlashTimer = null;
+                state.careerRefreshFlashText = "";
+                updateCareerControls();
+            }, 1800);
         }
         return { ok: true };
     } catch (error) {
-        const errMsg = (error && error.message) || STATUS_REFRESH_FAILED;
-        setStatus(STATUS_REFRESH_FAILED, "error", "refresh_error");
+        const errMsg = (error && error.message) ? formatUmaError(error.message) : fallbackError;
+        if (!silentCareerStatus && !state.disconnected) {
+            setStatus(errMsg, "error", "refresh_error");
+        }
         return { ok: false, error: errMsg };
     } finally {
         state.careerRefreshing = false;
@@ -6088,34 +9295,56 @@ async function refreshCareer() {
 }
 
 async function startCareer() {
-    if (state.careerStarting || state.careerStopping || state.careerRefreshing || state.dailiesPending || state.dailies?.running ||
-        state.session?.runner?.running || !activeCareerMatchesSelection(state.session)) {
+    if (typeof flushParentExtraInput === "function") {
+        flushParentExtraInput();
+    }
+
+    if (typeof closeUtilitiesPicker === "function") {
+        closeUtilitiesPicker();
+    }
+    if (state.careerStarting || state.careerStopping || state.careerRefreshing || state.dailiesPending ||
+        (state.dailies && state.dailies.running) ||
+        (state.session && state.session.runner && state.session.runner.running) ||
+        !activeCareerMatchesSelection(state.session) ||
+        isSelectedModeBrainUnavailable(state.session) ||
+        state.delayInvalid) {
         return;
     }
     state.careerStarting = true;
-    updateCareerControls();
-    if (window.SweepyArt && typeof window.SweepyArt.triggerFlare === "function") {
-        window.SweepyArt.triggerFlare(0.24, 0.34);
+    const errBanner = $("hud-error-banner");
+    if (errBanner && errBanner.style.display !== "none" && errBanner.textContent.trim()) {
+        errBanner.dataset.retrying = "1";
     }
+    updateCareerControls();
+    renderGrimoireNav(state.session);
+    renderParentPanel(state.session);
+    renderCmPanel(state.session);
     try {
         if (state.settingWrites.size) await Promise.all(state.settingWrites.values());
-        if (!state.session?.logged_in || state.session.runner?.running || state.dailies?.running ||
-            !activeCareerMatchesSelection(state.session) || isCmSupportBlocked(state.session)) return;
+        if (!state.session || !state.session.logged_in ||
+            (state.session.runner && state.session.runner.running) ||
+            (state.dailies && state.dailies.running) ||
+            !activeCareerMatchesSelection(state.session) ||
+            isSelectedModeBrainUnavailable(state.session) ||
+            isCmSupportBlocked(state.session) ||
+            state.delayInvalid) return;
         const payload = {
             scenario_id: Number(state.selectedScenario),
             mode: String(state.selectedMode),
             burn_clocks: Boolean(state.session.burn_clocks),
         };
         if (state.session.cm_enabled && state.selectedMode === "ace_factory") {
-            payload.cm_config = getCmConfig(state.session);
+            const cmCfg = normalizeCmConfigClient(getCmConfig(state.session), state.session, true);
+            payload.cm_mode = true;
+            payload.cm_config = cmCfg;
         }
         if (state.session.parent_enabled && state.selectedMode === "parent_farmer") {
             payload.parent_config = getParentConfig(state.session);
         }
         const response = await api("/api/career/run", "POST", payload);
-        if (!state.session?.logged_in) return;
+        if (!state.session || !state.session.logged_in) return;
         bumpSessionEpoch();
-        applySession({ ...state.session, account: response.account || state.session.account, runner: response.runner });
+        applySession({ ...state.session, account: response.account || state.session.account, runner: response.runner, account_refreshed: false });
         if (response.runner.running) {
             startRunnerPolling();
         } else {
@@ -6123,24 +9352,40 @@ async function startCareer() {
             await refreshCareer();
         }
     } catch (error) {
+        const failMsg = `Run failed: ${sanitizeText((error && error.message) || "Unable to start career.")}`;
         bumpSessionEpoch();
         await refreshSession(false).catch(() => markDisconnected());
-        setStatus(`Run failed: ${error.message}`, "error", "run_error");
+        const useErrBanner = activeCareerMatchesSelection(state.session);
+        if (useErrBanner) {
+            renderError(failMsg);
+        } else {
+            setStatus(failMsg, "error", "run_error");
+        }
+        if (window.innerWidth <= 960 && window.scrollY > 40) {
+            const errTarget = useErrBanner ? $("hud-error-banner") : $("exec-status-line");
+            if (errTarget) {
+                errTarget.scrollIntoView({ behavior: scrollBehaviorMode(), block: "nearest" });
+            }
+        }
     } finally {
         state.careerStarting = false;
+        if (errBanner) delete errBanner.dataset.retrying;
         updateCareerControls();
+        renderGrimoireNav(state.session);
+        renderParentPanel(state.session);
+        renderCmPanel(state.session);
     }
 }
 
 async function stopCareer() {
-    if (!state.session?.runner?.running || state.careerStopping) return;
+    if (!state.session || !state.session.runner || !state.session.runner.running || state.careerStopping) return;
     state.careerStopping = true;
     updateCareerControls();
     try {
         const response = await api("/api/career/runner/stop", "POST", {});
-        if (!state.session?.logged_in) return;
+        if (!state.session || !state.session.logged_in) return;
         bumpSessionEpoch();
-        applySession({ ...state.session, account: response.account || state.session.account, runner: response.runner });
+        applySession({ ...state.session, account: response.account || state.session.account, runner: response.runner, account_refreshed: false });
         if (!response.runner.running) {
             state.careerStopping = false;
             await refreshCareer();
@@ -6151,6 +9396,29 @@ async function stopCareer() {
         state.careerStopping = false;
         updateCareerControls();
     }
+}
+
+function syncRunModifierChip() {
+    const chip = $("run-modifier-chip");
+    if (!chip) return;
+    const temptBtn = $("tempt-fate-btn");
+    const clockBtn = $("burn-clocks-btn");
+    const temptOn = Boolean(temptBtn && temptBtn.getAttribute("aria-checked") === "true");
+    const clockOn = Boolean(clockBtn && clockBtn.getAttribute("aria-checked") === "true");
+    if (!temptOn && !clockOn) {
+        chip.hidden = true;
+        if (chip.textContent !== "") chip.textContent = "";
+        chip.className = "meta-chip";
+        return;
+    }
+    const parts = [];
+    if (temptOn) parts.push("TEMPT FATE");
+    if (clockOn) parts.push("GM CLOCKS");
+    const nextText = parts.join(" · ");
+    const nextClass = `meta-chip ${temptOn ? "is-danger" : "is-brass"}`;
+    chip.hidden = false;
+    if (chip.textContent !== nextText) chip.textContent = nextText;
+    if (chip.className !== nextClass) chip.className = nextClass;
 }
 
 function paintDelay(delay, forceValues) {
@@ -6175,38 +9443,95 @@ function paintDelay(delay, forceValues) {
     }
 }
 
-function setTurnDelay() {
-    const delay = state.session?.turn_delay || {};
+function setTurnDelay(event) {
+    const delay = (state.session && state.session.turn_delay) || {};
     if (delay.disabled) return;
-    const min = $("turn-delay-min").valueAsNumber;
-    const max = $("turn-delay-max").valueAsNumber;
-    if (![min, max].every((value) => Number.isFinite(value) && value >= 0 && value <= 60)) {
+    const minEl = $("turn-delay-min");
+    const maxEl = $("turn-delay-max");
+    if (!minEl || !maxEl) return;
+    let min = minEl.valueAsNumber;
+    let max = maxEl.valueAsNumber;
+    const minBad = !Number.isFinite(min) || min < 0 || min > 60;
+    const maxBad = !Number.isFinite(max) || max < 0 || max > 60;
+    if (minBad || maxBad) {
+        if (minBad) minEl.setAttribute("aria-invalid", "true");
+        else minEl.removeAttribute("aria-invalid");
+        if (maxBad) maxEl.setAttribute("aria-invalid", "true");
+        else maxEl.removeAttribute("aria-invalid");
+        state.delayInvalid = true;
+        updateCareerControls();
         setStatus("Delay must be 0 to 60s.", "error", "delay_error");
         paintDelay(delay, true);
+        setTimeout(() => {
+            state.delayInvalid = false;
+            updateCareerControls();
+        }, 350);
         return;
+    }
+    minEl.removeAttribute("aria-invalid");
+    maxEl.removeAttribute("aria-invalid");
+    state.delayInvalid = false;
+    updateCareerControls();
+    if (event && event.target === maxEl && max < min) {
+        min = max;
+    } else if (max < min) {
+        max = min;
     }
     const st = $("exec-status-line");
     if (st && st.dataset.statusKind === "delay_error") {
         setStatus("", "", "");
     }
-    return saveTurnDelay({ min, max: Math.max(min, max), disabled: false });
+    paintDelay({ min, max, disabled: false }, true);
+    return saveTurnDelay({ min, max, disabled: false });
 }
 
 function paintTemptFate(on) {
-    $("tempt-fate-btn").dataset.enabled = String(on);
-    setToggle("tempt-fate-btn", on);
+    const btn = $("tempt-fate-btn");
+    if (btn) {
+        const nextOn = Boolean(on);
+        const wasOn = btn.getAttribute("aria-checked") === "true";
+        btn.dataset.enabled = String(nextOn);
+        if (nextOn || nextOn !== wasOn) {
+            disarmSwitchConfirm(btn);
+        }
+        setToggle("tempt-fate-btn", nextOn);
+    }
+    const minEl = $("turn-delay-min");
+    const maxEl = $("turn-delay-max");
+    if (minEl && maxEl) {
+        const isOff = Boolean(on);
+        minEl.disabled = isOff;
+        maxEl.disabled = isOff;
+        const ctrl = minEl.closest(".delay-ctrl");
+        if (ctrl) ctrl.classList.toggle("is-inactive", isOff);
+    }
+    syncRunModifierChip();
 }
 
 function paintBurnClocks(on) {
-    setToggle("burn-clocks-btn", on);
+    const btn = $("burn-clocks-btn");
+    if (btn) {
+        const nextOn = Boolean(on);
+        const wasOn = btn.getAttribute("aria-checked") === "true";
+        if (nextOn || nextOn !== wasOn) {
+            disarmSwitchConfirm(btn);
+        }
+        setToggle("burn-clocks-btn", nextOn);
+    }
+    syncRunModifierChip();
 }
 
-async function toggleTemptFate(event) {
+async function toggleTemptFate() {
     const button = $("tempt-fate-btn");
-    if (event && event.detail > 0 && typeof button.blur === "function") {
-        button.blur();
+    if (!button) return;
+    const currentlyOn = button.dataset.enabled === "true";
+    if (currentlyOn) {
+        disarmSwitchConfirm(button);
+        return saveTurnDelay({ disabled: false });
     }
-    return saveTurnDelay({ disabled: button.dataset.enabled !== "true" });
+    armSwitchConfirm(button, "Tempt fate", "140ms · Risky?", isCoarsePointer() ? 4000 : 3000, () => {
+        saveTurnDelay({ disabled: true });
+    });
 }
 
 async function saveTurnDelay(body) {
@@ -6219,28 +9544,25 @@ async function saveTurnDelay(body) {
         const delay = saved.turn_delay || saved;
         if (state.session) state.session.turn_delay = delay;
         paintTemptFate(Boolean(delay.disabled));
-        paintDelay(delay);
+        paintDelay(delay, true);
+        const st = $("exec-status-line");
+        if (st && st.dataset.statusKind === "delay_error") {
+            setStatus("", "", "");
+        }
     } catch (error) {
         if (seq === state.temptSeq) {
-            const delay = state.session?.turn_delay || {};
+            const delay = (state.session && state.session.turn_delay) || {};
             paintTemptFate(Boolean(delay.disabled));
-            paintDelay(delay);
-            setStatus(`Delay update failed: ${error.message}`, "error");
+            paintDelay(delay, true);
+            setStatus(`Delay update failed: ${error.message}`, "error", "delay_error");
         }
     } finally {
         if (seq === state.temptSeq) state.pendingTempt = null;
     }
 }
 
-async function toggleBurnClocks(event) {
-    if (!state.session) {
-        return;
-    }
-    const button = $("burn-clocks-btn");
-    if (button && event && event.detail > 0 && typeof button.blur === "function") {
-        button.blur();
-    }
-    const next = !state.session.burn_clocks;
+async function commitBurnClocks(next) {
+    if (!state.session) return;
     const seq = ++state.burnSeq;
     state.session.burn_clocks = next;
     state.pendingBurn = next;
@@ -6249,44 +9571,84 @@ async function toggleBurnClocks(event) {
         const response = await saveSetting("/api/career/runner/burn_clocks", { burn_clocks: next });
         if (seq === state.burnSeq) {
             state.pendingBurn = null;
-            state.session.burn_clocks = Boolean(response.burn_clocks);
-            paintBurnClocks(Boolean(response.burn_clocks));
+            const confirmed = Boolean(response.burn_clocks);
+            state.session.burn_clocks = confirmed;
+            paintBurnClocks(confirmed);
+            const st = $("exec-status-line");
+            if (confirmed && Number((state.session.account && state.session.account.clocks) || 0) === 0) {
+                setStatus("0 clocks remaining.", "", "clock_warn");
+            } else if (st && (st.dataset.statusKind === "clock_error" || st.dataset.statusKind === "clock_warn")) {
+                setStatus("", "", "");
+            }
         }
     } catch (error) {
         if (seq === state.burnSeq) {
             state.pendingBurn = null;
             state.session.burn_clocks = !next;
             paintBurnClocks(!next);
-            setStatus(`Clock setting failed: ${error.message}`, "error");
+            setStatus(`Clock setting failed: ${error.message}`, "error", "clock_error");
         }
     }
+}
+
+async function toggleBurnClocks() {
+    if (!state.session) {
+        return;
+    }
+    const button = $("burn-clocks-btn");
+    const currentlyOn = Boolean(state.session.burn_clocks);
+    if (currentlyOn) {
+        if (button) disarmSwitchConfirm(button);
+        return commitBurnClocks(false);
+    }
+    const clocksLeft = Number((state.session.account && state.session.account.clocks) || 0);
+    const needsConfirm = Boolean((state.session.runner && state.session.runner.running === true) || clocksLeft === 0);
+    if (needsConfirm && button) {
+        armSwitchConfirm(button, "GM race clocks", "Confirm clocks?", isCoarsePointer() ? 4000 : 3000, () => {
+            commitBurnClocks(true);
+        });
+        return;
+    }
+    return commitBurnClocks(true);
 }
 
 
 function applySession(session) {
     const oldCareer = activeCareerInfo(state.session);
     const newCareer = activeCareerInfo(session);
-    if (!session.logged_in || oldCareer?.single_mode_chara_id !== newCareer?.single_mode_chara_id) {
+    if (!session.logged_in || (oldCareer && oldCareer.single_mode_chara_id) !== (newCareer && newCareer.single_mode_chara_id)) {
         selectCareerPage("overview");
         state.parentAptOverride = null;
         state.parentAptOverrideCard = "";
         state.parentAutoNote = "";
         state.parentSaveError = "";
         state.parentEvRenderSig = "";
+        if (!session.logged_in) {
+            state.lastTrainee = null;
+        }
         closeParentTurnModal(false);
         closeParentSkillSuggest(false);
     }
     state.session = session;
     const retryAfterSec = Number(session.retry_after_seconds || 0);
     state.retryNotBeforeAt = retryAfterSec > 0 ? Date.now() + retryAfterSec * 1000 : 0;
+    syncRetryCooldownTimer();
     state.cmCatalog = session.cm_catalog || state.cmCatalog;
     state.parentCatalog = session.parent_catalog || state.parentCatalog;
     state.veterans = Array.isArray(session.veterans) ? session.veterans : [];
-    if (session.cm_config && state.pendingCmMode === null) {
+    if (session.cm_config) {
         state.cmConfig = session.cm_config;
+        state.cmConfirmedConfig = { ...defaultCmConfig(), ...session.cm_config };
     }
     if (session.parent_config && state.parentPendingSaves === 0) {
         state.parentConfig = session.parent_config;
+        state.parentConfirmedConfig = cloneParentConfig(session.parent_config);
+    }
+    if (session.account_summary && session.account_refreshed !== false) {
+        const utilRefreshBtn = $("util-account-refresh-btn");
+        if (utilRefreshBtn) {
+            utilRefreshBtn.dataset.refreshedTitle = `Refreshed ${formatHhMm()}`;
+        }
     }
     if (state.pendingTempt !== null && session.turn_delay) {
         session.turn_delay.disabled = state.pendingTempt;
@@ -6298,7 +9660,7 @@ function applySession(session) {
         state.dailiesConfig = session.dailies_config;
     }
     state.dailies = session.dailies || null;
-    if (!state.dailies?.running) stopDailiesPolling();
+    if (!state.dailies || !state.dailies.running) stopDailiesPolling();
     const keySeed = (session.brain || {}).api_key_seed || "";
     const keyRotated = Boolean((session.brain || {}).api_key_rotated);
     if (keySeed && (!readBrainKey() || keyRotated)) {
@@ -6372,6 +9734,8 @@ function applySession(session) {
         setAuthTab(defaultTab, false);
         renderAccountStrip(session);
     }
+    updateDocumentTitle();
+    syncReconnectTimer();
 }
 
 async function refreshSession(fresh) {
@@ -6383,7 +9747,7 @@ async function refreshSession(fresh) {
     }
     const seq = ++state.sessionReqSeq;
     const previous = state.session;
-    const dailiesRunning = Boolean(previous?.dailies?.running);
+    const dailiesRunning = Boolean(previous && previous.dailies && previous.dailies.running);
     const promise = (async () => {
         let session;
         try {
@@ -6397,7 +9761,7 @@ async function refreshSession(fresh) {
         if (epoch !== state.sessionEpoch || seq !== state.sessionReqSeq) {
             return state.session;
         }
-        if (previous !== state.session || dailiesRunning !== Boolean(state.dailies?.running)) {
+        if (previous !== state.session || dailiesRunning !== Boolean(state.dailies && state.dailies.running)) {
             return state.session;
         }
         applySession(session);
@@ -6418,62 +9782,90 @@ async function refreshSession(fresh) {
     }
 }
 
+async function pollRunnerOnce() {
+    if (state.runnerPollInFlight || state.careerStopping) {
+        return;
+    }
+    const runner = state.session && state.session.runner;
+    if (!state.session || !state.session.logged_in || !runner || runner.running !== true) {
+        return;
+    }
+    state.runnerPollInFlight = true;
+    try {
+        const response = await api("/api/career/runner");
+        markConnected();
+        if (state.careerStopping || !state.session || !state.session.logged_in || state.session.runner !== runner || !response.runner) return;
+        state.session.runner = response.runner;
+        state.session.account = response.account || state.session.account;
+        state.session.account_refreshed = false;
+        const aceMeta = response.ace_meta || (response.runner && response.runner.ace_meta);
+        if (aceMeta) {
+            state.session.ace_meta = aceMeta;
+        }
+        const activeScenario = activeScenarioId(state.session);
+        if (!response.runner.running || (activeScenario !== null && activeScenario !== state.selectedScenario)) {
+            bumpSessionEpoch();
+            applySession({ ...state.session, account_refreshed: false });
+            if (!response.runner.running) {
+                if (response.runner.status === "error") {
+                    await refreshSession(false).catch(() => markDisconnected());
+                } else {
+                    await refreshCareer();
+                }
+            }
+            return;
+        }
+        renderRunner(response.runner);
+        renderAccountStrip(state.session);
+        if (state.selectedMode === "parent_farmer" &&
+            (runner.turn !== response.runner.turn ||
+             (runner.race_history && runner.race_history.length) !== (response.runner.race_history && response.runner.race_history.length) ||
+             (runner.support_card_ids && runner.support_card_ids.length) !== (response.runner.support_card_ids && response.runner.support_card_ids.length))) {
+            renderParentPanel(state.session);
+        }
+    } catch (_e) {
+        markDisconnected();
+    } finally {
+        state.runnerPollInFlight = false;
+    }
+}
+
 function startRunnerPolling() {
     if (state.runnerTimer) {
         return;
     }
-    state.runnerTimer = setInterval(async () => {
-        if (state.runnerPollInFlight || state.careerStopping) {
-            return;
-        }
-        const runner = state.session && state.session.runner;
-        if (!state.session || !state.session.logged_in || !runner || runner.running !== true) {
-            return;
-        }
-        state.runnerPollInFlight = true;
-        try {
-            const response = await api("/api/career/runner");
-            markConnected();
-            if (state.careerStopping || !state.session?.logged_in || state.session.runner !== runner || !response.runner) return;
-            state.session.runner = response.runner;
-            state.session.account = response.account || state.session.account;
-            const activeScenario = activeScenarioId(state.session);
-            if (!response.runner.running || (activeScenario !== null && activeScenario !== state.selectedScenario)) {
-                bumpSessionEpoch();
-                applySession(state.session);
-                if (!response.runner.running) {
-                    if (response.runner.status === "error") {
-                        await refreshSession(false).catch(() => markDisconnected());
-                    } else {
-                        await refreshCareer();
-                    }
-                }
-                return;
-            }
-            renderRunner(response.runner);
-            renderAccountStrip(state.session);
-            if (state.selectedMode === "parent_farmer" &&
-                (runner.turn !== response.runner.turn ||
-                 runner.race_history?.length !== response.runner.race_history?.length ||
-                 runner.support_card_ids?.length !== response.runner.support_card_ids?.length)) {
-                renderParentPanel(state.session);
-            }
-        } catch (_e) {
-            markDisconnected();
-        } finally {
-            state.runnerPollInFlight = false;
-        }
-    }, 1200);
+    state.runnerTimer = setInterval(pollRunnerOnce, 1200);
 }
 
 function selectCareerPage(page) {
-    $("dashboard-book").dataset.pane = page;
+    const book = $("dashboard-book");
+    if (book) book.dataset.pane = page;
     for (const btn of document.querySelectorAll(".career-pages button")) {
-        btn.setAttribute("aria-pressed", String(btn.dataset.page === page));
+        const active = btn.dataset.page === page;
+        btn.setAttribute("role", "tab");
+        btn.setAttribute("aria-selected", String(active));
+        btn.removeAttribute("aria-pressed");
+        btn.tabIndex = active ? 0 : -1;
     }
 }
 
-function dismissSweepyPanel() {
+function dismissSweepyOverlay() {
+    let disarmedAny = false;
+    for (const [btn, ctrl] of inlineConfirmControls.entries()) {
+        if (ctrl && ctrl.armed) {
+            disarmInlineConfirm(btn);
+            disarmedAny = true;
+        }
+    }
+    for (const [btn, ctrl] of switchConfirmControls.entries()) {
+        if (ctrl && ctrl.armed) {
+            disarmSwitchConfirm(btn);
+            disarmedAny = true;
+        }
+    }
+    if (disarmedAny) {
+        return true;
+    }
     const picker = $("daily-picker");
     if (picker && picker.open) {
         const anchor = state.pickerAnchor;
@@ -6483,23 +9875,27 @@ function dismissSweepyPanel() {
         }
         return true;
     }
+
+    if (state.parentModalTurn) {
+        closeParentTurnModal(true);
+        return true;
+    }
+    const keyEditor = $("keybar-editor") || $("key-popover");
+    if (state.keyEditorOpen || (keyEditor && !keyEditor.hidden)) {
+        if (!state.savingKey) {
+            closeKeyPopover(true);
+        }
+        return true;
+    }
     const suggest = $("parent-skill-suggest");
     if (suggest && !suggest.hidden) {
         closeParentSkillSuggest(true);
         return true;
     }
-    if (state.parentModalTurn) {
-        closeParentTurnModal(true);
-        return true;
-    }
     if (typeof veteranDesk !== "undefined" && veteranDesk && typeof veteranDesk.dismiss === "function" && veteranDesk.dismiss()) {
         return true;
     }
-    const keyEditor = $("keybar-editor") || $("key-popover");
-    if (state.keyEditorOpen || (keyEditor && !keyEditor.hidden)) {
-        closeKeyPopover(true);
-        return true;
-    }
+
     const parentPanel = $("parent-panel");
     const parentVisible = Boolean(parentPanel && !parentPanel.inert && parentPanel.style.display !== "none");
     if (parentVisible) {
@@ -6524,20 +9920,69 @@ function dismissSweepyPanel() {
             return true;
         }
     }
+    const finPanel = $("finalize-retry-panel");
+    if (
+        !state.authConnecting &&
+        state.pendingFinalize &&
+        document.body &&
+        document.body.classList.contains("pre-login") &&
+        finPanel && !finPanel.hidden
+    ) {
+        const prevFrom = state.pendingFinalizeFrom || defaultAuthTab(state.session);
+        hideFinalizeRetryPanel();
+        resetCredentialsUi();
+        setAuthTab(prevFrom === "credentials" ? "credentials" : "qr", prevFrom !== "credentials");
+        return true;
+    }
     const credPanel = $("credentials-panel");
     const guardPanel = $("guard-panel");
     if (
         !state.authConnecting &&
-        !state.guardCodeInFlight &&
         document.body &&
         document.body.classList.contains("pre-login") &&
         credPanel && !credPanel.hidden &&
         guardPanel && !guardPanel.hidden
     ) {
         resetCredentialsUi();
-        const userInput = $("steam-user-input");
-        if (userInput) userInput.focus({ preventScroll: true });
+        focusCredentialsRecoveryField();
         return true;
+    }
+    return false;
+}
+
+function dismissSweepyPanel() {
+    if (dismissSweepyOverlay()) {
+        return true;
+    }
+    if (!state.session || !state.session.logged_in) {
+        return false;
+    }
+    const planner = $("open-planner");
+    if (state.selectedTab !== "utilities" && planner && !planner.hidden && planner.hasAttribute("data-back")) {
+        window.scrollTo({ top: 0, behavior: scrollBehaviorMode() });
+        return true;
+    }
+    const book = $("dashboard-book");
+    const pages = document.querySelector(".career-pages");
+    if (
+        state.selectedTab !== "utilities" &&
+        book &&
+        book.dataset.standby === "0" &&
+        pages &&
+        window.getComputedStyle(pages).display !== "none" &&
+        book.dataset.pane &&
+        book.dataset.pane !== "overview"
+    ) {
+        selectCareerPage("overview");
+        const overviewTab = pages.querySelector('[data-page="overview"]');
+        if (overviewTab && typeof overviewTab.focus === "function") {
+            overviewTab.focus({ preventScroll: true });
+        }
+        return true;
+    }
+    if (state.selectedTab === "utilities") {
+        selectScenario(activeScenarioId(state.session) || state.selectedScenario || 5);
+        return state.selectedTab !== "utilities";
     }
     return false;
 }
@@ -6545,13 +9990,27 @@ window.dismissSweepyPanel = dismissSweepyPanel;
 
 function updatePlannerShortcut() {
     const button = $("open-planner");
-    button.textContent = button.hasAttribute("data-back") ? "↑ Career"
-        : state.selectedMode === "parent_farmer" ? "Planner ↓" : "Setup ↓";
+    if (!button) return;
+    if (button.hasAttribute("data-back")) {
+        button.textContent = "↑ Career";
+        return;
+    }
+    if (state.selectedMode === "parent_farmer") {
+        const nSched = countActiveParentOptionalRaces(state.session);
+        const shortLabel = window.innerWidth <= 390 ? "Plan" : "Planner";
+        button.textContent = nSched > 0 ? `${shortLabel} (${nSched}) ↓` : `${shortLabel} ↓`;
+        return;
+    }
+    button.textContent = "Setup ↓";
 }
 
 function bindStatic() {
-    for (const page of document.querySelectorAll(".career-pages button")) {
-        page.addEventListener("click", () => selectCareerPage(page.dataset.page));
+    const careerPagesHost = document.querySelector(".career-pages");
+    if (careerPagesHost) {
+        for (const page of careerPagesHost.querySelectorAll("button")) {
+            page.addEventListener("click", () => selectCareerPage(page.dataset.page));
+        }
+        bindTablistKeys(careerPagesHost);
     }
     const planner = $("open-planner");
     const scrollBehavior = () => (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth");
@@ -6573,12 +10032,96 @@ function bindStatic() {
         back.addEventListener("click", backToCareer);
     }
     bindInlineConfirm($("logout-btn"), "Log out", "Confirm?", 3000, logout);
+    bindTablistKeys($("auth-mode-tabs"));
     $("qr-refresh-btn").addEventListener("click", () => startQr(true));
-    $("auth-tab-credentials").addEventListener("click", () => setAuthTab("credentials", false));
+    $("auth-tab-credentials").addEventListener("click", (event) => {
+        setAuthTab("credentials", false, { focusInput: Boolean(event && event.detail > 0 && !isCoarsePointer()) });
+    });
     $("auth-tab-qr").addEventListener("click", () => setAuthTab("qr", true));
     $("credentials-form").addEventListener("submit", submitCredentialsLogin);
     $("guard-panel").addEventListener("submit", submitGuardCode);
-    $("guard-reset-btn").addEventListener("click", resetCredentialsUi);
+    $("guard-reset-btn").addEventListener("click", () => {
+        resetCredentialsUi();
+        focusCredentialsRecoveryField();
+    });
+    const guardModeToggle = $("guard-mode-toggle");
+    if (guardModeToggle) {
+        guardModeToggle.addEventListener("click", () => {
+            if (state.authConnecting || state.guardCodeInFlight) return;
+            applyGuardMode(state.guardMode === "push" ? "code" : "push");
+        });
+    }
+    const guardPollRetryBtn = $("guard-poll-retry-btn");
+    if (guardPollRetryBtn) {
+        guardPollRetryBtn.addEventListener("click", () => {
+            if (state.authConnecting) return;
+            guardPollRetryBtn.hidden = true;
+            showAuthError("");
+            state.credPollActive = true;
+            state.credRetries = 0;
+            setGuardStatus("Waiting for approval", { animated: true, visible: true });
+            pollCredentials();
+        });
+    }
+    const retryFinBtn = $("auth-retry-finalize-btn");
+    if (retryFinBtn) {
+        retryFinBtn.addEventListener("click", () => {
+            if (state.authConnecting || !state.pendingFinalize) return;
+            finalizeApprovedLogin({ status: "steam_approved" });
+        });
+    }
+    const backFinBtn = $("auth-finalize-back-btn");
+    if (backFinBtn) {
+        backFinBtn.addEventListener("click", () => {
+            if (state.authConnecting) return;
+            const prevFrom = state.pendingFinalizeFrom || defaultAuthTab(state.session);
+            hideFinalizeRetryPanel();
+            resetCredentialsUi();
+            setAuthTab(prevFrom === "credentials" ? "credentials" : "qr", prevFrom !== "credentials");
+        });
+    }
+    const bootRetryBtn = $("boot-retry-btn");
+    if (bootRetryBtn) {
+        bootRetryBtn.addEventListener("click", async () => {
+            if (state.bootRetrying) return;
+            state.bootRetrying = true;
+            bootRetryBtn.disabled = true;
+            bootRetryBtn.textContent = "Retrying...";
+            try {
+                await bootstrapSession();
+            } finally {
+                state.bootRetrying = false;
+                bootRetryBtn.textContent = "Retry";
+                if (!bootRetryBtn.hidden) {
+                    bootRetryBtn.disabled = false;
+                }
+            }
+        });
+    }
+    const steamPassToggle = $("steam-pass-toggle");
+    if (steamPassToggle) {
+        steamPassToggle.addEventListener("click", () => {
+            const passInput = $("steam-pass-input");
+            if (!passInput || steamPassToggle.disabled) return;
+            const showing = passInput.type === "text";
+            passInput.type = showing ? "password" : "text";
+            steamPassToggle.textContent = showing ? "Show" : "Hide";
+            steamPassToggle.setAttribute("aria-label", showing ? "Show password" : "Hide password");
+            steamPassToggle.setAttribute("aria-pressed", String(!showing));
+        });
+    }
+    const steamUserInput = $("steam-user-input");
+    if (steamUserInput) {
+        steamUserInput.addEventListener("keydown", (event) => {
+            if (event.key === "Enter") {
+                const passInput = $("steam-pass-input");
+                if (passInput && !passInput.value) {
+                    event.preventDefault();
+                    passInput.focus({ preventScroll: true });
+                }
+            }
+        });
+    }
     for (const id of ["steam-user-input", "steam-pass-input"]) {
         const el = $(id);
         if (el) {
@@ -6591,18 +10134,47 @@ function bindStatic() {
     const guardCodeInput = $("steam-guard-input");
     if (guardCodeInput) {
         guardCodeInput.addEventListener("input", () => {
+            const clean = guardCodeInput.value.replace(/\s+/g, "").toUpperCase();
+            if (guardCodeInput.value !== clean) {
+                guardCodeInput.value = clean;
+            }
             showAuthError("");
             setGuardInvalid(false);
         });
     }
     const loginBook = $("login-book");
     if (loginBook) {
-        loginBook.addEventListener("focusin", syncLoginKeyboardState);
-        loginBook.addEventListener("focusout", () => setTimeout(syncLoginKeyboardState, 0));
+        loginBook.addEventListener("pointerdown", (event) => {
+            if (event.target && event.target.closest && event.target.closest("button")) {
+                state.loginBtnPointerActive = true;
+                clearTimeout(state.loginKbTimer);
+                state.loginKbTimer = setTimeout(() => {
+                    state.loginBtnPointerActive = false;
+                    syncLoginKeyboardState();
+                }, 320);
+            }
+        });
+        loginBook.addEventListener("focusin", () => {
+            clearTimeout(state.loginKbTimer);
+            syncLoginKeyboardState();
+        });
+        loginBook.addEventListener("focusout", () => {
+            clearTimeout(state.loginKbTimer);
+            state.loginKbTimer = setTimeout(() => {
+                state.loginBtnPointerActive = false;
+                syncLoginKeyboardState();
+            }, state.loginBtnPointerActive ? 220 : 0);
+        });
     }
     if (window.visualViewport) {
-        window.visualViewport.addEventListener("resize", syncLoginKeyboardState, { passive: true });
-        window.visualViewport.addEventListener("scroll", syncLoginKeyboardState, { passive: true });
+        window.visualViewport.addEventListener("resize", () => {
+            syncLoginKeyboardState();
+            positionKeyPopover();
+        }, { passive: true });
+        window.visualViewport.addEventListener("scroll", () => {
+            syncLoginKeyboardState();
+            positionKeyPopover();
+        }, { passive: true });
     }
     window.addEventListener("resize", syncLoginKeyboardState, { passive: true });
 
@@ -6619,9 +10191,10 @@ function bindStatic() {
     if (keyInput) {
         keyInput.addEventListener("input", () => {
             syncKeySaveBtn();
-            const fb = $("key-feedback");
-            if (fb && fb.classList.contains("err") && fb.textContent.trim() !== "Unreachable.") {
-                setFeedback("key-feedback", "", "");
+            keyInput.removeAttribute("aria-invalid");
+            if (state.keyError) {
+                state.keyError = "";
+                renderKeyStatus(state.session);
             }
         });
         keyInput.addEventListener("keydown", (event) => {
@@ -6631,37 +10204,61 @@ function bindStatic() {
             }
         });
     }
+    const keyEditorNode = $("keybar-editor") || $("key-popover");
+    if (keyEditorNode) {
+        keyEditorNode.addEventListener("keydown", (event) => {
+            if (event.key === "Tab" || event.key === "ArrowLeft" || event.key === "ArrowRight" || event.key === "ArrowUp" || event.key === "ArrowDown") {
+                delete keyEditorNode.dataset.openVia;
+            }
+        });
+    }
     $("refresh-career-btn").addEventListener("click", () => {
-        refreshCareer();
+        refreshCareer({ manual: true });
     });
     $("run-career-btn").addEventListener("click", startCareer);
     $("stop-career-btn").addEventListener("click", stopCareer);
-    $("turn-delay-min").addEventListener("change", setTurnDelay);
-    $("turn-delay-max").addEventListener("change", setTurnDelay);
-    const suppressPointerFocus = (event) => {
-        if (!event || event.button === 0) {
-            const active = document.activeElement;
-            if (active && active !== document.body && typeof active.blur === "function") {
-                active.blur();
+    for (const delayId of ["turn-delay-min", "turn-delay-max"]) {
+        const delayEl = $(delayId);
+        if (!delayEl) continue;
+        delayEl.addEventListener("change", setTurnDelay);
+        delayEl.addEventListener("input", () => {
+            delayEl.removeAttribute("aria-invalid");
+            if (state.delayInvalid) {
+                state.delayInvalid = false;
+                updateCareerControls();
             }
-            event.preventDefault();
-        }
-    };
-    $("tempt-fate-btn").addEventListener("mousedown", suppressPointerFocus);
-    $("burn-clocks-btn").addEventListener("mousedown", suppressPointerFocus);
+        });
+        delayEl.addEventListener("keydown", (event) => {
+            if (event.key === "Enter") {
+                event.preventDefault();
+                delayEl.blur();
+            } else if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                const minEl = $("turn-delay-min");
+                const maxEl = $("turn-delay-max");
+                if (minEl) minEl.removeAttribute("aria-invalid");
+                if (maxEl) maxEl.removeAttribute("aria-invalid");
+                state.delayInvalid = false;
+                paintDelay((state.session && state.session.turn_delay) || {}, true);
+                updateCareerControls();
+                delayEl.blur();
+            }
+        });
+    }
     $("tempt-fate-btn").addEventListener("click", toggleTemptFate);
     $("burn-clocks-btn").addEventListener("click", toggleBurnClocks);
-    const toggleKeyPopover = () => {
+    const toggleKeyPopover = (event) => {
         const editor = $("keybar-editor") || $("key-popover");
         const currentlyOpen = Boolean(editor && !editor.hidden);
         if (currentlyOpen) {
-            closeKeyPopover(false);
+            if (!state.savingKey) {
+                closeKeyPopover(false);
+            }
             return;
         }
-        state.keyEditorOpen = true;
-        renderKeyStatus(state.session);
-        const inp = $("key-input");
-        if (inp) inp.focus();
+        const viaPointer = Boolean(event && event.detail > 0);
+        openKeyPopover(viaPointer);
     };
     const keyStatusBadge = $("key-status-badge");
     if (keyStatusBadge) {
@@ -6673,7 +10270,7 @@ function bindStatic() {
     syncStandbySwitchButton(state.session);
     document.addEventListener("click", (event) => {
         const editor = $("keybar-editor") || $("key-popover");
-        if (!editor || editor.hidden) {
+        if (!editor || editor.hidden || state.savingKey) {
             return;
         }
         const target = event.target;
@@ -6684,107 +10281,107 @@ function bindStatic() {
             closeKeyPopover(false);
         }
     });
+    document.addEventListener("focusin", (event) => {
+        const editor = $("keybar-editor") || $("key-popover");
+        if (!editor || editor.hidden || state.savingKey) {
+            return;
+        }
+        const target = event.target;
+        if (
+            target &&
+            !editor.contains(target) &&
+            (!keyStatusBadge || !keyStatusBadge.contains(target))
+        ) {
+            closeKeyPopover(false);
+        }
+    });
     document.addEventListener("keydown", (event) => {
-        if (event.key === "Escape" && !event.defaultPrevented && dismissSweepyPanel()) event.preventDefault();
+        if (event.key === "Escape" && !event.defaultPrevented && dismissSweepyOverlay()) event.preventDefault();
     });
-
-    $("cm-preset-select").addEventListener("change", (event) => {
-        const slug = event.target.value;
-        const presets = ((state.cmCatalog || {}).presets) || [];
-        const found = presets.find((p) => p.slug === slug);
-        if (found) {
-            saveCmConfig({
-                cm_preset: found.slug,
-                track: found.track,
-                distance: found.distance,
-                ground: found.ground,
-                ground_condition: found.ground_condition,
-                weather: found.weather,
-                season: found.season,
-                course_id: found.course_id,
-                inout: found.inout || 1,
-            });
-        } else {
-            saveCmConfig({ cm_preset: "custom" });
-        }
-    });
-
-    $("cm-track-select").addEventListener("change", (event) => {
-        const track = event.target.value;
-        const courses = ((state.cmCatalog || {}).courses) || [];
-        const cfg = getCmConfig(state.session);
-        let avail = coursesForTrackAndGround(courses, track, cfg.ground);
-        let nextGround = cfg.ground;
-        if (!avail.length) {
-            avail = courses.filter((c) => c.track === track);
-            nextGround = avail.length ? Number(avail[0].ground) : 1;
-        }
-        const best = avail.length
-            ? avail.reduce((a, b) => (Math.abs(a.distance - cfg.distance) <= Math.abs(b.distance - cfg.distance) ? a : b))
-            : null;
-        if (best) {
-            saveCmConfig({ track, ground: nextGround, course_id: best.course_id, distance: best.distance, inout: best.inout });
-        }
-    });
-
-    $("cm-course-select").addEventListener("change", (event) => {
-        const cid = Number(event.target.value);
-        const courses = ((state.cmCatalog || {}).courses) || [];
-        const found = courses.find((c) => Number(c.course_id) === cid);
-        if (found) {
-            saveCmConfig({ course_id: found.course_id, distance: found.distance, ground: found.ground, inout: found.inout });
-        }
-    });
-
-    $("cm-mate-search").addEventListener("input", (event) => {
-        state.mateQuery = event.target.value || "";
-        renderCmPanel(state.session);
-    });
-
-    for (const slot of [0, 1]) {
-        $(`cm-mate-${slot}`).addEventListener("change", (event) => {
-            const cfg = getCmConfig(state.session);
-            const nextIds = [...(cfg.mate_ids || [null, null])];
-            nextIds[slot] = event.target.value ? Number(event.target.value) : null;
-            saveCmConfig({ mate_ids: nextIds });
-        });
-        $(`cm-mate-role-${slot}`).addEventListener("change", (event) => {
-            const cfg = getCmConfig(state.session);
-            const nextRoles = [...(cfg.mate_roles || ["auto", "auto"])];
-            nextRoles[slot] = event.target.value || "auto";
-            saveCmConfig({ mate_roles: nextRoles });
-        });
-        $(`cm-mate-clear-${slot}`).addEventListener("click", () => {
-            const cfg = getCmConfig(state.session);
-            const nextIds = [...(cfg.mate_ids || [null, null])];
-            const nextRoles = [...(cfg.mate_roles || ["auto", "auto"])];
-            nextIds[slot] = null;
-            nextRoles[slot] = "auto";
-            saveCmConfig({ mate_ids: nextIds, mate_roles: nextRoles });
+    const dockRunnerBadge = $("dock-runner-badge");
+    if (dockRunnerBadge) {
+        dockRunnerBadge.addEventListener("click", () => {
+            const r = state.session && state.session.runner;
+            if (r && r.running === true && !state.disconnected && window.innerWidth <= 679) {
+                selectCareerPage("log");
+            }
         });
     }
 
-    for (const [btnId, maxGrade] of [
-        ["parent-auto-g1-btn", 100],
-        ["parent-auto-g2-btn", 200],
-        ["parent-auto-g3-btn", 300],
-    ]) {
+
+
+    const parentAutoDefs = [
+        ["parent-auto-g1-btn", 100, "G1"],
+        ["parent-auto-g2-btn", 200, "G1-G2"],
+        ["parent-auto-g3-btn", 300, "G1-G3"],
+    ];
+    for (const [btnId, maxGrade, baseLabel] of parentAutoDefs) {
         const autoBtn = $(btnId);
         if (autoBtn) {
-            autoBtn.addEventListener("click", () => autoSelectParentRaces(maxGrade));
+            bindInlineConfirm(autoBtn, baseLabel, "Replace?", 3500, () => autoSelectParentRaces(maxGrade), {
+                shouldConfirm: () => getFutureParentOptionalCount(state.session) > 0,
+                onArm: () => {
+                    for (const [otherId] of parentAutoDefs) {
+                        if (otherId !== btnId) disarmInlineConfirm($(otherId));
+                    }
+                },
+            });
         }
     }
-    bindInlineConfirm($("parent-sched-clear-btn"), "Clear schedule", "Confirm clear?", 3000, () => {
+    bindInlineConfirm($("parent-sched-clear-btn"), "Clear", "Clear?", 3000, () => {
+        const cfg = getParentConfig(state.session);
+        const career = activeCareerInfo(state.session);
+        const careerActive = Boolean(career && career.active === true);
+        const curTurn = careerActive ? getParentCurrentTurn(state.session) : 0;
+        const nextSched = {};
+        if (careerActive && curTurn > 0) {
+            const histTurns = new Set([...getParentRaceHistoryByProgram(state.session).values()].map((r) => Number(r.turn)));
+            for (const [k, v] of Object.entries(cfg.race_schedule || {})) {
+                const tn = Number(k);
+                if (tn < curTurn && histTurns.has(tn)) nextSched[k] = v;
+            }
+        }
         state.parentAutoNote = "";
-        saveParentConfig({ race_schedule: {}, schedule_preset: "none" });
+        saveParentConfig({ race_schedule: nextSched, schedule_preset: "none" });
     });
-    bindParentShop();
-    const parentResetBtn = $("parent-filter-reset-btn");
-    if (parentResetBtn) {
-        parentResetBtn.addEventListener("click", () => {
-            saveParentConfig({ filter_masks: [...PARENT_FULL_MASKS], filter_preset: "all" });
+    const parentStatsBtn = $("parent-sched-stats");
+    if (parentStatsBtn) {
+        parentStatsBtn.addEventListener("click", () => {
+            const firstStreakTurn = Number(parentStatsBtn.dataset.firstStreakTurn || 0);
+            if (!firstStreakTurn) return;
+            const targetYear = firstStreakTurn <= 24 ? "junior" : (firstStreakTurn <= 48 ? "classic" : "senior");
+            if (state.parentYearView !== "planned" && state.parentYearView !== targetYear) {
+                state.parentYearView = targetYear;
+                state.parentCalRenderSig = "";
+                renderParentPanel(state.session);
+            }
+            const grid = $("parent-calendar-grid");
+            let el = grid && grid.querySelector(`[data-turn="${firstStreakTurn}"]:not(:disabled)`);
+            if (!el && state.parentCalSearch) {
+                state.parentCalSearch = "";
+                const searchInp = $("parent-race-search");
+                if (searchInp) searchInp.value = "";
+                const searchReset = $("parent-race-search-reset");
+                if (searchReset) searchReset.hidden = true;
+                state.parentCalRenderSig = "";
+                renderParentPanel(state.session);
+                el = grid && grid.querySelector(`[data-turn="${firstStreakTurn}"]:not(:disabled)`);
+            }
+            if (el) {
+                el.scrollIntoView({ behavior: scrollBehaviorMode(), block: "center" });
+                el.focus({ preventScroll: true });
+            }
         });
     }
+    bindParentShop();
+    bindInlineConfirm($("parent-filter-reset-btn"), "Reset", "Reset?", 3000, () => {
+        saveParentConfig({ filter_masks: [...PARENT_FULL_MASKS], filter_preset: "all" });
+        const matchBtn = $("parent-filter-match-uma-btn");
+        const nextFocus = (matchBtn && !matchBtn.disabled)
+            ? matchBtn
+            : document.querySelector("#parent-filter-rows .ink-opt:not(:disabled)");
+        if (nextFocus) nextFocus.focus({ preventScroll: true });
+    });
     const parentMatchBtn = $("parent-filter-match-uma-btn");
     if (parentMatchBtn) {
         parentMatchBtn.addEventListener("click", () => {
@@ -6817,33 +10414,84 @@ function bindStatic() {
         });
     }
     const parentSearch = $("parent-race-search");
+    const parentSearchReset = $("parent-race-search-reset");
     if (parentSearch) {
+        let raceSearchTimer = null;
         parentSearch.addEventListener("input", (event) => {
-            state.parentCalSearch = event.target.value || "";
-            renderParentPanel(state.session);
+            const val = event.target.value || "";
+            if (parentSearchReset) parentSearchReset.hidden = !val;
+            clearTimeout(raceSearchTimer);
+            raceSearchTimer = setTimeout(() => {
+                state.parentCalSearch = val;
+                renderParentPanel(state.session);
+            }, 100);
         });
+        parentSearch.addEventListener("keydown", (event) => {
+            if (event.key === "Escape" && parentSearch.value) {
+                event.preventDefault();
+                event.stopPropagation();
+                clearTimeout(raceSearchTimer);
+                parentSearch.value = "";
+                state.parentCalSearch = "";
+                if (parentSearchReset) parentSearchReset.hidden = true;
+                renderParentPanel(state.session);
+            }
+        });
+        if (parentSearchReset) {
+            parentSearchReset.addEventListener("click", () => {
+                clearTimeout(raceSearchTimer);
+                parentSearch.value = "";
+                state.parentCalSearch = "";
+                parentSearchReset.hidden = true;
+                renderParentPanel(state.session);
+                parentSearch.focus({ preventScroll: true });
+            });
+        }
     }
+    const renderParentEventsNow = () => {
+        if (!state.session) return;
+        const locked = Boolean((state.session.runner && state.session.runner.running === true) || state.careerStarting);
+        renderParentEventsBlock(state.session, getParentConfig(state.session), locked);
+    };
     const parentSkillSearch = $("parent-skill-search");
+    const parentSkillReset = $("parent-skill-search-reset");
     const parentSkillField = parentSkillSearch ? parentSkillSearch.closest(".parent-skill-search-field") : null;
     const parentSkillSuggest = $("parent-skill-suggest");
     if (parentSkillSearch) {
+        let skillSearchTimer = null;
         parentSkillSearch.addEventListener("input", (event) => {
-            state.parentSkillSearch = event.target.value || "";
-            state.parentSkillFocused = true;
-            state.parentSkillActiveIdx = -1;
-            renderParentPanel(state.session);
+            const val = event.target.value || "";
+            if (parentSkillReset) parentSkillReset.hidden = !val;
+            clearTimeout(skillSearchTimer);
+            skillSearchTimer = setTimeout(() => {
+                state.parentSkillSearch = val;
+                state.parentSkillFocused = true;
+                state.parentSkillActiveIdx = -1;
+                renderParentEventsNow();
+            }, 100);
         });
         parentSkillSearch.addEventListener("keydown", (event) => {
             if (!parentSkillSuggest || parentSkillSuggest.hidden) {
+                if (event.key === "Escape" && parentSkillSearch.value) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    clearTimeout(skillSearchTimer);
+                    parentSkillSearch.value = "";
+                    state.parentSkillSearch = "";
+                    if (parentSkillReset) parentSkillReset.hidden = true;
+                    renderParentEventsNow();
+                    return;
+                }
                 if (event.key === "ArrowDown" && !state.parentSkillFocused) {
                     state.parentSkillFocused = true;
-                    renderParentPanel(state.session);
+                    renderParentEventsNow();
                 }
                 return;
             }
             const opts = Array.from(parentSkillSuggest.querySelectorAll('[role="option"]')).filter((b) => !b.disabled);
             if (event.key === "Escape") {
                 event.preventDefault();
+                event.stopPropagation();
                 closeParentSkillSuggest(true);
                 return;
             }
@@ -6871,11 +10519,22 @@ function bindStatic() {
                 }
             }
         });
+        if (parentSkillReset) {
+            parentSkillReset.addEventListener("click", () => {
+                clearTimeout(skillSearchTimer);
+                parentSkillSearch.value = "";
+                state.parentSkillSearch = "";
+                parentSkillReset.hidden = true;
+                state.parentSkillActiveIdx = -1;
+                renderParentEventsNow();
+                parentSkillSearch.focus({ preventScroll: true });
+            });
+        }
     }
     const handleSuggestFocusIn = () => {
         if (!state.parentSkillFocused) {
             state.parentSkillFocused = true;
-            renderParentPanel(state.session);
+            renderParentEventsNow();
         }
     };
     const handleSuggestFocusOut = (event) => {
@@ -6885,7 +10544,7 @@ function bindStatic() {
         }
         if (state.parentSkillFocused) {
             closeParentSkillSuggest(false);
-            renderParentPanel(state.session);
+            renderParentEventsNow();
         }
     };
     if (parentSkillField) {
@@ -6916,53 +10575,116 @@ function bindStatic() {
     if (parentDeckToggle) {
         parentDeckToggle.addEventListener("click", () => {
             state.parentDeckSkillsOpen = !state.parentDeckSkillsOpen;
-            renderParentPanel(state.session);
+            renderParentEventsNow();
         });
     }
     const parentEvSearch = $("parent-event-search");
+    const parentEvSearchReset = $("parent-event-search-reset");
     if (parentEvSearch) {
+        let evSearchTimer = null;
         parentEvSearch.addEventListener("input", (event) => {
-            state.parentEvSearch = event.target.value || "";
-            state.parentEvLimit = 24;
-            renderParentPanel(state.session);
+            const val = event.target.value || "";
+            if (parentEvSearchReset) parentEvSearchReset.hidden = !val;
+            clearTimeout(evSearchTimer);
+            evSearchTimer = setTimeout(() => {
+                state.parentEvSearch = val;
+                state.parentEvLimit = 24;
+                renderParentEventsNow();
+            }, 100);
         });
+        parentEvSearch.addEventListener("keydown", (event) => {
+            if (event.key === "Escape" && parentEvSearch.value) {
+                event.preventDefault();
+                event.stopPropagation();
+                clearTimeout(evSearchTimer);
+                parentEvSearch.value = "";
+                state.parentEvSearch = "";
+                state.parentEvLimit = 24;
+                if (parentEvSearchReset) parentEvSearchReset.hidden = true;
+                renderParentEventsNow();
+            }
+        });
+        if (parentEvSearchReset) {
+            parentEvSearchReset.addEventListener("click", () => {
+                clearTimeout(evSearchTimer);
+                parentEvSearch.value = "";
+                state.parentEvSearch = "";
+                state.parentEvLimit = 24;
+                parentEvSearchReset.hidden = true;
+                renderParentEventsNow();
+                parentEvSearch.focus({ preventScroll: true });
+            });
+        }
     }
     const parentEvSkillOnly = $("parent-ev-skill-only-btn");
     if (parentEvSkillOnly) {
-        parentEvSkillOnly.addEventListener("mousedown", suppressPointerFocus);
         parentEvSkillOnly.addEventListener("click", () => {
             state.parentEvSkillOnly = !state.parentEvSkillOnly;
-            renderParentPanel(state.session);
+            renderParentEventsNow();
         });
     }
-    bindInlineConfirm($("parent-ev-clear-btn"), "Clear", "Confirm?", 3000, () => {
-        saveParentConfig({ target_skills: [], event_locks: {} });
+    bindInlineConfirm($("parent-ev-clear-btn"), "Clear skills", "Clear?", 3000, () => {
+        saveParentConfig({ target_skills: [] });
+        const inp = $("parent-skill-search");
+        if (inp && !inp.disabled) inp.focus({ preventScroll: true });
+    });
+    bindInlineConfirm($("parent-ev-unpin-all-btn"), "Unpin all", "Unpin?", 3000, () => {
+        saveParentConfig({ event_locks: {} });
+        const actTab = document.querySelector('#parent-ev-tabs [aria-selected="true"]:not(:disabled)');
+        if (actTab) actTab.focus({ preventScroll: true });
     });
     const parentModalBackdrop = $("parent-turn-modal");
     if (parentModalBackdrop) {
+        let modalPointerDownOnBackdrop = false;
+        parentModalBackdrop.addEventListener("pointerdown", (event) => {
+            modalPointerDownOnBackdrop = event.target === parentModalBackdrop;
+        });
         parentModalBackdrop.addEventListener("click", (event) => {
-            if (event.target === parentModalBackdrop) {
+            const hit = modalPointerDownOnBackdrop && event.target === parentModalBackdrop;
+            modalPointerDownOnBackdrop = false;
+            if (hit) {
                 closeParentTurnModal(true);
             }
         });
-        parentModalBackdrop.addEventListener("keydown", (event) => {
-            if (event.key !== "Tab" || parentModalBackdrop.hidden) return;
+        document.addEventListener("keydown", (event) => {
+            if (!state.parentModalTurn || parentModalBackdrop.hidden) return;
             const dialogBox = parentModalBackdrop.querySelector(".parent-modal");
             if (!dialogBox) return;
-            const focusables = Array.from(
-                dialogBox.querySelectorAll('button:not([disabled]):not([hidden]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
-            ).filter((el) => el.offsetParent !== null);
-            if (!focusables.length) return;
-            const first = focusables[0];
-            const last = focusables[focusables.length - 1];
-            if (event.shiftKey) {
-                if (document.activeElement === first || !dialogBox.contains(document.activeElement)) {
+            if (event.key === "Tab") {
+                const focusables = Array.from(
+                    dialogBox.querySelectorAll('button:not([disabled]):not([hidden]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
+                ).filter((el) => el.offsetParent !== null);
+                if (!focusables.length) return;
+                const first = focusables[0];
+                const last = focusables[focusables.length - 1];
+                if (event.shiftKey) {
+                    if (document.activeElement === first || !dialogBox.contains(document.activeElement)) {
+                        event.preventDefault();
+                        last.focus();
+                    }
+                } else if (document.activeElement === last || !dialogBox.contains(document.activeElement)) {
                     event.preventDefault();
-                    last.focus();
+                    first.focus();
                 }
-            } else if (document.activeElement === last || !dialogBox.contains(document.activeElement)) {
+                return;
+            }
+            if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
+                const listHost = $("parent-modal-list");
+                const active = document.activeElement;
+                if (!listHost || !active || !listHost.contains(active) || !active.classList.contains("parent-pick-card")) {
+                    return;
+                }
+                const cards = Array.from(listHost.querySelectorAll("button.parent-pick-card:not(:disabled)"));
+                if (!cards.length) return;
                 event.preventDefault();
-                first.focus();
+                const cur = cards.indexOf(active);
+                let nextIdx = 0;
+                if (event.key === "Home") nextIdx = 0;
+                else if (event.key === "End") nextIdx = cards.length - 1;
+                else if (event.key === "ArrowDown") nextIdx = cur >= 0 ? (cur + 1) % cards.length : 0;
+                else nextIdx = cur > 0 ? cur - 1 : cards.length - 1;
+                cards[nextIdx].focus({ preventScroll: true });
+                cards[nextIdx].scrollIntoView({ block: "nearest" });
             }
         });
     }
@@ -6970,21 +10692,19 @@ function bindStatic() {
     if (parentModalClose) {
         parentModalClose.addEventListener("click", () => closeParentTurnModal(true));
     }
-    const parentModalClear = $("parent-modal-clear-btn");
-    if (parentModalClear) {
-        parentModalClear.addEventListener("click", () => {
-            const running = Boolean(state.session && state.session.runner && state.session.runner.running === true);
-            const t = state.parentModalTurn;
-            if (!t || running) return;
-            const cfg = getParentConfig(state.session);
-            const nextSched = { ...(cfg.race_schedule || {}) };
-            delete nextSched[String(t)];
-            state.parentAutoNote = "";
-            closeParentTurnModal(false);
-            saveParentConfig({ race_schedule: nextSched });
-            focusParentCalendarTurn(t);
-        });
-    }
+    bindInlineConfirm($("parent-modal-clear-btn"), "Remove", "Remove?", 3000, () => {
+        const running = Boolean((state.session && state.session.runner && state.session.runner.running === true) || state.careerStarting);
+        const t = state.parentModalTurn;
+        const isPast = Boolean(t && activeCareerInfo(state.session) && Number(t) < getParentCurrentTurn(state.session));
+        if (!t || running || isPast) return;
+        const cfg = getParentConfig(state.session);
+        const nextSched = { ...(cfg.race_schedule || {}) };
+        delete nextSched[String(t)];
+        state.parentAutoNote = "";
+        closeParentTurnModal(false);
+        saveParentConfig({ race_schedule: nextSched });
+        focusParentCalendarTurn(t);
+    });
     const parentModalCompat = $("parent-modal-compat-btn");
     if (parentModalCompat) {
         parentModalCompat.addEventListener("click", () => {
@@ -6999,7 +10719,31 @@ function bindStatic() {
     }
     window.addEventListener("resize", () => {
         syncTurnLogFade();
-        if (state.session) renderKeyStatus(state.session);
+        updatePlannerShortcut();
+        const compactPhone = Boolean(window.innerWidth <= 420);
+        if (state.session && state.keyLastCompactPhone !== compactPhone) {
+            renderKeyStatus(state.session);
+        }
+        const editor = $("keybar-editor") || $("key-popover");
+        if (editor && !editor.hidden) {
+            positionKeyPopover();
+        }
+        const isCompactDock = Boolean(window.innerWidth <= 960);
+        const isPhoneDock = Boolean(window.innerWidth <= 679);
+        if (
+            state.session &&
+            state.session.runner &&
+            state.session.runner.running === true &&
+            (state.lastCompactDock !== isCompactDock || state.lastPhoneDock !== isPhoneDock)
+        ) {
+            renderRunner(state.session.runner);
+        }
+    }, { passive: true });
+    window.addEventListener("scroll", () => {
+        const editor = $("keybar-editor") || $("key-popover");
+        if (editor && !editor.hidden) {
+            positionKeyPopover();
+        }
     }, { passive: true });
 
     const img = $("career-art-img");
@@ -7054,23 +10798,18 @@ async function loadPortraitManifest() {
     }
 }
 
-async function init() {
+async function bootstrapSession() {
     const startedAt = Date.now();
-    const appShell = $("app");
-    const loadingNode = $("loading-screen");
-    if (appShell && loadingNode && !loadingNode.hidden) {
-        appShell.inert = true;
-    }
     const statusNode = document.querySelector(".loading-status");
     let phase = "Initializing";
     const loadingClock = setInterval(() => {
         const seconds = Math.floor((Date.now() - startedAt) / 1000);
         if (seconds >= 4 && statusNode) statusNode.textContent = phase + " · " + seconds + "s";
     }, 1000);
+    const bootBtn = $("boot-retry-btn");
+    if (bootBtn) bootBtn.hidden = true;
+    hideFinalizeRetryPanel();
     try {
-        bindStatic();
-        bindUtilitiesEvents();
-        loadPortraitManifest();
         let session = await refreshSession();
         const alreadySignedIn = session.logged_in;
         let restoreError = "";
@@ -7098,7 +10837,7 @@ async function init() {
                     session = await refreshSession();
                 }
             } catch (error) {
-                restoreError = error.message;
+                restoreError = (error && error.message) || "Could not restore saved session.";
                 session = await refreshSession();
             }
         }
@@ -7106,50 +10845,107 @@ async function init() {
         if (statusNode) statusNode.textContent = phase;
         session = await pushBrainKey(session);
         if (!session.logged_in) {
+            if (restoreError) {
+                if (/(expired|invalid|revoked|rejected|unauthorized|token)/i.test(restoreError)) {
+                    saveSteamToken("");
+                    restoreError = "Saved session expired. Sign in again.";
+                } else {
+                    restoreError = formatAuthError(restoreError);
+                }
+            }
             const nextTab = defaultAuthTab(session);
-            setAuthTab(nextTab, nextTab === "qr" && !restoreError);
-            if (restoreError) showAuthError(restoreError);
+            setAuthTab(nextTab, nextTab === "qr", { preserveError: Boolean(restoreError) });
+            if (restoreError) {
+                showAuthError(restoreError);
+            }
         }
         startRunnerPolling();
         if (alreadySignedIn && !session.runner?.running && !session.dailies?.running) {
             refreshCareer();
         }
-    } catch (error) {
+    } catch (_error) {
         markDisconnected();
-        showAuthError(`Session load failed: ${error.message}`);
+        document.body.classList.add("pre-login");
+        document.body.dataset.view = "login";
+        const loginView = $("login-view");
+        if (loginView) {
+            loginView.classList.add("active");
+            loginView.style.display = "flex";
+        }
+        const dashView = $("dashboard-view");
+        if (dashView) {
+            dashView.classList.remove("active");
+        }
+        const tabs = $("auth-mode-tabs");
+        const credPanel = $("credentials-panel");
+        const qrPanel = $("qr-panel");
+        const finPanel = $("finalize-retry-panel");
+        if (tabs) tabs.hidden = true;
+        if (credPanel) credPanel.hidden = true;
+        if (qrPanel) qrPanel.hidden = true;
+        if (finPanel) finPanel.hidden = true;
+        if (bootBtn) {
+            bootBtn.hidden = false;
+            bootBtn.disabled = false;
+            bootBtn.textContent = "Retry";
+        }
+        syncAuthErrorSlot("auth-error-slot-sheet");
+        showAuthError("Could not connect to Sweepy. Check that the server is running.");
     } finally {
         clearInterval(loadingClock);
-        const remaining = 2000 - (Date.now() - startedAt);
-        if (remaining > 0) {
-            await new Promise((resolve) => setTimeout(resolve, remaining));
-        }
         hideLoading();
     }
+}
+
+async function init() {
+    const appShell = $("app");
+    const loadingNode = $("loading-screen");
+    if (appShell && loadingNode && !loadingNode.hidden) {
+        appShell.inert = true;
+    }
+    if (!state.staticBound) {
+        state.staticBound = true;
+        state.parentMinApt = readParentMinApt();
+        bindStatic();
+        bindUtilitiesEvents();
+        loadPortraitManifest();
+    }
+    await bootstrapSession();
 }
 
 document.addEventListener("DOMContentLoaded", init);
 
 document.addEventListener("visibilitychange", () => {
-    if (document.hidden || state.authConnecting) {
+    if (document.hidden) {
+        syncReconnectTimer();
         return;
     }
-    if (state.credPollActive && !state.credPollInFlight) {
+    if (state.authConnecting) {
+        return;
+    }
+    if (state.credPollActive && state.credPollSeq !== state.authSeq) {
         clearTimeout(state.credTimer);
         pollCredentials();
         return;
     }
-    if (state.qrActive && !state.qrPollInFlight) {
+    if (state.qrActive && state.qrPollSeq !== state.authSeq) {
         clearTimeout(state.qrTimer);
         pollQr();
         return;
     }
     if (state.session && state.session.logged_in) {
-        const busy = Boolean(state.session.runner?.running || state.dailies?.running);
-        const cooldown = Date.now() < state.retryNotBeforeAt;
-        if (!busy && !cooldown && (Date.now() - state.lastFreshRefreshAt) >= 60000) {
-            refreshCareer();
+        if (state.session.runner && state.session.runner.running && !state.runnerPollInFlight && !state.careerStopping) {
+            pollRunnerOnce();
+        } else if (state.dailies && state.dailies.running) {
+            fetchUtilitiesDailiesStatus();
+        } else if (
+            state.disconnected ||
+            (state.session.brain && state.session.brain.has_api_key && !state.session.brain.online && state.keyError !== "Invalid or revoked API key.")
+        ) {
+            refreshSession(false).catch(() => markDisconnected());
         }
     }
+    syncReconnectTimer();
 });
 
 const UTILITIES_FOLIOS = [
@@ -7161,8 +10957,27 @@ const UTILITIES_FOLIOS = [
 const DAILY_TASK_LABELS = {
     daily_races: "Daily Races",
     daily_legend_race: "Legend Race",
-    club: "Club shoes",
+    club: "Club Shoes",
     team_stadium: "Team Trials",
+};
+
+const DAILY_RACE_NAMES = {
+    1: "Monies Easy",
+    2: "Monies Normal",
+    3: "Monies Hard",
+    4: "Monies Extreme",
+    5: "Support Pts Easy",
+    6: "Support Pts Normal",
+    7: "Support Pts Hard",
+    8: "Support Pts Extreme",
+};
+
+const CLUB_SHOE_KEYS = {
+    "1": "sprint",
+    "4": "mile",
+    "7": "medium",
+    "10": "long",
+    "13": "dirt",
 };
 
 function fmtNum(val) {
@@ -7190,12 +11005,55 @@ function setBanner(id, text, kind) {
     }
     if (!text) {
         el.style.display = "none";
-        el.textContent = "";
+        if (el.textContent !== "") el.textContent = "";
         return;
     }
+    el.setAttribute("role", kind === "error" ? "alert" : "status");
     el.className = kind === "error" ? "banner error" : "banner";
     el.style.display = "block";
-    el.textContent = sanitizeText(text);
+    const clean = sanitizeText(text);
+    if (el.textContent !== clean) {
+        el.textContent = clean;
+    }
+}
+
+function closeUtilitiesPicker() {
+    const picker = $("daily-picker");
+    if (picker && picker.open) {
+        picker.close();
+    }
+    if (picker) {
+        picker.classList.remove("is-sheet");
+    }
+    if (state.pickerAnchor) {
+        state.pickerAnchor.setAttribute("aria-expanded", "false");
+        state.pickerAnchor = null;
+    }
+}
+
+function syncUtilitiesTopbarStatus(session) {
+    const careerRunning = Boolean(session && session.runner && session.runner.running === true);
+    const dailiesRunning = Boolean((state.dailies && state.dailies.running) || (session && session.dailies && session.dailies.running));
+    const anyRunning = Boolean(careerRunning || dailiesRunning);
+    const isDailies = state.utilitiesFolio === "dailies";
+    const refreshBtn = $("util-account-refresh-btn");
+    const badge = $("utilities-status-badge");
+    if (refreshBtn) {
+        refreshBtn.hidden = anyRunning;
+    }
+    if (badge) {
+        badge.hidden = !anyRunning;
+        if (anyRunning) {
+            let text = "CAREER RUNNING";
+            if (!careerRunning) {
+                text = isDailies
+                    ? (state.dailiesReconnecting ? "RECONNECTING" : (state.dailiesStopping ? "STOPPING" : "RUNNING"))
+                    : "DAILIES RUNNING";
+            }
+            if (badge.textContent !== text) badge.textContent = text;
+            badge.className = "status-mark is-running";
+        }
+    }
 }
 
 function renderUtilitiesPanel(session) {
@@ -7203,8 +11061,6 @@ function renderUtilitiesPanel(session) {
     if (!panel) {
         return;
     }
-    const running = session?.runner?.running === true;
-    if (running && state.utilitiesFolio === "dailies") state.utilitiesFolio = "ledger";
     const isVeterans = state.utilitiesFolio === "veterans";
     const isDailies = state.utilitiesFolio === "dailies";
     const utilBook = $("utilities-book");
@@ -7224,7 +11080,8 @@ function renderUtilitiesPanel(session) {
                 btn.append(make("span", "folio-name", f.label));
                 btn.addEventListener("click", () => {
                     if (btn.disabled) return;
-                    if (state.utilitiesFolio !== f.id) {
+                    closeUtilitiesPicker();
+                    if (state.utilitiesFolio !== f.id && !state.disconnected) {
                         setBanner("util-account-feedback", "", "");
                     }
                     state.utilitiesFolio = f.id;
@@ -7244,12 +11101,11 @@ function renderUtilitiesPanel(session) {
             const f = UTILITIES_FOLIOS[idx];
             if (!f) return;
             const active = state.utilitiesFolio === f.id;
-            const disabled = running && f.id === "dailies";
             btn.classList.toggle("is-active", active);
             btn.setAttribute("aria-selected", String(active));
             btn.tabIndex = active ? 0 : -1;
-            btn.disabled = disabled;
-            btn.title = disabled ? "Finish or stop the active career run to use Auto-Dailies" : "";
+            btn.disabled = false;
+            btn.title = "";
         });
     }
     const ledgerView = $("utilities-left-ledger");
@@ -7263,14 +11119,7 @@ function renderUtilitiesPanel(session) {
     if (dailiesView) {
         dailiesView.hidden = !isDailies;
     }
-    const refreshBtn = $("util-account-refresh-btn");
-    if (refreshBtn) {
-        refreshBtn.hidden = isDailies;
-    }
-    const badge = $("utilities-status-badge");
-    if (badge) {
-        badge.hidden = !isDailies;
-    }
+    syncUtilitiesTopbarStatus(session);
     renderUtilitiesAccount(session);
     renderUtilitiesDailies(session);
     updateCareerControls();
@@ -7351,9 +11200,8 @@ function patchUtilLedger(dl, rows) {
         if (noteEl) {
             const cleanNote = r.dtNote ? sanitizeText(r.dtNote) : "";
             noteEl.hidden = !cleanNote;
-            const formatted = cleanNote ? `· ${cleanNote}` : "";
-            if (noteEl.textContent !== formatted) {
-                noteEl.textContent = formatted;
+            if (noteEl.textContent !== cleanNote) {
+                noteEl.textContent = cleanNote;
             }
             if (noteEl.title !== cleanNote) {
                 noteEl.title = cleanNote;
@@ -7446,7 +11294,7 @@ function renderUtilitiesAccount(session) {
             value: fmtNum(counts.veterans),
             denom: vetMax > 0 ? ` / ${fmtNum(vetMax)}` : "",
             sub: `${fmtNum(counts.trainees)} trainees · ${fmtNum(counts.supports)} cards`,
-            isAccent: false,
+            isAccent: vetMax > 0 && Number(counts.veterans || 0) >= Math.max(1, vetMax - 5),
         },
     ]);
 
@@ -7458,11 +11306,11 @@ function renderUtilitiesAccount(session) {
             dtNote: counts.club_name ? sanitizeText(counts.club_name) : (counts.club_id > 0 ? `Club ${counts.club_id}` : "No club"),
             isGold: false,
         },
-        { label: "Goddess Statues", value: fmtNum(s.goddess_statues), dtNote: "", isGold: false },
-        { label: "Alarm Clocks", value: fmtNum(s.clocks), dtNote: "", isGold: false },
+        { label: "Goddess statues", value: fmtNum(s.goddess_statues), dtNote: "", isGold: false },
+        { label: "Alarm clocks", value: fmtNum(s.clocks), dtNote: "", isGold: Number(s.clocks || 0) === 0 },
+        { label: "Carrot jelly", value: fmtNum(s.carrot_jelly), dtNote: "", isGold: false },
+        { label: "Mini carrot jelly", value: fmtNum(s.carrot_jelly_mini), dtNote: "", isGold: false },
         { label: "Toughness 30", value: fmtNum(s.toughness_30), dtNote: "", isGold: false },
-        { label: "Carrot Jelly", value: fmtNum(s.carrot_jelly), dtNote: "", isGold: false },
-        { label: "Mini Carrot Jelly", value: fmtNum(s.carrot_jelly_mini), dtNote: "", isGold: false },
         { label: "Parfaits", value: fmtNum(s.parfaits), dtNote: "", isGold: false },
     ]);
 
@@ -7479,14 +11327,14 @@ function renderUtilitiesAccount(session) {
             value: fmtNum(rp.current),
             denom: ` / ${fmtNum(rp.max)}`,
             dtNote: "",
-            isGold: false,
+            isGold: Number(rp.current || 0) >= Number(rp.max || 5),
         },
         { label: "Daily Races", value: fmtNum(s.daily_race_tickets), dtNote: "", isGold: false },
         {
             label: "Legend Race",
             value: fmtNum(s.daily_legend_tickets),
-            denom: Number(s.legend_race_tickets || 0) > 0 ? ` (+${fmtNum(s.legend_race_tickets)} event)` : "",
-            dtNote: "",
+            denom: "",
+            dtNote: Number(s.legend_race_tickets || 0) > 0 ? `${fmtNum(s.legend_race_tickets)} event in-game` : "",
             isGold: false,
         },
         { label: "Trainee tickets", value: fmtNum(s.trainee_tickets), dtNote: "", isGold: false },
@@ -7504,7 +11352,7 @@ function renderUtilitiesAccount(session) {
         raceRows.push({
             label: "Presents",
             value: fmtNum(s.unread_presents),
-            dtNote: Number(s.unread_presents) > 0 ? "Unclaimed" : "",
+            dtNote: "",
             isGold: Number(s.unread_presents) > 0,
         });
     }
@@ -7530,7 +11378,10 @@ function readDailiesConfigForm() {
     if (ttStr) {
         cfg.tt_opponent_strength = Math.max(1, Math.min(3, Number(ttStr.value || 2)));
     }
-    cfg.daily_legend_race_id = Number($("util-legend-select").value);
+    const legSel = $("util-legend-select");
+    if (legSel) {
+        cfg.daily_legend_race_id = Number(legSel.value);
+    }
     return cfg;
 }
 
@@ -7574,16 +11425,25 @@ const DAILY_STEPS = {
     "team_stadium/all_race_end": "Collecting match result",
 };
 
+function activeDailyTaskFromSnapshot(d) {
+    const step = String((d && d.step) || "");
+    const key = step.split("/")[0];
+    if (key.startsWith("circle")) return "club";
+    if (key === "daily_race" || key === "daily_race_skip") return "daily_races";
+    if (DAILY_TASK_LABELS[key]) return key;
+    return "";
+}
+
 function renderDailyProgress(d) {
     const host = $("util-daily-progress");
     if (!host) return;
     host.hidden = !d.running;
     if (!d.running) return;
     const step = d.step || "";
-    const key = step.split("/")[0];
-    const task = key.startsWith("circle") ? "club" : key === "daily_race" || key === "daily_race_skip" ? "daily_races" : key;
-    const last = d.history?.at(-1);
-    const label = DAILY_TASK_LABELS[task] || (step ? "Account" : DAILY_TASK_LABELS[last?.task]);
+    const task = activeDailyTaskFromSnapshot(d);
+    const hist = Array.isArray(d.history) ? d.history : [];
+    const last = hist.length ? hist[hist.length - 1] : null;
+    const label = DAILY_TASK_LABELS[task] || (step ? "Account" : (last && DAILY_TASK_LABELS[last.task]));
     const detail = task === "team_stadium" ? d.match : "";
     const action = DAILY_STEPS[step] || (step ? "Preparing" : sanitizeText(d.last_action || ""));
     const remaining = Math.ceil(d.delay_sec - d.step_sec);
@@ -7632,68 +11492,95 @@ function syncCustomSelect(select, opts) {
 }
 
 function renderUtilitiesDailies(session) {
-    updateCareerControls();
     const d = state.dailies || (session && session.dailies) || {};
     const cfg = state.dailiesConfig || d.config || (session && session.dailies_config) || {};
     const dailiesRunning = Boolean(d.running);
-    const careerRunning = Boolean(session && session.runner && session.runner.running === true);
+    const activeTask = dailiesRunning ? activeDailyTaskFromSnapshot(d) : "";
+    const balances = session && session.account_summary;
+    const clubId = balances && balances.counts ? balances.counts.club_id : undefined;
+    const noClub = clubId !== undefined && clubId !== null && Number(clubId) === 0;
 
-    const badge = $("utilities-status-badge");
-    if (badge) {
-        const st = String(d.status || "idle").toLowerCase();
-        const isFinished = !dailiesRunning && (st === "finished" || d.finished === true);
-        const failed = Object.values(d.results || {}).some((result) => result.ok === false);
-        const isErrStatus = st === "error" || st === "errors";
-        badge.textContent = dailiesRunning ? "RUNNING" : (isFinished ? (failed ? "ERROR" : "FINISHED") : (isErrStatus ? "ERROR" : st.toUpperCase()));
-        badge.className = "status-mark " + (dailiesRunning ? "is-running" : (isFinished && failed ? "is-error" : isFinished ? "is-finished" : (isErrStatus ? "is-error" : "is-idle")));
-    }
+    syncUtilitiesTopbarStatus(session);
 
     paintDailiesHumanize(cfg.humanize_timings !== false);
-    $("util-dailies-humanize-btn").disabled = dailiesRunning || careerRunning || state.dailiesPending;
+    const humanBtn = $("util-dailies-humanize-btn");
+    if (humanBtn) {
+        humanBtn.disabled = dailiesRunning || state.dailiesPending;
+    }
     const ridSel = $("util-daily-race-select");
     if (ridSel && document.activeElement !== ridSel) {
         ridSel.value = String(cfg.daily_race_id || 4);
     }
     const shoeSel = $("util-club-shoe-select");
-    if (shoeSel && document.activeElement !== shoeSel) {
-        shoeSel.value = String(cfg.club_shoe_id || 1);
+    if (shoeSel) {
+        if (document.activeElement !== shoeSel) {
+            shoeSel.value = String(cfg.club_shoe_id || 1);
+        }
+        const shoes = balances && balances.shoes ? balances.shoes : null;
+        for (const opt of shoeSel.options) {
+            const sKey = CLUB_SHOE_KEYS[String(opt.value)];
+            opt.dataset.pickerDetail = sKey && shoes && shoes[sKey] != null ? fmtNum(shoes[sKey]) : "";
+        }
     }
     const ttStr = $("util-tt-strength");
     if (ttStr && document.activeElement !== ttStr) {
         ttStr.value = String(cfg.tt_opponent_strength || 2);
     }
     const legend = $("util-legend-select");
-    const tasks = session?.daily_tasks;
+    const tasks = session && session.daily_tasks;
     for (const input of document.querySelectorAll("[data-daily-task]")) {
-        const unavailable = Boolean(tasks && !tasks.includes(input.dataset.dailyTask));
-        input.disabled = unavailable || dailiesRunning || careerRunning || state.dailiesPending;
-        input.closest(".daily-task").hidden = unavailable;
-    }
-    const races = session?.daily_legends || [];
-    if (legend.options.length !== races.length || races.some((r, i) => legend.options[i].value !== String(r.id) || legend.options[i].text !== r.name)) {
-        legend.length = 0;
-        for (const race of races) {
-            legend.add(new Option(sanitizeText(race.name), String(race.id)));
+        const taskKey = String(input.dataset.dailyTask || "");
+        const unavailable = Boolean(tasks && !tasks.includes(taskKey));
+        input.disabled = unavailable || dailiesRunning || state.dailiesPending || (taskKey === "club" && noClub);
+        const row = input.closest(".daily-task");
+        if (row) {
+            row.hidden = unavailable;
+            row.classList.toggle("is-active-task", Boolean(dailiesRunning && activeTask && taskKey === activeTask));
         }
     }
-    legend.value = String(cfg.daily_legend_race_id || 10026);
-    if (legend.selectedIndex < 0) legend.value = "10026";
-    const controlsLocked = dailiesRunning || careerRunning || state.dailiesPending;
+    updateCareerControls();
+    const races = (session && session.daily_legends) || [];
+    if (legend) {
+        if (legend.options.length !== races.length || races.some((r, i) => legend.options[i].value !== String(r.id) || legend.options[i].text !== sanitizeText(r.name))) {
+            legend.length = 0;
+            for (const race of races) {
+                legend.add(new Option(sanitizeText(race.name), String(race.id)));
+            }
+        }
+        for (let i = 0; i < races.length && i < legend.options.length; i += 1) {
+            const dist = Number(races[i] && races[i].distance);
+            if (Number.isFinite(dist) && dist > 0) {
+                const bracket = dist < 1600 ? "Sprint" : (dist < 2000 ? "Mile" : (dist < 2500 ? "Med" : "Long"));
+                legend.options[i].dataset.pickerDetail = `${bracket} ${dist}m`;
+            } else {
+                legend.options[i].dataset.pickerDetail = "";
+            }
+        }
+        legend.value = String(cfg.daily_legend_race_id || 10026);
+        if (legend.selectedIndex < 0) legend.value = "10026";
+        if (legend.selectedIndex < 0 && legend.options.length > 0) legend.selectedIndex = 0;
+    }
+    const controlsLocked = dailiesRunning || state.dailiesPending;
     for (const select of document.querySelectorAll(".daily-task select")) {
-        syncCustomSelect(select, { disabled: controlsLocked, isLegend: select === legend });
+        syncCustomSelect(select, { disabled: controlsLocked || (select === shoeSel && noClub), isLegend: select === legend });
     }
     const picker = $("daily-picker");
-    if ((careerRunning || dailiesRunning) && state.utilitiesFolio === "dailies" && picker && picker.open) {
-        picker.close();
+    if (picker && picker.open && (dailiesRunning || (state.pickerAnchor && (state.pickerAnchor.disabled || state.pickerAnchor.offsetParent === null)))) {
+        closeUtilitiesPicker();
     }
 
-    const balances = session?.account_summary;
-    for (const [key, amount] of [["daily_races", balances?.daily_race_tickets], ["daily_legend_race", balances?.daily_legend_tickets], ["team_stadium", balances?.rp?.current]]) {
-        const label = document.querySelector(`[data-daily-task="${key}"]`)?.closest("label");
+    const balanceRows = [
+        ["daily_races", balances ? balances.daily_race_tickets : null],
+        ["daily_legend_race", balances ? balances.daily_legend_tickets : null],
+        ["team_stadium", balances && balances.rp ? balances.rp.current : null],
+    ];
+    for (const [key, amount] of balanceRows) {
+        const inp = document.querySelector(`[data-daily-task="${key}"]`);
+        const label = inp ? inp.closest("label") : null;
         if (!label) continue;
         let quantity = label.querySelector(".daily-balance");
         if (amount == null) {
-            quantity?.remove();
+            if (quantity) quantity.remove();
             continue;
         }
         if (!quantity) {
@@ -7702,46 +11589,112 @@ function renderUtilitiesDailies(session) {
         }
         quantity.textContent = amount + (key === "team_stadium" ? " RP" : " left");
         quantity.title = key === "team_stadium" ? "RP left" : "Tickets left";
+        quantity.classList.toggle("is-empty", Number(amount) <= 0);
     }
+    const clubInp = document.querySelector('[data-daily-task="club"]');
+    const clubLabel = clubInp ? clubInp.closest("label") : null;
+    if (clubLabel) {
+        let clubBal = clubLabel.querySelector(".daily-balance");
+        if (noClub) {
+            if (!clubBal) {
+                clubBal = make("small", "daily-balance is-empty");
+                clubLabel.append(clubBal);
+            }
+            clubBal.textContent = "No club";
+            clubBal.classList.add("is-empty");
+            clubBal.title = "Not in a club";
+        } else if (clubId !== undefined && clubId !== null && Number(clubId) > 0) {
+            if (!clubBal) {
+                clubBal = make("small", "daily-balance");
+                clubLabel.append(clubBal);
+            }
+            clubBal.textContent = "Donates all";
+            clubBal.classList.remove("is-empty");
+            clubBal.title = "Collects received shoes, donates all shoe types (up to 10/day), and requests selected shoe";
+        } else if (clubBal) {
+            clubBal.remove();
+        }
+    }
+
     const stopBtn = $("util-dailies-stop-btn");
+    const runSelBtn = $("util-dailies-run-selected-btn");
     if (stopBtn) {
         stopBtn.hidden = !dailiesRunning;
-        $("util-dailies-run-selected-btn").hidden = dailiesRunning;
-        stopBtn.disabled = !dailiesRunning || state.dailiesPending;
+        if (runSelBtn) runSelBtn.hidden = dailiesRunning;
+        stopBtn.disabled = !dailiesRunning || state.dailiesPending || state.dailiesStopping;
+        stopBtn.textContent = state.dailiesStopping ? "Stopping..." : "Stop";
     }
     renderDailyProgress(d);
+
+    const logTitle = document.querySelector("#utilities-left-dailies .util-pane-log .sec-title");
+    if (logTitle) {
+        logTitle.textContent = dailiesRunning ? "Live run" : "Last run";
+    }
+
     const resultEntries = Object.entries(d.results || {}).filter(([task]) => DAILY_TASK_LABELS[task]);
+    const failedEntries = resultEntries.filter(([, info]) => info && info.ok === false);
     const summaryMeta = $("util-dailies-summary-meta");
     if (summaryMeta) {
         const resCount = resultEntries.length;
         if (dailiesRunning) {
             const seconds = Math.floor(d.elapsed_sec || 0);
-            summaryMeta.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+            const clockStr = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+            summaryMeta.textContent = state.dailiesRunTotal > 0
+                ? `${resCount} / ${state.dailiesRunTotal} · ${clockStr}`
+                : clockStr;
+            summaryMeta.classList.remove("is-err");
         } else if (resCount > 0) {
-            const failCount = resultEntries.filter(([, info]) => info && info.ok === false).length;
+            const failCount = failedEntries.length;
             const okCount = resCount - failCount;
             const dur = d.elapsed_sec ? formatDailyDuration(d.elapsed_sec) : "";
+            const stLower = String(d.status || "").toLowerCase();
+            summaryMeta.classList.toggle("is-err", failCount > 0);
             if (failCount > 0) {
                 const bits = [];
+                if (stLower === "stopped") bits.push("Stopped");
                 if (okCount > 0) bits.push(`${okCount} ok`);
                 bits.push(`${failCount} failed`);
                 if (dur) bits.push(dur);
                 summaryMeta.textContent = bits.join(" · ");
             } else {
+                const pfx = stLower === "stopped" ? "Stopped · " : "";
                 const cWord = resCount === 1 ? "task" : "tasks";
-                summaryMeta.textContent = dur ? `${resCount} ${cWord} · ${dur}` : `${resCount} ${cWord}`;
+                summaryMeta.textContent = dur ? `${pfx}${resCount} ${cWord} · ${dur}` : `${pfx}${resCount} ${cWord}`;
             }
         } else {
             summaryMeta.textContent = "";
+            summaryMeta.classList.remove("is-err");
         }
     }
+
     const rawDailyErr = d.error ? sanitizeText(d.error) : "";
-    const dupTaskErr = Boolean(rawDailyErr && resultEntries.some(([, info]) => {
-        if (!info || info.ok !== false) return false;
-        const sum = sanitizeText(info.summary || "");
-        return Boolean(sum && (sum === rawDailyErr || rawDailyErr.includes(sum) || sum.includes(rawDailyErr)));
-    }));
-    setBanner("util-dailies-error", dupTaskErr ? "" : rawDailyErr, "error");
+    let matchedFailTask = "";
+    if (rawDailyErr && failedEntries.length > 0) {
+        const errLower = rawDailyErr.toLowerCase();
+        for (const [task, info] of failedEntries) {
+            const sum = sanitizeText((info && info.summary) || "");
+            const lbl = String(DAILY_TASK_LABELS[task] || "").toLowerCase();
+            if (
+                (sum && (sum === rawDailyErr || rawDailyErr.includes(sum) || sum.includes(rawDailyErr))) ||
+                (lbl && errLower.includes(lbl))
+            ) {
+                matchedFailTask = task;
+                break;
+            }
+        }
+        if (!matchedFailTask && failedEntries.length === 1 && String(d.status || "").toLowerCase() === "error") {
+            const [onlyTask, onlyInfo] = failedEntries[0];
+            const sumWords = sanitizeText((onlyInfo && onlyInfo.summary) || "").toLowerCase().match(/[a-z0-9]{4,}/g) || [];
+            if (sumWords.some((w) => errLower.includes(w))) {
+                matchedFailTask = onlyTask;
+            }
+        }
+    }
+    const dupTaskErr = Boolean(matchedFailTask);
+    const diagMatch = dupTaskErr ? rawDailyErr.match(/\((?:HTTP\s*\d+|\d+)\)/i) : null;
+    const diagCode = diagMatch ? diagMatch[0] : "";
+    const bannerText = state.dailiesUiError || (dupTaskErr ? "" : rawDailyErr);
+    setBanner("util-dailies-error", bannerText, "error");
 
     const resultsHost = $("util-dailies-results");
     if (resultsHost) {
@@ -7749,9 +11702,39 @@ function renderUtilitiesDailies(session) {
         resultsHost.closest(".util-pane-log").hidden = !resultEntries.length && !dailiesRunning;
         for (const [task, info] of resultEntries) {
             const isFail = Boolean(info && info.ok === false);
-            const row = make("div", `util-result-row${isFail ? " is-err" : ""}`);
+            let sumText = sanitizeText((info && info.summary) || "");
+            if (task === "daily_races") {
+                sumText = sumText.replace(/^Skipped race (\d+)\s*[x×]\s*(\d+)$/i, (m, id, cnt) => (DAILY_RACE_NAMES[Number(id)] ? "Skipped " + DAILY_RACE_NAMES[Number(id)] + " × " + cnt : m));
+            }
+            if (task === "team_stadium" && !isFail && !/\b(?:pts|best|score)\b/i.test(sumText) && Array.isArray(d.history)) {
+                let bestScore = 0;
+                for (const h of d.history) {
+                    if (h && h.task === "team_stadium" && typeof h.detail === "string") {
+                        const m = h.detail.match(/^score\s+(\d+)$/i);
+                        if (m) {
+                            const sc = Number(m[1]);
+                            if (Number.isFinite(sc) && sc > bestScore) bestScore = sc;
+                        }
+                    }
+                }
+                if (bestScore > 0) {
+                    sumText = sumText ? sumText + " · Best " + fmtNum(bestScore) : "Best " + fmtNum(bestScore);
+                }
+            }
+            if (isFail && diagCode && task === matchedFailTask && !sumText.toLowerCase().includes(diagCode.toLowerCase())) {
+                sumText = sumText ? `${sumText} ${diagCode}` : diagCode;
+            }
+            const isSettled = /^(?:settled|finished)\b/i.test(sumText);
+            const isNoopText = /^(?:closed|no tickets|no rp left|no cleared race|not in a club|selected race not cleared|selected legend unavailable|weekly tally)/i.test(sumText);
+            const isSkip = !isFail && !isSettled && Boolean(
+                info && (
+                    info.skipped === true ||
+                    (info.ok === true && (info.runs === 0 || info.matches === 0)) ||
+                    isNoopText
+                )
+            );
+            const row = make("div", `util-result-row${isFail ? " is-err" : (isSkip ? " is-skip" : "")}`);
             row.append(make("span", "util-result-name", DAILY_TASK_LABELS[task] || task));
-            const sumText = sanitizeText((info && info.summary) || "");
             const sumEl = make("span", "util-result-summary");
             if (isFail && !/^failed\b/i.test(sumText)) {
                 sumEl.append(make("span", "util-result-status", "Failed"));
@@ -7766,42 +11749,78 @@ function renderUtilitiesDailies(session) {
 }
 
 function applyDailies(snapshot, started = false) {
-    if (!state.session?.logged_in || !snapshot) return;
-    const wasRunning = state.dailies?.running;
+    if (!state.session || !state.session.logged_in || !snapshot) return;
+    const wasRunning = Boolean(state.dailies && state.dailies.running);
+    const isNowRunning = Boolean(snapshot.running);
+    state.dailiesStarting = false;
+    state.dailiesReconnecting = false;
+    if (!isNowRunning) {
+        state.dailiesStopping = false;
+        state.dailiesRunTotal = 0;
+    }
+    if (snapshot.error) {
+        state.dailiesUiError = "";
+    }
     state.session.dailies = state.dailies = snapshot;
     renderUtilitiesDailies(state.session);
-    if (snapshot.running) {
+    if (isNowRunning !== wasRunning) {
+        updateCareerControls();
+        updateCareerStatusLine(state.session);
+        renderRunner(state.session.runner);
+        renderCmPanel(state.session);
+    }
+    updateDocumentTitle();
+    syncReconnectTimer();
+    if (!wasRunning && isNowRunning && started && (window.innerWidth < 600 || window.innerHeight <= 500) && state.selectedTab === "utilities" && state.utilitiesFolio === "dailies") {
+        const progressEl = $("util-daily-progress") || document.querySelector("#utilities-left-dailies .util-pane-log");
+        if (progressEl) {
+            progressEl.scrollIntoView({ behavior: scrollBehaviorMode(), block: "nearest" });
+        }
+    }
+    if (isNowRunning) {
         ensureDailiesPolling();
     } else {
         stopDailiesPolling();
         if (wasRunning || started) {
             bumpSessionEpoch();
-            if (snapshot.status === "stopped") refreshCareer();
-            else refreshSession().catch(() => markDisconnected());
+            if (snapshot.status === "stopped") {
+                refreshCareer({ fallbackError: "Couldn't refresh account.", silentCareerStatus: true }).then((res) => {
+                    if (res && !res.ok && !res.skipped && state.selectedTab === "utilities" && state.utilitiesFolio === "dailies") {
+                        state.dailiesUiError = res.error || "Couldn't refresh account.";
+                        renderUtilitiesDailies(state.session);
+                    }
+                });
+            } else {
+                refreshSession().then((s) => {
+                    if (s && s.account_summary) {
+                        state.lastFreshRefreshAt = Date.now();
+                        if (state.selectedTab === "utilities" && state.utilitiesFolio === "veterans") {
+                            veteranDesk.load();
+                        }
+                    }
+                }).catch(() => markDisconnected());
+            }
         }
     }
 }
 
 async function fetchUtilitiesDailiesStatus() {
-    if (!state.session?.logged_in || state.dailiesPollInFlight || state.dailiesPending) return;
+    if (!state.session || !state.session.logged_in || state.dailiesPollInFlight || state.dailiesPending) return;
     const previous = state.dailies;
     state.dailiesPollInFlight = true;
     try {
         const res = await api("/api/utilities/dailies", "GET", null, 6000);
         if (previous === state.dailies && !state.dailiesPending) applyDailies(res.dailies);
     } catch (_e) {
-        if (state.dailies?.running) {
-            const badge = $("utilities-status-badge");
-            if (badge) {
-                badge.textContent = "RECONNECTING";
-                badge.className = "status-mark is-idle is-waiting";
-            }
+        if (state.dailies && state.dailies.running) {
+            state.dailiesReconnecting = true;
+            syncUtilitiesTopbarStatus(state.session);
             const prog = $("util-daily-progress");
             if (prog) {
                 prog.classList.add("is-waiting");
                 prog.replaceChildren(
                     make("strong", "", "Reconnecting"),
-                    make("span", "", "No update from Sweepy. Retrying…")
+                    make("span", "", "No update from Sweepy. Retrying...")
                 );
             }
         }
@@ -7827,6 +11846,10 @@ function stopDailiesPolling() {
 }
 
 async function saveDailiesConfigPatch(patch) {
+    const prevCfg = Object.assign(
+        {},
+        state.dailiesConfig || (state.dailies && state.dailies.config) || (state.session && state.session.dailies_config) || {}
+    );
     const cfg = Object.assign(readDailiesConfigForm(), patch || {});
     state.dailiesConfig = cfg;
     renderUtilitiesDailies(state.session);
@@ -7835,12 +11858,18 @@ async function saveDailiesConfigPatch(patch) {
         try {
             const res = await api("/api/utilities/dailies/config", "POST", { config: cfg });
             if (cfg === state.dailiesConfig && res.dailies_config) {
+                if (state.dailiesUiError && state.dailiesUiError.startsWith("Config save failed:")) {
+                    state.dailiesUiError = "";
+                }
                 state.dailiesConfig = res.dailies_config;
+                if (state.session) state.session.dailies_config = res.dailies_config;
                 renderUtilitiesDailies(state.session);
             }
         } catch (error) {
             if (cfg === state.dailiesConfig) {
-                setBanner("util-dailies-error", `Config save failed: ${error.message}`, "error");
+                state.dailiesConfig = prevCfg;
+                state.dailiesUiError = `Config save failed: ${sanitizeText((error && error.message) || "Could not save.")}`;
+                renderUtilitiesDailies(state.session);
             }
         }
     });
@@ -7861,26 +11890,37 @@ function selectedDailyTasksFromUi() {
 }
 
 async function triggerDailiesRun() {
-    if (state.dailiesPending || state.dailies?.running || state.careerStarting || state.careerStopping || state.careerRefreshing ||
-        !state.session?.logged_in || state.session.runner?.running) return;
+    if (state.dailiesPending || (state.dailies && state.dailies.running) ||
+        state.careerStarting || state.careerStopping || state.careerRefreshing ||
+        !state.session || !state.session.logged_in || (state.session.runner && state.session.runner.running)) return;
     const tasks = selectedDailyTasksFromUi();
     if (tasks.length === 0) {
-        setBanner("util-dailies-error", "Select a task.", "error");
+        state.dailiesUiError = "Select a task.";
+        renderUtilitiesDailies(state.session);
         return;
     }
     const cfg = readDailiesConfigForm();
-    setBanner("util-dailies-error", "", "");
+    state.dailiesUiError = "";
+    state.dailiesRunTotal = tasks.length;
     await sendDailiesCommand("run", { tasks, config: cfg });
 }
 
 async function sendDailiesCommand(command, payload) {
     if (state.dailiesPending) return;
+    closeUtilitiesPicker();
     state.dailiesPending = true;
+    state.dailiesStarting = command === "run";
+    if (command === "stop") {
+        state.dailiesStopping = true;
+    }
+    state.dailiesUiError = "";
     renderUtilitiesDailies(state.session);
     try {
         if (command === "run" && state.dailiesSave) await state.dailiesSave;
-        if (!state.session?.logged_in) {
+        if (!state.session || !state.session.logged_in) {
             state.dailiesPending = false;
+            state.dailiesStarting = false;
+            if (command === "stop") state.dailiesStopping = false;
             return;
         }
         const res = await api(`/api/utilities/dailies/${command}`, "POST", payload);
@@ -7888,8 +11928,10 @@ async function sendDailiesCommand(command, payload) {
         applyDailies(res.dailies, command === "run");
     } catch (error) {
         state.dailiesPending = false;
+        state.dailiesStarting = false;
+        if (command === "stop") state.dailiesStopping = false;
+        state.dailiesUiError = sanitizeText((error && error.message) || "Command failed.");
         renderUtilitiesDailies(state.session);
-        setBanner("util-dailies-error", error.message, "error");
         fetchUtilitiesDailiesStatus();
     }
 }
@@ -7902,36 +11944,81 @@ function addLegendIcon(button, name) {
     button.prepend(icon);
 }
 
+function normalizePickerText(str) {
+    return String(str || "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase();
+}
+
 function bindUtilitiesPicker() {
     const dialog = $("daily-picker");
     const search = $("daily-search");
+    const searchWrap = search ? search.closest(".daily-search-wrap") : null;
+    const searchClear = $("daily-search-clear");
+    const closeBtn = $("daily-picker-close");
     const list = $("daily-options");
     const empty = $("daily-no-results");
     if (!dialog || !search || !list || !empty) return;
     let anchor = null;
 
-    function highlightChoiceText(span, fullText, query) {
+    const SEARCHABLE_IDS = new Set([
+        "util-legend-select",
+        "vet-target",
+        "vet-spark",
+        "cm-preset-select",
+        "cm-track-select",
+        "cm-course-select",
+    ]);
+
+    function pickerKindForSelect(selectId) {
+        if (selectId === "vet-spark") return "spark";
+        if (selectId === "vet-target") return "trainee";
+        if (selectId === "cm-preset-select") return "preset";
+        if (selectId === "cm-track-select") return "track";
+        if (selectId === "cm-course-select") return "course";
+        return "opponent";
+    }
+
+    function highlightChoiceText(span, fullText, normQuery) {
         span.replaceChildren();
-        if (!query) {
+        if (!normQuery) {
             span.textContent = fullText;
             return;
         }
-        const lower = fullText.toLowerCase();
-        const at = lower.indexOf(query);
+        let normStr = "";
+        const origStarts = [];
+        const origEnds = [];
+        for (let i = 0; i < fullText.length; i += 1) {
+            const ch = fullText[i];
+            const piece = ch.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+            for (let j = 0; j < piece.length; j += 1) {
+                normStr += piece[j];
+                origStarts.push(i);
+                origEnds.push(i + 1);
+            }
+        }
+        const at = normStr.indexOf(normQuery);
         if (at === -1) {
             span.textContent = fullText;
             return;
         }
+        const startIdx = origStarts[at];
+        const endIdx = origEnds[Math.min(origEnds.length - 1, at + normQuery.length - 1)];
         span.append(
-            document.createTextNode(fullText.slice(0, at)),
-            make("mark", "", fullText.slice(at, at + query.length)),
-            document.createTextNode(fullText.slice(at + query.length))
+            document.createTextNode(fullText.slice(0, startIdx)),
+            make("mark", "", fullText.slice(startIdx, endIdx)),
+            document.createTextNode(fullText.slice(endIdx))
         );
     }
 
-    function positionPicker() {
+    function positionPicker(fromViewport) {
         if (!dialog.open || !anchor) return;
         const rect = anchor.getBoundingClientRect();
+        if (anchor.disabled || (rect.width === 0 && rect.height === 0)) {
+            dialog.close();
+            return;
+        }
         const view = window.visualViewport;
         const viewTop = view ? view.offsetTop : 0;
         const viewLeft = view ? view.offsetLeft : 0;
@@ -7939,40 +12026,74 @@ function bindUtilitiesPicker() {
         const viewH = view ? view.height : window.innerHeight;
         const viewRight = viewLeft + viewW;
         const viewBottom = viewTop + viewH;
+        const insets = readSafeAreaInsets();
+        const padL = Math.max(8, Math.ceil(insets.left));
+        const padR = Math.max(8, Math.ceil(insets.right));
+        const padB = Math.max(8, Math.ceil(insets.bottom));
         const topbar = document.querySelector(".topbar");
         const tbRect = topbar ? topbar.getBoundingClientRect() : null;
         const topbarBottom = tbRect && tbRect.height > 0 && tbRect.bottom > 0 ? tbRect.bottom : 0;
-        const safeTop = Math.max(viewTop + 8, topbarBottom + 4);
-        if (rect.bottom <= topbarBottom || rect.top >= viewBottom || (rect.width === 0 && rect.height === 0)) {
+        const safeTop = Math.max(viewTop + Math.max(8, Math.ceil(insets.top)), topbarBottom + 4);
+        const focusInside = dialog.contains(document.activeElement);
+        if (!focusInside && document.activeElement !== search && !fromViewport && (rect.bottom <= topbarBottom || rect.top >= viewBottom)) {
             dialog.close();
             return;
         }
-        const minWidth = search.hidden ? 176 : 228;
-        const maxWidth = Math.max(160, viewW - 16);
-        const width = Math.min(maxWidth, Math.max(minWidth, Math.ceil(rect.width)));
+
+        if (!search.hidden && (viewW <= 600 || viewH <= 500)) {
+            dialog.classList.add("is-sheet");
+            const sheetTop = safeTop + 4;
+            const sheetMaxH = Math.max(120, viewBottom - safeTop - Math.max(12, padB));
+            const maxWidth = Math.max(160, viewW - padL - padR);
+            let sheetWidth;
+            let sheetLeft;
+            if (viewW <= 600) {
+                sheetWidth = maxWidth;
+                sheetLeft = viewLeft + padL;
+            } else {
+                sheetWidth = Math.min(maxWidth, Math.min(360, Math.max(292, Math.ceil(rect.width))));
+                const hasLegendIcon = Boolean(anchor.querySelector(".legend-icon"));
+                const desiredLeft = rect.left - (hasLegendIcon ? 10 : 0);
+                sheetLeft = Math.max(viewLeft + padL, Math.min(desiredLeft, viewRight - sheetWidth - padR));
+            }
+            dialog.style.left = Math.round(sheetLeft) + "px";
+            dialog.style.width = Math.round(sheetWidth) + "px";
+            dialog.style.top = Math.round(sheetTop) + "px";
+            dialog.style.maxHeight = Math.floor(sheetMaxH) + "px";
+            return;
+        }
+
+        dialog.classList.remove("is-sheet");
+        const pane = anchor.closest(".util-pane");
+        const paneRect = pane ? pane.getBoundingClientRect() : null;
+        const hasDetail = Boolean(list.querySelector("small"));
+        const minWidth = search.hidden ? (hasDetail ? 196 : 176) : (pane ? 284 : 292);
+        const maxWidth = Math.max(160, viewW - padL - padR);
+        const paneCap = paneRect ? Math.max(Math.ceil(rect.width), Math.floor(paneRect.width)) : maxWidth;
+        const width = Math.min(maxWidth, paneCap, Math.max(minWidth, Math.ceil(rect.width)));
         dialog.style.width = width + "px";
 
-        const pane = anchor.closest(".util-pane");
-        const rightBound = pane ? Math.min(viewRight - 8, pane.getBoundingClientRect().right) : (viewRight - 8);
-        const onRightHalf = (rect.left + rect.width * 0.5) > (viewLeft + viewW * 0.5);
-        let left = (onRightHalf || rect.left + width > rightBound)
+        const hasLegendIcon = Boolean(anchor.querySelector(".legend-icon"));
+        const desiredLeft = rect.left - (hasLegendIcon ? 10 : 0);
+        const rightBound = paneRect ? Math.min(viewRight - padR, paneRect.right) : (viewRight - padR);
+        let left = desiredLeft + width > rightBound
             ? (rect.right - width)
-            : rect.left;
-        left = Math.max(viewLeft + 8, Math.min(left, viewRight - width - 8));
+            : desiredLeft;
+        left = Math.max(viewLeft + padL, Math.min(left, rightBound - width));
         dialog.style.left = Math.round(left) + "px";
 
-        const availBelow = Math.max(0, viewBottom - rect.bottom - 12);
+        const availBelow = Math.max(0, viewBottom - rect.bottom - Math.max(12, padB));
         const availAbove = Math.max(0, rect.top - safeTop - 4);
         const up = availBelow < 220 && availAbove > availBelow;
-        const totalAvail = Math.max(0, viewBottom - safeTop - 16);
+        const totalAvail = Math.max(0, viewBottom - safeTop - Math.max(16, padB + 8));
         const preferred = up ? availAbove : availBelow;
         const maxH = Math.min(totalAvail, Math.max(preferred, Math.min(120, totalAvail)));
         dialog.style.maxHeight = Math.floor(maxH) + "px";
 
         const h = dialog.offsetHeight;
         let top = up ? (rect.top - h - 4) : (rect.bottom + 4);
-        if (top + h > viewBottom - 8) {
-            top = viewBottom - h - 8;
+        if (top + h > viewBottom - padB) {
+            top = viewBottom - h - padB;
         }
         if (top < safeTop) {
             top = safeTop;
@@ -7980,43 +12101,106 @@ function bindUtilitiesPicker() {
         dialog.style.top = Math.round(top) + "px";
     }
 
-    window.addEventListener("resize", positionPicker, { passive: true });
-    window.visualViewport?.addEventListener("resize", positionPicker, { passive: true });
-    window.visualViewport?.addEventListener("scroll", positionPicker, { passive: true });
+    const onViewportChange = () => positionPicker(true);
+    window.addEventListener("resize", onViewportChange, { passive: true });
+    if (window.visualViewport) {
+        window.visualViewport.addEventListener("resize", onViewportChange, { passive: true });
+        window.visualViewport.addEventListener("scroll", onViewportChange, { passive: true });
+    }
     document.addEventListener("scroll", (event) => {
-        if (dialog.open && !dialog.contains(event.target)) positionPicker();
+        if (dialog.open && !dialog.contains(event.target)) positionPicker(false);
     }, { capture: true, passive: true });
+    let swallowTimer = null;
+    let swallowHandler = null;
+    const clearSwallow = () => {
+        if (swallowTimer !== null) {
+            clearTimeout(swallowTimer);
+            swallowTimer = null;
+        }
+        if (swallowHandler) {
+            document.removeEventListener("click", swallowHandler, true);
+            swallowHandler = null;
+        }
+    };
     document.addEventListener("pointerdown", (event) => {
-        if (dialog.open && !dialog.contains(event.target) && (!anchor || !anchor.contains(event.target))) dialog.close();
+        clearSwallow();
+        if (dialog.open && !dialog.contains(event.target) && (!anchor || !anchor.contains(event.target))) {
+            dialog.close();
+            const hitOtherSelect = Boolean(event.target && event.target.closest && event.target.closest("button.line-select"));
+            if (!hitOtherSelect) {
+                swallowHandler = (clickEvent) => {
+                    clickEvent.preventDefault();
+                    clickEvent.stopPropagation();
+                    clearSwallow();
+                };
+                document.addEventListener("click", swallowHandler, true);
+                swallowTimer = setTimeout(clearSwallow, 400);
+            }
+        }
     });
     document.addEventListener("focusin", (event) => {
-        if (dialog.open && !dialog.contains(event.target) && event.target !== anchor) dialog.close();
+        if (dialog.open && !dialog.contains(event.target) && event.target !== anchor) {
+            dialog.close();
+        }
     });
     dialog.onclose = () => {
         if (!dialog.open) {
+            dialog.classList.remove("is-sheet");
             if (anchor) anchor.setAttribute("aria-expanded", "false");
             state.pickerAnchor = null;
         }
     };
-    search.oninput = () => {
-        const query = search.value.trim().toLowerCase();
+    const filterOptions = () => {
+        const rawQuery = search.value.trim();
+        const normQuery = normalizePickerText(rawQuery);
+        if (searchClear) searchClear.hidden = !search.value;
         for (const row of list.children) {
             const labelStr = row.dataset.label || row.textContent;
             const detailStr = row.dataset.detail || "";
-            const matched = (labelStr + " " + detailStr).toLowerCase().includes(query);
+            const normHay = row.dataset.normHay || normalizePickerText(labelStr + " " + detailStr);
+            const matched = !normQuery || normHay.includes(normQuery);
             row.hidden = !matched;
             const span = row.querySelector("span");
-            if (span && matched) highlightChoiceText(span, labelStr, query);
+            if (span && matched) highlightChoiceText(span, labelStr, normQuery);
         }
         const count = list.querySelectorAll("button:not([hidden])").length;
         empty.hidden = count > 0;
-        positionPicker();
+        positionPicker(true);
         list.scrollTop = 0;
     };
+    search.oninput = filterOptions;
+    if (searchClear) {
+        searchClear.addEventListener("click", () => {
+            search.value = "";
+            filterOptions();
+            search.focus({ preventScroll: true });
+        });
+    }
+    if (closeBtn) {
+        closeBtn.addEventListener("click", () => {
+            const returnTo = anchor;
+            dialog.close();
+            if (returnTo && typeof returnTo.focus === "function") {
+                returnTo.focus({ preventScroll: true });
+            }
+        });
+    }
     dialog.onkeydown = (event) => {
         const rows = [...list.querySelectorAll("button:not([hidden])")];
         const index = rows.indexOf(document.activeElement);
+        const activeRow = rows.find((r) => r.getAttribute("aria-selected") === "true") || null;
+
         if (event.key === "Tab") {
+            if (!search.hidden && document.activeElement === search && !event.shiftKey && rows.length) {
+                event.preventDefault();
+                (activeRow || rows[0]).focus({ preventScroll: true });
+                return;
+            }
+            if (!search.hidden && index >= 0 && event.shiftKey) {
+                event.preventDefault();
+                search.focus({ preventScroll: true });
+                return;
+            }
             event.preventDefault();
             const returnTo = anchor;
             dialog.close();
@@ -8025,34 +12209,101 @@ function bindUtilitiesPicker() {
         }
         if (event.key === "Enter" && event.target === search) {
             event.preventDefault();
-            if (rows.length) rows[0].click();
+            if (search.value.trim()) {
+                if (rows.length) rows[0].click();
+            } else if (activeRow) {
+                activeRow.click();
+            } else {
+                const returnTo = anchor;
+                dialog.close();
+                if (returnTo) returnTo.focus({ preventScroll: true });
+            }
             return;
         }
         if (event.key === "Escape") {
             event.preventDefault();
+            event.stopPropagation();
+            if (event.target === search && search.value) {
+                search.value = "";
+                filterOptions();
+                return;
+            }
             const returnTo = anchor;
             dialog.close();
             if (returnTo) returnTo.focus({ preventScroll: true });
+            return;
+        }
+        if ((event.key === "Home" || event.key === "End") && (search.hidden || event.target !== search)) {
+            if (!rows.length) return;
+            event.preventDefault();
+            const target = event.key === "Home" ? rows[0] : rows[rows.length - 1];
+            target.focus({ preventScroll: true });
+            target.scrollIntoView({ block: "nearest" });
             return;
         }
         if (event.key === "ArrowDown" || event.key === "ArrowUp") {
             event.preventDefault();
             if (!rows.length) return;
             if (index === -1) {
+                if (!search.value.trim() && activeRow) {
+                    const actIdx = rows.indexOf(activeRow);
+                    const nextIdx = event.key === "ArrowDown"
+                        ? (actIdx + 1) % rows.length
+                        : (actIdx - 1 + rows.length) % rows.length;
+                    const pickRow = rows[nextIdx] || activeRow;
+                    pickRow.focus({ preventScroll: true });
+                    pickRow.scrollIntoView({ block: "nearest" });
+                    return;
+                }
                 const firstOrLast = event.key === "ArrowDown" ? rows[0] : rows[rows.length - 1];
-                if (firstOrLast) firstOrLast.focus();
+                if (firstOrLast) {
+                    firstOrLast.focus({ preventScroll: true });
+                    firstOrLast.scrollIntoView({ block: "nearest" });
+                }
                 return;
             }
             const next = index + (event.key === "ArrowDown" ? 1 : -1);
             if (next < 0 && !search.hidden) {
-                search.focus();
+                search.focus({ preventScroll: true });
             } else {
-                rows[(next + rows.length) % rows.length]?.focus();
+                const target = rows[(next + rows.length) % rows.length];
+                if (target) {
+                    target.focus({ preventScroll: true });
+                    target.scrollIntoView({ block: "nearest" });
+                }
+            }
+            return;
+        }
+        if (event.key && event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+            if (search.hidden) {
+                if (!rows.length) return;
+                const ch = normalizePickerText(event.key);
+                if (!ch) return;
+                const start = index >= 0 ? index + 1 : 0;
+                for (let offset = 0; offset < rows.length; offset += 1) {
+                    const candidate = rows[(start + offset) % rows.length];
+                    const normLbl = normalizePickerText(candidate.dataset.label || candidate.textContent);
+                    if (normLbl.startsWith(ch)) {
+                        event.preventDefault();
+                        candidate.focus({ preventScroll: true });
+                        candidate.scrollIntoView({ block: "nearest" });
+                        return;
+                    }
+                }
+            } else if (event.target !== search) {
+                event.preventDefault();
+                search.focus({ preventScroll: true });
+                search.value += event.key;
+                filterOptions();
             }
         }
     };
-    for (const select of document.querySelectorAll(".daily-task select, #veterans select")) {
-        const trigger = make("button", "line-select");
+
+    for (const select of document.querySelectorAll(".daily-task select, #veterans select, #cm-panel select.cm-select")) {
+        const triggerClasses = ["line-select"];
+        if (select.classList.contains("cm-select")) triggerClasses.push("cm-select");
+        if (select.classList.contains("cm-select-sm")) triggerClasses.push("cm-select-sm");
+        const trigger = make("button", triggerClasses.join(" "));
         const wrapLabel = select.closest("label");
         const label = select.getAttribute("aria-label")
             || (wrapLabel && wrapLabel.firstChild ? wrapLabel.firstChild.textContent.trim() : "");
@@ -8063,7 +12314,7 @@ function bindUtilitiesPicker() {
                 explicitLbl.htmlFor = trigger.id;
             }
         }
-        trigger.setAttribute("aria-haspopup", "dialog");
+        trigger.setAttribute("aria-haspopup", "listbox");
         trigger.setAttribute("aria-controls", dialog.id);
         trigger.setAttribute("aria-expanded", "false");
         select.hidden = true;
@@ -8078,33 +12329,53 @@ function bindUtilitiesPicker() {
                 }
             });
         }
+        trigger.addEventListener("keydown", (event) => {
+            if (!dialog.open && !trigger.disabled && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+                event.preventDefault();
+                trigger.click();
+            }
+        });
         trigger.onclick = () => {
             if (dialog.open) {
                 const same = anchor === trigger;
                 dialog.close();
                 if (same) return;
             }
-            anchor?.setAttribute("aria-expanded", "false");
+            if (anchor) anchor.setAttribute("aria-expanded", "false");
             anchor = trigger;
             state.pickerAnchor = trigger;
             trigger.setAttribute("aria-expanded", "true");
             dialog.setAttribute("aria-label", label);
-            search.hidden = !["util-legend-select", "vet-target", "vet-spark"].includes(select.id);
-            const kind = select.id === "vet-spark" ? "spark" : select.id === "vet-target" ? "trainee" : "opponent";
+            const searchable = SEARCHABLE_IDS.has(select.id);
+            search.hidden = !searchable;
+            if (searchWrap) searchWrap.hidden = !searchable;
+            const kind = pickerKindForSelect(select.id);
+            const pendingPairs = select.dataset.pendingPairs === "1";
             search.setAttribute("aria-label", "Find " + kind);
+            search.placeholder = pendingPairs ? "Choose trainee for Pairs" : ("Find " + kind);
             empty.textContent = "No matching " + kind + "s";
             search.value = "";
+            if (searchClear) searchClear.hidden = true;
             empty.hidden = true;
             list.replaceChildren();
             for (const option of select.options) {
-                const [rawName, rawDetail] = option.textContent.split(" · ");
+                if (option.disabled) continue;
+                if (pendingPairs && option.value === "") continue;
+                const fullOpt = String(option.textContent || "");
+                const sepIdx = fullOpt.indexOf(" · ");
+                const rawName = sepIdx >= 0 ? fullOpt.slice(0, sepIdx) : fullOpt;
+                const rawDetail = sepIdx >= 0 ? fullOpt.slice(sepIdx + 3) : "";
                 const name = sanitizeText(rawName);
-                const detail = rawDetail ? sanitizeText(rawDetail) : "";
+                const rawDetailClean = rawDetail ? sanitizeText(rawDetail) : "";
+                const extraDetail = option.dataset && option.dataset.pickerDetail ? sanitizeText(option.dataset.pickerDetail) : "";
+                const detail = rawDetailClean && extraDetail ? rawDetailClean + " · " + extraDetail : (rawDetailClean || extraDetail);
                 const row = make("button", "daily-choice");
                 row.type = "button";
+                row.setAttribute("role", "option");
                 row.dataset.label = name;
                 row.dataset.detail = detail;
-                row.setAttribute("aria-pressed", String(option.selected));
+                row.dataset.normHay = normalizePickerText(name + " " + detail);
+                row.setAttribute("aria-selected", String(option.selected));
                 row.append(make("span", "", name));
                 if (select.id === "util-legend-select") addLegendIcon(row, name);
                 if (select.id === "vet-target" && option.value) veteranDesk.addIcon(row, option.value);
@@ -8118,9 +12389,9 @@ function bindUtilitiesPicker() {
                 };
                 list.append(row);
             }
-            const current = list.querySelector('[aria-pressed="true"]');
+            const current = list.querySelector('[aria-selected="true"]') || list.firstElementChild;
             dialog.show();
-            positionPicker();
+            positionPicker(false);
             if (!search.hidden && window.matchMedia && window.matchMedia("(pointer: fine)").matches) {
                 search.focus({ preventScroll: true });
             } else if (current) {
@@ -8138,55 +12409,102 @@ function bindUtilitiesPicker() {
 function bindUtilitiesEvents() {
     bindUtilitiesPicker();
     veteranDesk.bind();
+
+    const savedDailyTasks = readSavedDailyTasks();
+    const dailyTaskBoxes = Array.from(document.querySelectorAll("[data-daily-task]"));
+    if (savedDailyTasks !== null) {
+        const savedSet = new Set(savedDailyTasks);
+        for (const box of dailyTaskBoxes) {
+            box.checked = savedSet.has(String(box.dataset.dailyTask || ""));
+        }
+    }
+    const persistCheckedTasks = () => {
+        const checkedKeys = dailyTaskBoxes
+            .filter((b) => b.checked)
+            .map((b) => String(b.dataset.dailyTask || ""))
+            .filter(Boolean);
+        saveDailyTasks(checkedKeys);
+    };
+    for (const box of dailyTaskBoxes) {
+        box.addEventListener("change", () => {
+            persistCheckedTasks();
+            if (state.dailiesUiError === "Select a task." && selectedDailyTasksFromUi().length > 0) {
+                state.dailiesUiError = "";
+                renderUtilitiesDailies(state.session);
+            } else {
+                updateCareerControls();
+            }
+        });
+    }
+
     const refreshBtn = $("util-account-refresh-btn");
     if (refreshBtn) {
-        const flashUpdated = () => {
-            const now = new Date();
-            const hh = String(now.getHours()).padStart(2, "0");
-            const mm = String(now.getMinutes()).padStart(2, "0");
-            refreshBtn.dataset.refreshedTitle = `Refreshed ${hh}:${mm}`;
+        const flashUpdated = (folio) => {
+            refreshBtn.dataset.refreshedTitle = `Refreshed ${formatHhMm()}`;
             refreshBtn.title = refreshBtn.dataset.refreshedTitle;
             refreshBtn.textContent = "Updated";
+            const live = $("util-refresh-live");
+            if (live) {
+                live.textContent = folio === "veterans" ? "Veterans updated." : "Account updated.";
+            }
             clearTimeout(state.utilRefreshFlashTimer);
             state.utilRefreshFlashTimer = setTimeout(() => {
                 state.utilRefreshFlashTimer = null;
-                if (!state.careerRefreshing && refreshBtn.textContent === "Updated") {
+                if (!state.careerRefreshing && !state.utilVetRefreshing && refreshBtn.textContent === "Updated") {
                     refreshBtn.textContent = "Refresh";
                 }
             }, 1800);
         };
         refreshBtn.addEventListener("click", async () => {
             if (refreshBtn.disabled) return;
+            const reqFolio = state.utilitiesFolio;
+            const reqSeq = ++state.utilRefreshSeq;
             clearTimeout(state.utilRefreshFlashTimer);
             state.utilRefreshFlashTimer = null;
-            refreshBtn.disabled = true;
-            refreshBtn.textContent = "Refreshing…";
             setBanner("util-account-feedback", "", "");
             let flashed = false;
             try {
-                if (state.utilitiesFolio === "veterans") {
-                    await veteranDesk.load(true);
-                    const vetNotice = $("vet-notice");
-                    const hadErr = Boolean(vetNotice && vetNotice.textContent && vetNotice.textContent.toLowerCase().includes("load veterans"));
-                    if (!hadErr) {
-                        flashUpdated();
+                if (reqFolio === "veterans") {
+                    state.utilVetRefreshing = true;
+                    updateCareerControls();
+                    let vetRes;
+                    try {
+                        vetRes = await veteranDesk.load(true);
+                    } finally {
+                        state.utilVetRefreshing = false;
+                    }
+                    if (reqSeq !== state.utilRefreshSeq || state.utilitiesFolio !== reqFolio || state.selectedTab !== "utilities") {
+                        return;
+                    }
+                    if (vetRes && vetRes.ok === true) {
+                        flashUpdated("veterans");
                         flashed = true;
+                    } else if (vetRes && !vetRes.skipped && vetRes.error) {
+                        setBanner("util-account-feedback", vetRes.error, "error");
                     }
                     return;
                 }
-                const res = await refreshCareer();
+                const res = await refreshCareer({
+                    fallbackError: "Couldn't refresh account.",
+                    silentCareerStatus: true,
+                });
+                if (reqSeq !== state.utilRefreshSeq || state.utilitiesFolio !== reqFolio || state.selectedTab !== "utilities") {
+                    return;
+                }
                 if (res && res.ok) {
-                    flashUpdated();
+                    flashUpdated(reqFolio);
                     flashed = true;
                 } else if (!res || !res.skipped) {
                     const errMsg = (res && res.error)
-                        || (state.session && state.session.refresh_error ? String(state.session.refresh_error) : "Couldn’t refresh account.");
+                        || (state.session && state.session.refresh_error ? String(state.session.refresh_error) : "Couldn't refresh account.");
                     setBanner("util-account-feedback", errMsg, "error");
                 }
             } catch (error) {
-                setBanner("util-account-feedback", `Refresh failed: ${error.message}`, "error");
+                if (reqSeq === state.utilRefreshSeq && state.utilitiesFolio === reqFolio && state.selectedTab === "utilities") {
+                    setBanner("util-account-feedback", `Refresh failed: ${error.message}`, "error");
+                }
             } finally {
-                if (!flashed) {
+                if (!flashed && reqSeq === state.utilRefreshSeq && !state.utilRefreshFlashTimer) {
                     refreshBtn.textContent = "Refresh";
                 }
                 updateCareerControls();
@@ -8209,7 +12527,19 @@ function bindUtilitiesEvents() {
     ]) {
         const el = $(id);
         if (el) {
-            el.addEventListener("change", () => saveDailiesConfigPatch({}));
+            el.addEventListener("change", () => {
+                const row = el.closest(".daily-task");
+                const box = row ? row.querySelector("[data-daily-task]") : null;
+                if (box && !box.checked && !box.disabled) {
+                    box.checked = true;
+                    persistCheckedTasks();
+                    if (state.dailiesUiError === "Select a task.") {
+                        state.dailiesUiError = "";
+                    }
+                    updateCareerControls();
+                }
+                saveDailiesConfigPatch({});
+            });
         }
     }
     const runSelBtn = $("util-dailies-run-selected-btn");

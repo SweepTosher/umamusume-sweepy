@@ -1953,10 +1953,13 @@ class LocalHttpServer(
                 while (true) {
                     val line = reader.readLine() ?: break
                     var outLine = line
+                    var skipLine = false
                     if (line.startsWith("data:")) {
                         runCatching {
                             val ev = JsonCodec.decodeMap(line.substring(5).trim())
-                            if (ev["type"] == "done") {
+                            if (ev["type"] == "stage") {
+                                skipLine = true
+                            } else if (ev["type"] == "done") {
                                 val respObj = JsonCodec.asMap(ev["response"])
                                 if (respObj != null) {
                                     engine.uqlCachePut(payload, respObj)
@@ -1966,6 +1969,7 @@ class LocalHttpServer(
                             }
                         }
                     }
+                    if (skipLine) continue
                     val lineBytes = (outLine + "\n").toByteArray(Charsets.UTF_8)
                     total += lineBytes.size
                     if (total > UQL_MAX_RESPONSE_BYTES * 2) break

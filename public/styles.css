@@ -235,6 +235,7 @@ a:focus-visible,
 #cm-title:focus:not(:focus-visible),
 #daily-search:focus:not(:focus-visible),
 #vet-code:focus:not(:focus-visible),
+#vet-uql-raw:focus:not(:focus-visible),
 #parent-shop-search:focus:not(:focus-visible) {
   outline: none;
 }
@@ -7476,6 +7477,48 @@ body:has(#parent-turn-modal:not([hidden])) {
   color: #f4d29a;
 }
 
+.vet-uql-drawer {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 0 12px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(244, 224, 200, 0.08);
+}
+
+.vet-uql-drawer[hidden] {
+  display: none;
+}
+
+.vet-uql-drawer label[for="vet-uql-raw"] {
+  white-space: nowrap;
+  color: #8f7c6c;
+}
+
+#vet-uql-raw {
+  box-sizing: border-box;
+  width: 100%;
+  resize: none;
+  min-height: 28px;
+  max-height: 120px;
+  padding: 2px 0 4px;
+  border: 0;
+  border-radius: 0;
+  color: #f0dec8;
+  background: none;
+  font: 400 var(--t-ctrl)/1.45 var(--f-mono);
+  caret-color: #f6be6b;
+  outline: none;
+}
+
+#vet-uql-raw:focus-visible {
+  outline: none;
+}
+
+.vet-uql-bar:has(#vet-uql-raw:focus) {
+  border-bottom-color: #bc8a4b;
+}
+
 .vet-hint-group {
   padding: 8px 14px 4px;
   font: 600 10px/1.3 var(--f-mono);
@@ -11448,6 +11491,11 @@ body:has(#parent-turn-modal:not([hidden])) {
 
   .vet-uql-actions button {
     min-height: 34px;
+  }
+
+  #vet-uql-raw {
+    font-size: 16px;
+    min-height: 32px;
   }
 
   #vet-hints {

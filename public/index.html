@@ -624,10 +624,14 @@
                                         <div class="vet-uql-main">
                                             <span id="vet-uql-status" class="vet-uql-status" role="status" aria-live="polite"></span>
                                             <div id="vet-uql-actions" class="vet-uql-actions" hidden>
-                                                <button id="vet-uql-tweak-btn" class="text-btn" type="button" title="Edit generated UQL">Tweak</button>
+                                                <button id="vet-uql-tweak-btn" class="text-btn" type="button" aria-expanded="false" aria-controls="vet-uql-drawer" title="Edit generated UQL">Tweak</button>
                                                 <button id="vet-uql-copy-btn" class="text-btn" type="button" title="Copy UQL">Copy</button>
                                                 <button id="vet-uql-pin-btn" class="text-btn" type="button">Save</button>
                                             </div>
+                                        </div>
+                                        <div id="vet-uql-drawer" class="vet-uql-drawer" hidden>
+                                            <label for="vet-uql-raw" class="field-lbl">UQL</label>
+                                            <textarea id="vet-uql-raw" rows="1" aria-label="Edit UQL filter" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
                                         </div>
                                     </div>
                                     <div id="vet-filters" hidden>

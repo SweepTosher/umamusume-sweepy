@@ -13,7 +13,6 @@ const veteranDesk = (() => {
     const aiStates = {cleanup:null,roster:null,pairs:null};
     let activeUqlController = null;
     let uqlBusy = false;
-    let uqlStageText = "";
     let uqlNetError = "";
     let uqlCooldownUntil = 0;
     let uqlCooldownTimer = null;
@@ -80,7 +79,6 @@ const veteranDesk = (() => {
             activeUqlController = null;
         }
         uqlBusy = false;
-        uqlStageText = "";
     }
     function clearCopyUqlTimer() {
         if (copyUqlTimer !== null) {
@@ -94,7 +92,7 @@ const veteranDesk = (() => {
         const codeEl = get("code");
         const typed = codeEl ? codeEl.value.trim() : "";
         if (ai) {
-            const liveUql = ai.rawEditing ? typed : ai.uql;
+            const liveUql = String(ai.uql || "").trim();
             if (!liveUql) return null;
             const tweaked = Boolean(ai.originalUql && liveUql !== ai.originalUql);
             return {
@@ -123,11 +121,19 @@ const veteranDesk = (() => {
         persistSavedQueries();
         renderUqlBar("");
     }
+    function resizeUqlRaw() {
+        const rawEl = get("uql-raw");
+        if (rawEl && rawEl.offsetWidth) {
+            rawEl.style.height = "auto";
+            rawEl.style.height = rawEl.scrollHeight + "px";
+        }
+    }
     function syncUqlActions(ai, tweakBtn, copyBtn, pinBtn) {
         const hasLiveUql = Boolean(ai && ai.uql);
         if (tweakBtn) {
-            tweakBtn.textContent = ai.rawEditing ? "Prompt" : "Tweak";
-            tweakBtn.classList.toggle("is-active", Boolean(ai.rawEditing));
+            tweakBtn.textContent = "Tweak";
+            tweakBtn.classList.toggle("is-active", Boolean(ai.tweakOpen));
+            tweakBtn.setAttribute("aria-expanded", String(Boolean(ai.tweakOpen)));
             tweakBtn.disabled = false;
         }
         if (copyBtn) {
@@ -146,29 +152,42 @@ const veteranDesk = (() => {
         const tweakBtn = get("uql-tweak-btn");
         const pinBtn = get("uql-pin-btn");
         const copyBtn = get("uql-copy-btn");
+        const drawerEl = get("uql-drawer");
+        const rawEl = get("uql-raw");
         if (!bar || !statusEl || !actionsEl) return;
         const uqlOn = uqlEnabled();
         const ai = aiStates[modeName()];
         const show = uqlOn && !reviewing && (uqlBusy || Boolean(uqlNetError) || Boolean(ai));
         bar.hidden = !show;
-        if (!show) return;
+        if (!show) {
+            if (drawerEl) drawerEl.hidden = true;
+            return;
+        }
         statusEl.classList.remove("is-error", "is-cached");
         statusEl.textContent = "";
         actionsEl.hidden = true;
+        if (drawerEl) drawerEl.hidden = true;
         if (uqlBusy) {
-            statusEl.textContent = uqlStageText || "Filtering...";
+            statusEl.textContent = "Loading...";
             return;
         }
         if (uqlNetError) {
             statusEl.classList.add("is-error");
             statusEl.textContent = uqlNetError;
-            if (ai && (ai.uql || ai.rawEditing)) {
+            if (ai && (ai.uql || ai.tweakOpen)) {
                 actionsEl.hidden = false;
                 syncUqlActions(ai, tweakBtn, copyBtn, pinBtn);
+                if (drawerEl && rawEl) {
+                    drawerEl.hidden = !ai.tweakOpen;
+                    if (ai.tweakOpen) {
+                        if (document.activeElement !== rawEl && rawEl.value !== ai.uql) rawEl.value = ai.uql;
+                        resizeUqlRaw();
+                    }
+                }
             }
             return;
         }
-        if (ai && (ai.refusal || (!ai.uql && !ai.rawEditing))) {
+        if (ai && (ai.refusal || (!ai.uql && !ai.tweakOpen))) {
             statusEl.classList.add("is-error");
             let msg = cleanText(ai.answer || "Could not build a parent filter from that prompt.");
             if (ranked && /\b1[0-8]\s*(?:\*|★|stars?)\b/i.test(ai.prompt || "")) {
@@ -177,16 +196,27 @@ const veteranDesk = (() => {
             statusEl.textContent = msg;
             return;
         }
-        if (ai && (ai.uql || ai.rawEditing)) {
+        if (ai && (ai.uql || ai.tweakOpen)) {
+            const isEdited = Boolean(ai.originalUql && ai.uql && ai.uql !== ai.originalUql);
             if (compileErr) {
                 statusEl.classList.add("is-error");
                 statusEl.textContent = cleanText(compileErr);
+            } else if (isEdited) {
+                statusEl.classList.add("is-cached");
+                statusEl.textContent = "Edited";
             } else if (ai.cached) {
                 statusEl.classList.add("is-cached");
                 statusEl.textContent = "Cached";
             }
             actionsEl.hidden = false;
             syncUqlActions(ai, tweakBtn, copyBtn, pinBtn);
+            if (drawerEl && rawEl) {
+                drawerEl.hidden = !ai.tweakOpen;
+                if (ai.tweakOpen) {
+                    if (document.activeElement !== rawEl && rawEl.value !== ai.uql) rawEl.value = ai.uql;
+                    resizeUqlRaw();
+                }
+            }
         }
     }
     function applyAiResult(mode, promptText, data) {
@@ -202,13 +232,15 @@ const veteranDesk = (() => {
             answer: typeof data?.answer === "string" ? data.answer : "",
             cached: Boolean(data?.cached),
             wasCached: Boolean(data?.cached),
-            rawEditing: false,
+            tweakOpen: false,
         };
         aiStates[mode] = nextAi;
         queries[mode] = promptText;
         if (modeName() === mode) {
             const codeEl = get("code");
             if (codeEl && codeEl.value.trim() !== promptText) codeEl.value = promptText;
+            const rawEl = get("uql-raw");
+            if (rawEl) rawEl.value = cleanUql;
             selected = expanded = comparing = null;
             if (get("list")) get("list").scrollTop = 0;
             if (get("removals")) get("removals").scrollTop = 0;
@@ -225,7 +257,6 @@ const veteranDesk = (() => {
         activeUqlController = controller;
         uqlBusy = true;
         uqlNetError = "";
-        uqlStageText = tweakFeedback ? "Refining parent filter..." : "Resolving Umamusume DB...";
         if (get("hints")) get("hints").hidden = true;
         render();
         const payload = {prompt: cleanPrompt};
@@ -293,11 +324,7 @@ const veteranDesk = (() => {
                 let ev;
                 try { ev = JSON.parse(jsonStr); } catch (err) { return; }
                 if (!ev || typeof ev !== "object") return;
-                if (ev.type === "stage") {
-                    uqlStageText = cleanText(ev.label || "Building parent filter...");
-                    const stEl = get("uql-status");
-                    if (stEl) stEl.textContent = uqlStageText;
-                } else if (ev.type === "done" && ev.response) {
+                if (ev.type === "done" && ev.response) {
                     finalData = ev.response;
                 } else if (ev.type === "error") {
                     streamErr = cleanText(ev.detail || "Translation failed.");
@@ -335,7 +362,6 @@ const veteranDesk = (() => {
             if (activeUqlController !== controller) return;
             activeUqlController = null;
             uqlBusy = false;
-            uqlStageText = "";
             if (err && err.name === "AbortError") {
                 render();
                 return;
@@ -1853,20 +1879,23 @@ const veteranDesk = (() => {
         const typedVal = code ? code.value.trim() : "";
         let compiledLocally = false;
         let aiCompileErr = "";
+        const rawEl = get("uql-raw");
+        if (rawEl) rawEl.removeAttribute("aria-invalid");
         if (uqlOn && uql && !reviewing) {
-            if (activeAi && activeAi.uql && !activeAi.rawEditing && typedVal === activeAi.prompt) {
+            if (activeAi && activeAi.uql) {
                 try {
                     query = uql.compile(activeAi.uql, targetInput.value);
                 } catch (e) {
                     aiCompileErr = e.message;
+                    if (rawEl && activeAi.tweakOpen) rawEl.setAttribute("aria-invalid", "true");
                     query = {match:()=>null, groups:new Set()};
                 }
-            } else if (typedVal) {
+            } else if (typedVal && !activeAi) {
                 try {
                     query = uql.compile(typedVal, targetInput.value);
                     compiledLocally = true;
                 } catch (e) {
-                    if (looksLikeRawUql(typedVal) || (activeAi && activeAi.rawEditing)) {
+                    if (looksLikeRawUql(typedVal)) {
                         error.textContent = e.message;
                         error.hidden = false;
                         code.setAttribute("aria-invalid", "true");
@@ -1875,18 +1904,17 @@ const veteranDesk = (() => {
                 }
             }
         }
-        const usingActiveAi = Boolean(activeAi && activeAi.uql && !activeAi.rawEditing && typedVal === activeAi.prompt);
-        const rawTweaking = Boolean(activeAi && activeAi.rawEditing);
+        const promptUnchanged = Boolean(activeAi && typedVal === activeAi.prompt && !activeAi.refusal);
         if (get("stop")) {
             get("stop").hidden = !uqlOn || !uqlBusy;
             get("stop").disabled = !uqlOn;
         }
         if (get("ask")) {
-            get("ask").hidden = !uqlOn || uqlBusy || !typedVal || compiledLocally || usingActiveAi || rawTweaking;
+            get("ask").hidden = !uqlOn || uqlBusy || !typedVal || compiledLocally || promptUnchanged;
             get("ask").disabled = !uqlOn || uqlBusy;
         }
         if (get("erase")) {
-            get("erase").hidden = !uqlOn || uqlBusy || (!typedVal && !(activeAi && (activeAi.uql || activeAi.rawEditing)));
+            get("erase").hidden = !uqlOn || uqlBusy || (!typedVal && !(activeAi && (activeAi.uql || activeAi.tweakOpen)));
             get("erase").disabled = !uqlOn;
         }
         renderUqlBar(aiCompileErr);
@@ -2094,6 +2122,7 @@ const veteranDesk = (() => {
             uqlNetError = "";
             aiStates.pairs = null;
             if (get("code")) get("code").value = queries.pairs = "";
+            if (get("uql-raw")) get("uql-raw").value = "";
             if (get("hints")) get("hints").hidden = true;
             for (const id of ["status","scope","min","spark"]) {
                 if (get(id)) get(id).selectedIndex = 0;
@@ -2112,6 +2141,7 @@ const veteranDesk = (() => {
         uqlNetError = "";
         aiStates.cleanup = aiStates.pairs = aiStates.roster = null;
         if (get("code")) get("code").value=queries.cleanup=queries.pairs=queries.roster="";
+        if (get("uql-raw")) get("uql-raw").value = "";
         if (get("hints")) get("hints").hidden=true;
         for (const id of ["status","target","scope","min","sort","spark"]) {
             if (get(id)) get(id).selectedIndex = 0;
@@ -2141,6 +2171,18 @@ const veteranDesk = (() => {
         if (uqlBusy) {
             abortUqlRequest();
             render();
+            return true;
+        }
+        const curAi = aiStates[modeName()];
+        if (curAi && curAi.tweakOpen) {
+            const rawEl = get("uql-raw");
+            if (rawEl && !rawEl.value.trim() && curAi.originalUql) {
+                curAi.uql = curAi.originalUql;
+                rawEl.value = curAi.uql;
+            }
+            curAi.tweakOpen = false;
+            render();
+            get("uql-tweak-btn")?.focus({preventScroll:true});
             return true;
         }
         const hints = get("hints");
@@ -2226,10 +2268,12 @@ const veteranDesk = (() => {
                                     answer: "",
                                     cached: true,
                                     wasCached: true,
-                                    rawEditing: false,
+                                    tweakOpen: false,
                                 };
                                 code.value = item.text;
                                 queries[mode] = item.text;
+                                const rawEl = get("uql-raw");
+                                if (rawEl) rawEl.value = item.uql;
                                 hints.hidden = true;
                                 render();
                             } else {
@@ -2249,32 +2293,6 @@ const veteranDesk = (() => {
                 hints.hidden = !hints.childElementCount;
                 return;
             }
-            const activeAi = aiStates[modeName()];
-            if (!activeAi || !activeAi.rawEditing) return;
-            const menu=uql.suggest(code.value.slice(0,end),cleanup,ranked);
-            if (!menu?.values.length) return;
-            const fragment=code.value.slice(menu.from,end).trim().toLowerCase();
-            hints.classList.toggle("vet-completing",end===code.value.length && !!fragment &&
-                menu.values.some(value=>value.toLowerCase().startsWith(fragment)) &&
-                !menu.values.some(value=>value.toLowerCase()===fragment));
-            for (const value of menu.values) {
-                const option=button(value,()=>{
-                    if (!uqlEnabled()) return;
-                    const bracket=code.value.slice(menu.from).match(/^\[(?:[^\[\]]|\[[^\]]*\])*\]/);
-                    const to=Math.max(code.selectionEnd,bracket ? menu.from+bracket[0].length : end);
-                    const space=/^(?:Main|GP[12]?|P[12]?|does not have|.+ (?:=|has))$/i.test(value) && !/\s/.test(code.value[to] || "");
-                    code.setRangeText(value+(space ? " " : ""),menu.from,to,"end");
-                    code.focus();
-                    code.oninput();
-                    hints.hidden=true;
-                });
-                option.tabIndex=-1;
-                option.setAttribute("role","option");
-                option.id="vet-option-"+hints.children.length;
-                option.onmousedown=e=>e.preventDefault();
-                hints.append(option);
-            }
-            hints.hidden=false;
         }
         code.onfocus=code.onclick=()=>{
             if (!uqlEnabled()) {
@@ -2315,22 +2333,19 @@ const veteranDesk = (() => {
                 const raw=code.value.trim();
                 if (!raw) { code.blur(); return; }
                 const curAi = aiStates[modeName()];
-                if (curAi && curAi.uql && !curAi.rawEditing && raw === curAi.prompt) {
+                if (curAi && curAi.uql && !curAi.refusal && raw === curAi.prompt) {
                     hints.hidden=true;
                     code.blur();
                     return;
                 }
                 let localOk = false;
-                try {
-                    uql.compile(raw, get("target") ? get("target").value : "");
-                    localOk = true;
-                } catch (err) {
-                    localOk = false;
-                }
-                if (curAi && curAi.rawEditing) {
-                    hints.hidden=true;
-                    if (localOk) code.blur();
-                    return;
+                if (!curAi) {
+                    try {
+                        uql.compile(raw, get("target") ? get("target").value : "");
+                        localOk = true;
+                    } catch (err) {
+                        localOk = false;
+                    }
                 }
                 if (localOk) {
                     hints.hidden=true;
@@ -2359,13 +2374,10 @@ const veteranDesk = (() => {
             const mode = modeName();
             const curAi = aiStates[mode];
             uqlNetError = "";
-            if (curAi) {
-                if (curAi.rawEditing) {
-                    curAi.uql = code.value.trim();
-                    curAi.cached = Boolean(curAi.wasCached && curAi.uql === curAi.originalUql);
-                } else if (code.value.trim() !== curAi.prompt) {
-                    aiStates[mode] = null;
-                }
+            if (curAi && !code.value.trim()) {
+                aiStates[mode] = null;
+            } else if (curAi && curAi.refusal && code.value.trim() !== curAi.prompt) {
+                aiStates[mode] = null;
             }
             queries[mode] = code.value;
             selected=expanded=comparing=null;
@@ -2373,6 +2385,41 @@ const veteranDesk = (() => {
             render();
             suggest();
         };
+        const rawEl = get("uql-raw");
+        if (rawEl) {
+            rawEl.oninput=()=>{
+                const ai = aiStates[modeName()];
+                if (!ai || !uqlEnabled()) return;
+                uqlNetError = "";
+                ai.uql = rawEl.value.trim();
+                ai.cached = Boolean(ai.wasCached && ai.uql === ai.originalUql);
+                selected=expanded=comparing=null;
+                get("list").scrollTop=get("removals").scrollTop=0;
+                resizeUqlRaw();
+                render();
+            };
+            rawEl.onkeydown=e=>{
+                if (e.isComposing) return;
+                if (e.key === "Escape") {
+                    e.preventDefault();
+                    const ai = aiStates[modeName()];
+                    if (ai) {
+                        if (!rawEl.value.trim() && ai.originalUql) {
+                            ai.uql = ai.originalUql;
+                            rawEl.value = ai.uql;
+                        }
+                        ai.tweakOpen = false;
+                        render();
+                    }
+                    get("uql-tweak-btn")?.focus({preventScroll:true});
+                    return;
+                }
+                if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    rawEl.blur();
+                }
+            };
+        }
         if (get("ask")) {
             get("ask").onclick=()=>{
                 if (!uqlEnabled() || uqlBusy) return;
@@ -2407,30 +2454,31 @@ const veteranDesk = (() => {
         if (get("uql-tweak-btn")) {
             get("uql-tweak-btn").onclick=()=>{
                 const ai = aiStates[modeName()];
-                if (!ai || (!ai.uql && !ai.rawEditing) || uqlBusy) return;
-                if (ai.rawEditing) {
-                    const edited = code.value.trim();
+                if (!ai || (!ai.uql && !ai.tweakOpen) || uqlBusy) return;
+                const rawInput = get("uql-raw");
+                if (ai.tweakOpen) {
+                    const edited = rawInput ? rawInput.value.trim() : ai.uql;
                     if (edited) ai.uql = edited;
                     else if (ai.originalUql) ai.uql = ai.originalUql;
                     ai.cached = Boolean(ai.wasCached && ai.uql === ai.originalUql);
-                    ai.rawEditing = false;
-                    code.value = ai.prompt;
+                    ai.tweakOpen = false;
                 } else {
-                    ai.rawEditing = true;
-                    code.value = ai.uql;
+                    ai.tweakOpen = true;
+                    if (rawInput) rawInput.value = ai.uql;
                 }
-                queries[modeName()] = code.value;
                 render();
-                if (ai.rawEditing) {
-                    code.focus();
-                    code.setSelectionRange(code.value.length, code.value.length);
+                if (ai.tweakOpen && rawInput) {
+                    resizeUqlRaw();
+                    rawInput.focus();
+                    rawInput.setSelectionRange(rawInput.value.length, rawInput.value.length);
                 }
             };
         }
         if (get("uql-copy-btn")) {
             get("uql-copy-btn").onclick=async ()=>{
                 const ai = aiStates[modeName()];
-                const uqlText = ai ? ((ai.rawEditing ? code.value.trim() : ai.uql) || "") : code.value.trim();
+                const rawInput = get("uql-raw");
+                const uqlText = ai ? ((ai.tweakOpen && rawInput ? rawInput.value.trim() : ai.uql) || "") : code.value.trim();
                 if (!uqlText) return;
                 clearCopyUqlTimer();
                 const btn = get("uql-copy-btn");

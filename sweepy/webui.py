@@ -1804,16 +1804,21 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                         if total > _UQL_MAX_RESPONSE_BYTES * 2:
                             break
                         out_line = line
+                        skip_line = False
                         if line.startswith(b"data:"):
                             try:
                                 ev = json.loads(line[5:].decode("utf-8"))
-                                if isinstance(ev, dict) and ev.get("type") == "done" and isinstance(ev.get("response"), dict):
+                                if isinstance(ev, dict) and ev.get("type") == "stage":
+                                    skip_line = True
+                                elif isinstance(ev, dict) and ev.get("type") == "done" and isinstance(ev.get("response"), dict):
                                     resp_obj = ev["response"]
                                     app_state.uql_cache_put(payload, resp_obj)
                                     trimmed_ev = {"type": "done", "response": _uql_trim_response(resp_obj)}
                                     out_line = ("data: " + json.dumps(trimmed_ev, ensure_ascii=False) + "\n").encode("utf-8")
                             except Exception:
                                 out_line = line
+                        if skip_line:
+                            continue
                         try:
                             self.wfile.write(out_line)
                             self.wfile.flush()

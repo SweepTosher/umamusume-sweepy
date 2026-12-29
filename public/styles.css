@@ -2485,20 +2485,6 @@ body[data-running="1"] #hud-runner-badge:not(.is-offline):not(.is-error)::before
   color: var(--err-ink);
 }
 
-#run-modifier-chip {
-  font: 600 var(--t-meta)/1.2 var(--f-mono);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-
-#run-modifier-chip.is-danger {
-  color: var(--err-ink);
-}
-
-#run-modifier-chip.is-brass {
-  color: var(--tosho-brass-hi);
-}
-
 #dashboard-book[data-standby="0"] .stage-meta-rail > .meta-chip-trainer {
   display: none;
 }

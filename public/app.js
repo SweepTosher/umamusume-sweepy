@@ -6632,7 +6632,6 @@ function syncScenarioArt(scenarioId) {
     const controlsTab = document.querySelector('.career-pages [data-page="controls"]');
     if (controlsTab) controlsTab.hidden = finishedInView;
     if (finishedInView && book.dataset.pane === "controls") selectCareerPage("overview");
-    syncRunModifierChip();
 }
 
 function renderGrimoireNav(session) {
@@ -9398,29 +9397,6 @@ async function stopCareer() {
     }
 }
 
-function syncRunModifierChip() {
-    const chip = $("run-modifier-chip");
-    if (!chip) return;
-    const temptBtn = $("tempt-fate-btn");
-    const clockBtn = $("burn-clocks-btn");
-    const temptOn = Boolean(temptBtn && temptBtn.getAttribute("aria-checked") === "true");
-    const clockOn = Boolean(clockBtn && clockBtn.getAttribute("aria-checked") === "true");
-    if (!temptOn && !clockOn) {
-        chip.hidden = true;
-        if (chip.textContent !== "") chip.textContent = "";
-        chip.className = "meta-chip";
-        return;
-    }
-    const parts = [];
-    if (temptOn) parts.push("TEMPT FATE");
-    if (clockOn) parts.push("GM CLOCKS");
-    const nextText = parts.join(" · ");
-    const nextClass = `meta-chip ${temptOn ? "is-danger" : "is-brass"}`;
-    chip.hidden = false;
-    if (chip.textContent !== nextText) chip.textContent = nextText;
-    if (chip.className !== nextClass) chip.className = nextClass;
-}
-
 function paintDelay(delay, forceValues) {
     const config = delay || {};
     const min = $("turn-delay-min");
@@ -9505,7 +9481,6 @@ function paintTemptFate(on) {
         const ctrl = minEl.closest(".delay-ctrl");
         if (ctrl) ctrl.classList.toggle("is-inactive", isOff);
     }
-    syncRunModifierChip();
 }
 
 function paintBurnClocks(on) {
@@ -9518,7 +9493,6 @@ function paintBurnClocks(on) {
         }
         setToggle("burn-clocks-btn", nextOn);
     }
-    syncRunModifierChip();
 }
 
 async function toggleTemptFate() {

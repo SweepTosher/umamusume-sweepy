@@ -287,11 +287,15 @@ class SweepyEngine(
         if ("trained_chara_array" !in latest && "trained_chara" !in latest) {
             val roster = rawAccountData?.get("trained_chara_array") ?: rawAccountData?.get("trained_chara")
             if (roster is List<*>) latest["trained_chara_array"] = roster
-            for (pkey in ROSTER_PROTECTION_KEYS) {
-                if (pkey !in latest && rawAccountData?.get(pkey) is List<*>) {
+        }
+        if ("user_info" !in latest) {
+            for (pkey in ACCOUNT_PROTECTION_KEYS) {
+                if (pkey !in latest && rawAccountData?.containsKey(pkey) == true) {
                     latest[pkey] = rawAccountData?.get(pkey)
                 }
             }
+        } else if ("room_match_entry_chara_id_array" !in latest && rawAccountData?.get("room_match_entry_chara_id_array") is List<*>) {
+            latest["room_match_entry_chara_id_array"] = rawAccountData?.get("room_match_entry_chara_id_array")
         }
         val nextDash = catalog.formatAccountStatus(latest, careerData)
         val prevCar = JsonCodec.asMap(dashboard?.get("career"))
@@ -330,6 +334,8 @@ class SweepyEngine(
                     for (pkey in ROSTER_PROTECTION_KEYS) {
                         if (pkey !in merged && prev[pkey] is List<*>) merged[pkey] = prev[pkey]
                     }
+                } else if ("room_match_entry_chara_id_array" !in merged && prev["room_match_entry_chara_id_array"] is List<*>) {
+                    merged["room_match_entry_chara_id_array"] = prev["room_match_entry_chara_id_array"]
                 }
                 rawAccountLoadedAtMs = System.nanoTime() / 1_000_000L
                 rawAccountUtcDay = utcDayNow()
@@ -494,18 +500,105 @@ class SweepyEngine(
         }
     }
 
-    private fun buildRosterPayload(raw: Map<String, Any?>, rsession: String): Map<String, Any?> {
+    private fun protectedVeteranReasons(raw: Map<String, Any?>): Map<Long, String> {
         val protected = mutableMapOf<Long, String>()
-        for ((key, reason) in listOf("team_data_array" to "Team", "trained_chara_favorite_array" to "Favorite")) {
-            JsonCodec.asList(raw[key]).orEmpty().mapNotNull(JsonCodec::asMap).forEach {
-                val tid = JsonCodec.asLongOrNull(it["trained_chara_id"]) ?: 0L
-                if (tid > 0L) protected[tid] = reason
-            }
+        fun mark(value: Any?, reason: String) {
+            val tid = JsonCodec.asLongOrNull(value) ?: 0L
+            if (tid > 0L && tid !in protected) protected[tid] = reason
+        }
+        JsonCodec.asMap(raw["user_info"])?.let { ui ->
+            mark(ui["partner_chara_id"], "Star Uma")
+        }
+        JsonCodec.asList(raw["team_data_array"]).orEmpty().mapNotNull(JsonCodec::asMap).forEach {
+            mark(it["trained_chara_id"], "Team")
+        }
+        JsonCodec.asList(raw["stadium_race_chara_id_array"]).orEmpty().forEach {
+            mark(it, "Team Trials")
+        }
+        JsonCodec.asList(raw["trained_chara_favorite_array"]).orEmpty().mapNotNull(JsonCodec::asMap).forEach {
+            mark(it["trained_chara_id"], "Favorite")
         }
         JsonCodec.asList(raw["room_match_entry_chara_id_array"]).orEmpty().forEach {
-            val tid = JsonCodec.asLongOrNull(it) ?: 0L
-            if (tid > 0L) protected[tid] = "Room match"
+            mark(it, "Room match")
         }
+        for (careerKey in listOf("single_mode_chara_light", "single_mode_chara")) {
+            JsonCodec.asMap(raw[careerKey])?.let { career ->
+                mark(career["succession_trained_chara_id_1"], "Active career")
+                mark(career["succession_trained_chara_id_2"], "Active career")
+            }
+        }
+        JsonCodec.asMap(raw["idle_single_mode_load_info"])?.let { idleInfo ->
+            JsonCodec.asMap(idleInfo["single_mode_chara_light"])?.let { idleLight ->
+                mark(idleLight["succession_trained_chara_id_1"], "Active career")
+                mark(idleLight["succession_trained_chara_id_2"], "Active career")
+            }
+        }
+        JsonCodec.asMap(raw["champions_info"])?.let { champ ->
+            JsonCodec.asList(champ["entry_trained_chara_id_array"]).orEmpty().forEach {
+                mark(it, "Champions")
+            }
+        }
+        JsonCodec.asMap(raw["heroes_load_info"])?.let { heroes ->
+            for (field in listOf("team_trained_chara_id_array", "entry_trained_chara_id_array")) {
+                JsonCodec.asList(heroes[field]).orEmpty().forEach {
+                    mark(it, "Heroes")
+                }
+            }
+        }
+        for ((playingKey, reason) in listOf(
+            "daily_race_playing_info" to "Daily Race",
+            "legend_race_playing_info" to "Legend Race",
+            "daily_legend_race_playing_info" to "Legend Race",
+        )) {
+            JsonCodec.asMap(raw[playingKey])?.let { info ->
+                val st = info["state"]
+                if (st == null || (JsonCodec.asLongOrNull(st) ?: 0L) > 0L) {
+                    mark(info["trained_chara_id"], reason)
+                }
+            }
+        }
+        JsonCodec.asMap(raw["challenge_match_load_info"])?.let { info ->
+            val st = info["resume_state"]
+            if (st == null || (JsonCodec.asLongOrNull(st) ?: 0L) > 0L) {
+                mark(info["resume_trained_chara_id"], "Carnival")
+            }
+        }
+        JsonCodec.asMap(raw["team_building_load_info"])?.let { info ->
+            val st = info["state"]
+            if (st == null || (JsonCodec.asLongOrNull(st) ?: 0L) > 0L) {
+                mark(info["captain_id"], "Scout Race")
+            }
+        }
+        return protected
+    }
+
+    private fun validTrainedCharaList(updated: Any?): List<Map<String, Any?>>? {
+        if (updated !is List<*>) return null
+        val rows = ArrayList<Map<String, Any?>>(updated.size)
+        val seen = HashSet<Long>(updated.size)
+        for (item in updated) {
+            val row = JsonCodec.asMap(item) ?: return null
+            val tid = JsonCodec.asLongOrNull(row["trained_chara_id"]) ?: return null
+            if (tid <= 0L || !seen.add(tid)) return null
+            rows.add(row)
+        }
+        return rows
+    }
+
+    private fun applyVerifiedTrainedCharas(uma: UmaClient, updated: List<Map<String, Any?>>): Pair<LinkedHashMap<String, Any?>, String> {
+        return synchronized(stateLock) {
+            if (client !== uma) throw IllegalStateException("Account changed during transfer")
+            val merged = LinkedHashMap(rawAccountData.orEmpty())
+            merged["trained_chara_array"] = updated
+            if ("trained_chara" in merged) merged["trained_chara"] = updated
+            rawAccountData = merged
+            merged to rosterSession
+        }
+    }
+
+    private fun buildRosterPayload(raw: Map<String, Any?>, rsession: String): Map<String, Any?> {
+        val protected = protectedVeteranReasons(raw)
+        val accountVid = JsonCodec.asMap(raw["user_info"])?.let { JsonCodec.asLongOrNull(it["viewer_id"]) } ?: 0L
         val fields = setOf("card_id", "factor_id_array", "factor_info_array", "win_saddle_id_array", "position_id")
         val own = fields + setOf(
             "trained_chara_id", "rank_score", "scenario_id", "is_locked", "create_time",
@@ -518,9 +611,12 @@ class SweepyEngine(
             val parents = JsonCodec.asList(vet["succession_chara_array"]).orEmpty().mapNotNull(JsonCodec::asMap)
                 .filter { JsonCodec.asInt(it["position_id"]) in listOf(10, 20) }
                 .map { it.filterKeys(fields::contains) }
+            val ownerVid = JsonCodec.asLongOrNull(vet["owner_viewer_id"]) ?: 0L
+            val vetVid = (JsonCodec.asLongOrNull(vet["viewer_id"]) ?: 0L).takeIf { it > 0L } ?: accountVid
             val reason = when {
                 JsonCodec.asInt(vet["is_locked"], -1) != 0 -> "Locked"
                 JsonCodec.asInt(vet["use_type"], -1) != 0 || JsonCodec.asInt(vet["is_saved"]) != 1 -> "Unavailable"
+                ownerVid > 0L && vetVid > 0L && ownerVid != vetVid -> "Unavailable"
                 else -> protected[tid]
             }
             vet.filterKeys(own::contains) + mapOf("parents" to parents, "protected" to reason)
@@ -528,7 +624,7 @@ class SweepyEngine(
         return mapOf("ok" to true, "veterans" to rows, "roster_session" to rsession)
     }
 
-    fun veteranRoster(refresh: Boolean): Map<String, Any?> {
+    fun veteranRoster(refresh: Boolean, syncAccount: Boolean = true): Map<String, Any?> {
         if (!refresh) {
             val (uma, account, rsession) = synchronized(stateLock) {
                 Triple(client, rawAccountData?.let { LinkedHashMap(it) }, rosterSession)
@@ -541,33 +637,27 @@ class SweepyEngine(
                 Triple(client, rawAccountData?.let { LinkedHashMap(it) }, rosterSession)
             }
             check(uma != null && account != null) { "Not logged in" }
-            val raw = LinkedHashMap(account)
             var currentSession = initialSession
             if (runner.running || dailyRaces.running) {
                 throw CareerBusyException("Finish or stop the active run before refreshing veterans")
             }
-            if (!runner.running && !dailyRaces.running) {
-                val data = StateStripper.unwrapData(uma.loadTrainedCharas())
-                val updated = data["trained_chara_array"] ?: data["trained_chara"]
-                check(updated is List<*>) { "Could not verify roster" }
-                val ids = updated.map { JsonCodec.asLongOrNull(JsonCodec.asMap(it)?.get("trained_chara_id")) }
-                check(ids.all { it != null && it > 0L } && ids.distinct().size == updated.size) { "Could not verify roster" }
-                raw["trained_chara_array"] = updated
-                if ("trained_chara" in raw) raw["trained_chara"] = updated
+            if (syncAccount) {
+                mergeRefreshedAccount(uma.refreshAccount(), source = uma)
+            }
+            val data = StateStripper.unwrapData(uma.loadTrainedCharas())
+            val updated = validTrainedCharaList(data["trained_chara_array"] ?: data["trained_chara"])
+                ?: throw IllegalStateException("Could not verify roster")
+            val raw = synchronized(stateLock) {
+                if (client !== uma) throw IllegalStateException("Account changed during refresh")
+                val merged = LinkedHashMap(rawAccountData ?: account)
+                merged["trained_chara_array"] = updated
+                if ("trained_chara" in merged) merged["trained_chara"] = updated
                 for (key in ROSTER_PROTECTION_KEYS) {
-                    if (data[key] is List<*>) raw[key] = data[key]
+                    if (data[key] is List<*>) merged[key] = data[key]
                 }
-                synchronized(stateLock) {
-                    if (client !== uma) throw IllegalStateException("Account changed during refresh")
-                    val merged = LinkedHashMap(rawAccountData ?: account)
-                    merged["trained_chara_array"] = updated
-                    if ("trained_chara" in merged) merged["trained_chara"] = updated
-                    for (key in ROSTER_PROTECTION_KEYS) {
-                        if (data[key] is List<*>) merged[key] = data[key]
-                    }
-                    rawAccountData = merged
-                    currentSession = rosterSession
-                }
+                rawAccountData = merged
+                currentSession = rosterSession
+                LinkedHashMap(merged)
             }
             buildRosterPayload(raw, currentSession)
         }
@@ -589,7 +679,8 @@ class SweepyEngine(
                 if (tid > 0L) tid to row else null
             }
             .toMap()
-        val before = rows(veteranRoster(true))
+        val beforeSnapshot = veteranRoster(refresh = true, syncAccount = true)
+        val before = rows(beforeSnapshot)
         val ids = mutableListOf<Long>()
         for (entry in requested) {
             val item = JsonCodec.asMap(entry) ?: error("Invalid selection")
@@ -601,41 +692,96 @@ class SweepyEngine(
             }) { "A selected veteran is protected or changed. Refresh your roster." }
             ids.add(id)
         }
-        val failure: Throwable? = try {
-            uma.call(
-                "trained_chara/remove",
-                mapOf("trained_chara_id_array" to ids),
-                retry208 = 0,
-                retry205 = 0,
-                transportRetries = 0,
-                ticketRefreshBudget = 0,
-                appVersionRetryBudget = 0,
-                resourceVersionRetryBudget = 0,
-                transientRcBudget = 0,
-            )
-            null
-        } catch (exc: StateRecoveryException) {
-            val nonAmbiguous = !exc.ambiguous && (
-                exc.code in setOf(429, 101, 201, 203, 205, 501) || exc.recovery == "abort"
-            )
-            if (nonAmbiguous) throw exc
-            exc
-        } catch (exc: Exception) {
-            exc
+        var expectedIds = before.keys.toSet()
+        val transferred = mutableListOf<Long>()
+        var partialError: String? = null
+        var latestSnapshot = beforeSnapshot
+        val batches = ids.chunked(TRANSFER_BATCH_SIZE)
+        for ((idx, batch) in batches.withIndex()) {
+            if (idx > 0) {
+                val timing = uma.timing
+                if (timing != null) {
+                    val delayMs = timing.sampleRetryDelayMs(850L, 1450L)
+                    if (delayMs > 0L) Thread.sleep(delayMs)
+                }
+            }
+            var response: LinkedHashMap<String, Any?>? = null
+            val failure: Throwable? = try {
+                response = uma.call(
+                    "trained_chara/remove",
+                    mapOf("trained_chara_id_array" to batch),
+                    retry208 = 0,
+                    retry205 = 0,
+                    transportRetries = 0,
+                    ticketRefreshBudget = 0,
+                    appVersionRetryBudget = 0,
+                    resourceVersionRetryBudget = 0,
+                    transientRcBudget = 0,
+                )
+                null
+            } catch (exc: StateRecoveryException) {
+                val nonAmbiguous = !exc.ambiguous && (
+                    exc.code in setOf(429, 101, 201, 203, 205, 501) || exc.recovery == "abort"
+                )
+                if (nonAmbiguous) {
+                    if (transferred.isNotEmpty()) {
+                        partialError = exc.message ?: "Transfer stopped"
+                        break
+                    }
+                    throw exc
+                }
+                exc
+            } catch (exc: Exception) {
+                exc
+            }
+            val respData = if (response != null) StateStripper.unwrapData(response) else emptyMap()
+            val directUpdated = validTrainedCharaList(respData["trained_chara_array"] ?: respData["trained_chara"])
+            if (failure == null && directUpdated != null) {
+                val returnedIds = directUpdated.mapNotNull { JsonCodec.asLongOrNull(it["trained_chara_id"]) }.toSet()
+                check((expectedIds - batch.toSet()).all(returnedIds::contains)) {
+                    "Transfer status unknown. Refresh your roster before trying again."
+                }
+                val (mergedRaw, mergedSession) = applyVerifiedTrainedCharas(uma, directUpdated)
+                latestSnapshot = buildRosterPayload(mergedRaw, mergedSession)
+                val batchRemoved = batch.filterNot(returnedIds::contains)
+                transferred.addAll(batchRemoved)
+                expectedIds = returnedIds
+                if (batchRemoved.size < batch.size) break
+                continue
+            }
+            val afterBatch = try {
+                veteranRoster(refresh = true, syncAccount = false)
+            } catch (exc: Exception) {
+                if (failure is StateRecoveryException && !failure.ambiguous) {
+                    if (transferred.isNotEmpty()) {
+                        partialError = failure.message ?: "Transfer stopped"
+                        break
+                    }
+                    throw failure
+                }
+                throw IllegalStateException("Transfer status unknown. Refresh your roster before trying again.", exc)
+            }
+            val remaining = rows(afterBatch)
+            check((expectedIds - batch.toSet()).all(remaining::containsKey)) {
+                "Transfer status unknown. Refresh your roster before trying again."
+            }
+            latestSnapshot = afterBatch
+            val batchRemoved = batch.filterNot(remaining::containsKey)
+            if (failure != null && batchRemoved.isEmpty() && transferred.isEmpty()) {
+                throw IllegalStateException("Transfer failed. All selected veterans are still on your roster.", failure)
+            }
+            transferred.addAll(batchRemoved)
+            expectedIds = remaining.keys
+            if (failure != null) {
+                partialError = failure.message ?: "Transfer stopped"
+                break
+            }
+            if (batchRemoved.size < batch.size) break
         }
-        val after = try {
-            veteranRoster(true)
-        } catch (exc: Exception) {
-            if (failure is StateRecoveryException && !failure.ambiguous) throw failure
-            throw IllegalStateException("Transfer status unknown. Refresh your roster before trying again.", exc)
-        }
-        val remaining = rows(after)
-        check((before.keys - ids.toSet()).all(remaining::containsKey)) {
-            "Transfer status unknown. Refresh your roster before trying again."
-        }
-        val removed = ids.filterNot(remaining::containsKey)
-        check(removed.isNotEmpty() || failure == null) { "Transfer failed. All selected veterans are still on your roster." }
-        after + ("transferred" to removed)
+        val out = LinkedHashMap<String, Any?>(latestSnapshot)
+        out["transferred"] = transferred
+        if (partialError != null) out["partial_error"] = partialError
+        out
     }
 
     fun sessionPayload(refresh: Boolean = false): LinkedHashMap<String, Any?> {
@@ -1318,10 +1464,28 @@ class SweepyEngine(
 
     companion object {
         private val UTC_DAY_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(ZoneOffset.UTC)
+        private const val TRANSFER_BATCH_SIZE = 20
         private val ROSTER_PROTECTION_KEYS = listOf(
             "team_data_array",
             "trained_chara_favorite_array",
             "room_match_entry_chara_id_array",
+        )
+        private val ACCOUNT_PROTECTION_KEYS = listOf(
+            "user_info",
+            "team_data_array",
+            "trained_chara_favorite_array",
+            "room_match_entry_chara_id_array",
+            "stadium_race_chara_id_array",
+            "single_mode_chara_light",
+            "single_mode_chara",
+            "idle_single_mode_load_info",
+            "champions_info",
+            "heroes_load_info",
+            "daily_race_playing_info",
+            "legend_race_playing_info",
+            "daily_legend_race_playing_info",
+            "challenge_match_load_info",
+            "team_building_load_info",
         )
         private fun maskApiKey(apiKey: String): String {
             if (apiKey.isEmpty()) return ""

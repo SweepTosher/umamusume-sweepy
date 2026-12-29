@@ -1709,13 +1709,15 @@ const veteranDesk = (() => {
                     moreBtn.className = "text-btn vet-more-btn";
                     list.append(moreBtn);
                     if (typeof IntersectionObserver === "function") {
+                        const ov = getComputedStyle(list).overflowY;
+                        const rootEl = (ov === "auto" || ov === "scroll") ? list : null;
                         cleanupObserver = new IntersectionObserver(entries => {
                             if (entries.some(e => e.isIntersecting)) {
                                 disconnectCleanupObserver();
                                 moreBtn.remove();
                                 appendCleanupChunk();
                             }
-                        }, {rootMargin: "320px"});
+                        }, {root: rootEl, rootMargin: "320px"});
                         cleanupObserver.observe(moreBtn);
                     }
                 }
@@ -1757,6 +1759,7 @@ const veteranDesk = (() => {
             acceptRoster(data);
             const n = data.transferred.length;
             get("notice").textContent = n === veterans.length ? "Transferred " + n + "." :
+                data.partial_error ? "Transferred " + n + " of " + veterans.length + ". " + data.partial_error :
                 "Transferred " + n + " of " + veterans.length + ". Remaining veterans kept.";
         } catch (error) {
             if (epoch !== generation) return;
@@ -2075,6 +2078,8 @@ const veteranDesk = (() => {
                     moreBtn.className = "text-btn vet-more-btn";
                     list.append(moreBtn);
                     if (typeof IntersectionObserver === "function") {
+                        const ov = getComputedStyle(list).overflowY;
+                        const rootEl = (ov === "auto" || ov === "scroll") ? list : null;
                         listObserver = new IntersectionObserver(entries => {
                             if (entries.some(e => e.isIntersecting)) {
                                 disconnectListObserver();
@@ -2082,7 +2087,7 @@ const veteranDesk = (() => {
                                 appendRosterChunk();
                                 syncScrollbar();
                             }
-                        }, {rootMargin: "320px"});
+                        }, {root: rootEl, rootMargin: "320px"});
                         listObserver.observe(moreBtn);
                     }
                 }
@@ -2624,6 +2629,7 @@ const veteranDesk = (() => {
         if (get("review")) {
             get("review").onclick = () => {
                 undoKeep = null;
+                filters(false);
                 if (get("notice")) get("notice").textContent = "";
                 reviewing = true;
                 get("removals").scrollTop = 0;

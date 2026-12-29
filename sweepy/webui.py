@@ -72,6 +72,124 @@ _UQL_MAX_PREVIOUS_CHARS = 4096
 _UQL_MAX_FEEDBACK_CHARS = 400
 _UQL_MAX_RESPONSE_BYTES = 256 * 1024
 _UQL_USER_AGENT = "Sweepy/2.0"
+_TRANSFER_BATCH_SIZE = 20
+_ROSTER_PROTECTION_KEYS = (
+    "user_info",
+    "team_data_array",
+    "trained_chara_favorite_array",
+    "room_match_entry_chara_id_array",
+    "stadium_race_chara_id_array",
+    "single_mode_chara_light",
+    "single_mode_chara",
+    "idle_single_mode_load_info",
+    "champions_info",
+    "heroes_load_info",
+    "daily_race_playing_info",
+    "legend_race_playing_info",
+    "daily_legend_race_playing_info",
+    "challenge_match_load_info",
+    "team_building_load_info",
+)
+
+
+def _positive_int(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return num if num > 0 else 0
+
+
+def _protected_veteran_reasons(raw: dict[str, Any]) -> dict[int, str]:
+    protected: dict[int, str] = {}
+
+    def mark(value: Any, reason: str) -> None:
+        tid = _positive_int(value)
+        if tid > 0 and tid not in protected:
+            protected[tid] = reason
+
+    user_info = raw.get("user_info")
+    if isinstance(user_info, dict):
+        mark(user_info.get("partner_chara_id"), "Star Uma")
+
+    for entry in raw.get("team_data_array") or []:
+        if isinstance(entry, dict):
+            mark(entry.get("trained_chara_id"), "Team")
+
+    for tid in raw.get("stadium_race_chara_id_array") or []:
+        mark(tid, "Team Trials")
+
+    for entry in raw.get("trained_chara_favorite_array") or []:
+        if isinstance(entry, dict):
+            mark(entry.get("trained_chara_id"), "Favorite")
+
+    for tid in raw.get("room_match_entry_chara_id_array") or []:
+        mark(tid, "Room match")
+
+    for career_key in ("single_mode_chara_light", "single_mode_chara"):
+        career = raw.get(career_key)
+        if isinstance(career, dict):
+            mark(career.get("succession_trained_chara_id_1"), "Active career")
+            mark(career.get("succession_trained_chara_id_2"), "Active career")
+
+    idle_info = raw.get("idle_single_mode_load_info")
+    if isinstance(idle_info, dict):
+        idle_light = idle_info.get("single_mode_chara_light")
+        if isinstance(idle_light, dict):
+            mark(idle_light.get("succession_trained_chara_id_1"), "Active career")
+            mark(idle_light.get("succession_trained_chara_id_2"), "Active career")
+
+    champions = raw.get("champions_info")
+    if isinstance(champions, dict):
+        for tid in champions.get("entry_trained_chara_id_array") or []:
+            mark(tid, "Champions")
+
+    heroes = raw.get("heroes_load_info")
+    if isinstance(heroes, dict):
+        for field in ("team_trained_chara_id_array", "entry_trained_chara_id_array"):
+            for tid in heroes.get(field) or []:
+                mark(tid, "Heroes")
+
+    for playing_key, reason in (
+        ("daily_race_playing_info", "Daily Race"),
+        ("legend_race_playing_info", "Legend Race"),
+        ("daily_legend_race_playing_info", "Legend Race"),
+    ):
+        info = raw.get(playing_key)
+        if isinstance(info, dict):
+            state_val = info.get("state")
+            if state_val is None or _positive_int(state_val) > 0:
+                mark(info.get("trained_chara_id"), reason)
+
+    challenge = raw.get("challenge_match_load_info")
+    if isinstance(challenge, dict):
+        resume_state = challenge.get("resume_state")
+        if resume_state is None or _positive_int(resume_state) > 0:
+            mark(challenge.get("resume_trained_chara_id"), "Carnival")
+
+    team_building = raw.get("team_building_load_info")
+    if isinstance(team_building, dict):
+        tb_state = team_building.get("state")
+        if tb_state is None or _positive_int(tb_state) > 0:
+            mark(team_building.get("captain_id"), "Scout Race")
+
+    return protected
+
+
+def _valid_trained_chara_list(updated: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(updated, list):
+        return None
+    seen: set[int] = set()
+    for row in updated:
+        if not isinstance(row, dict):
+            return None
+        tid = row.get("trained_chara_id")
+        if type(tid) is not int or tid <= 0 or tid in seen:
+            return None
+        seen.add(tid)
+    return updated
 
 
 class CareerBusyError(ValueError):
@@ -501,11 +619,17 @@ class SweepyAppState:
             self._apply_account_snapshot(latest)
 
     def _apply_account_snapshot(self, data: dict[str, Any], career_data: dict[str, Any] | None = None) -> None:
+        cached = self._raw_account_data or {}
         if "trained_chara_array" not in data and "trained_chara" not in data:
-            cached = self._raw_account_data or {}
             roster = cached.get("trained_chara_array", cached.get("trained_chara"))
             if isinstance(roster, list):
                 data = {**data, "trained_chara_array": roster}
+        if "user_info" not in data:
+            missing_prot = {k: cached[k] for k in _ROSTER_PROTECTION_KEYS if k not in data and k in cached}
+            if missing_prot:
+                data = {**data, **missing_prot}
+        elif "room_match_entry_chara_id_array" not in data and isinstance(cached.get("room_match_entry_chara_id_array"), list):
+            data = {**data, "room_match_entry_chara_id_array": cached["room_match_entry_chara_id_array"]}
         prev = (self._dashboard or {}).get("career")
         dashboard = self.catalog.format_account_status(data, career_data=career_data)
         career = dashboard.get("career")
@@ -1307,6 +1431,8 @@ class SweepyAppState:
                     for pkey in ("team_data_array", "trained_chara_favorite_array", "room_match_entry_chara_id_array"):
                         if pkey not in merged and isinstance(prev.get(pkey), list):
                             merged[pkey] = prev[pkey]
+                elif "room_match_entry_chara_id_array" not in merged and isinstance(prev.get("room_match_entry_chara_id_array"), list):
+                    merged["room_match_entry_chara_id_array"] = prev["room_match_entry_chara_id_array"]
                 self._raw_account_loaded_at = time.monotonic()
                 self._raw_account_utc_day = time.strftime("%Y-%m-%d", time.gmtime())
             else:
@@ -1385,12 +1511,9 @@ class SweepyAppState:
         return unwrap_data(raw_acc), rsession
 
     def _roster_payload(self, raw: dict[str, Any], roster_session: str | None = None) -> dict[str, Any]:
-        protected = {}
-        for key, reason in (("team_data_array", "Team"), ("trained_chara_favorite_array", "Favorite")):
-            for entry in raw.get(key) or []:
-                protected[entry.get("trained_chara_id")] = reason
-        for tid in raw.get("room_match_entry_chara_id_array") or []:
-            protected[tid] = "Room match"
+        protected = _protected_veteran_reasons(raw)
+        user_info = raw.get("user_info")
+        account_vid = _positive_int(user_info.get("viewer_id")) if isinstance(user_info, dict) else 0
         fields = ("card_id", "factor_id_array", "factor_info_array", "win_saddle_id_array", "position_id")
         own = (*fields, "trained_chara_id", "rank_score", "scenario_id", "is_locked", "create_time",
               "rank", "wins", "rarity", "fans", "support_card_list")
@@ -1399,10 +1522,15 @@ class SweepyAppState:
             if not isinstance(vet, dict) or not vet.get("trained_chara_id"):
                 continue
             row = {k: vet[k] for k in own if k in vet}
-            reason = protected.get(vet["trained_chara_id"])
+            tid = _positive_int(vet.get("trained_chara_id"))
+            reason = protected.get(tid)
+            owner_vid = _positive_int(vet.get("owner_viewer_id"))
+            vet_vid = _positive_int(vet.get("viewer_id")) or account_vid
             if vet.get("is_locked") != 0:
                 reason = "Locked"
             elif vet.get("use_type") != 0 or vet.get("is_saved") != 1:
+                reason = "Unavailable"
+            elif owner_vid > 0 and vet_vid > 0 and owner_vid != vet_vid:
                 reason = "Unavailable"
             row["protected"] = reason
             row["parents"] = [
@@ -1416,6 +1544,18 @@ class SweepyAppState:
                 roster_session = self._roster_session
         return {"ok": True, "veterans": rows, "roster_session": roster_session}
 
+    def _apply_verified_trained_charas(self, client: Any, updated: list[dict[str, Any]]) -> tuple[dict[str, Any], str]:
+        with self._lock:
+            if client is not self._client:
+                raise ValueError("Account changed during transfer")
+            merged = dict(self._raw_account_data or {})
+            merged["trained_chara_array"] = updated
+            if "trained_chara" in merged:
+                merged["trained_chara"] = updated
+            self._raw_account_data = merged
+            rsession = self._roster_session
+        return unwrap_data(merged), rsession
+
     def transfer_veterans(self, body: dict[str, Any]) -> dict[str, Any]:
         requested = body.get("veterans")
         if body.get("confirmed") is not True or not isinstance(requested, list) or not requested:
@@ -1428,7 +1568,7 @@ class SweepyAppState:
                 raise ValueError("Account changed. Refresh your roster.")
             if self.runner.running or self.dailies.running:
                 raise CareerBusyError("Finish or stop the active run before transferring veterans")
-            raw_before, before_session = self._veterans_account(True)
+            raw_before, before_session = self._veterans_account(True, sync_account=True)
             before = self._roster_payload(raw_before, before_session)
             current = {v["trained_chara_id"]: v for v in before["veterans"]}
             ids = []
@@ -1440,35 +1580,91 @@ class SweepyAppState:
                 if v["protected"] or any(v.get(k) != item.get(k) for k in ("card_id", "rank_score", "create_time")):
                     raise ValueError("A selected veteran is protected or changed. Refresh your roster.")
                 ids.append(tid)
-            failure = None
-            try:
-                client.call("trained_chara/remove", {"trained_chara_id_array": ids},
-                            retry_208=0, retry_205=0, transport_retries=0, _ticket_refresh_budget=0,
-                            _app_version_retry_budget=0, _resource_version_retry_budget=0, _transient_rc_budget=0)
-            except Exception as exc:
-                failure = exc
-                non_ambiguous = not getattr(exc, "ambiguous", False) and (
-                    getattr(exc, "code", None) in (429, 101, 201, 203, 205, 501)
-                    or getattr(exc, "recovery", None) == "abort"
-                )
-                if non_ambiguous:
-                    raise
-            try:
-                raw_after, after_session = self._veterans_account(True)
-                after = self._roster_payload(raw_after, after_session)
-            except Exception as exc:
-                if failure is not None and not getattr(failure, "ambiguous", False):
-                    raise failure from exc
-                raise ValueError("Transfer status unknown. Refresh your roster before trying again.") from exc
-            remaining = {v["trained_chara_id"] for v in after["veterans"]}
-            if current.keys() - set(ids) - remaining:
-                raise ValueError("Transfer status unknown. Refresh your roster before trying again.")
-            after["transferred"] = [tid for tid in ids if tid not in remaining]
-            if failure is not None and not after["transferred"]:
-                raise ValueError("Transfer failed. All selected veterans are still on your roster.") from failure
+            expected_ids = set(current.keys())
+            transferred: list[int] = []
+            partial_error: str | None = None
+            raw_latest = raw_before
+            latest_session = before_session
+            batches = [ids[i : i + _TRANSFER_BATCH_SIZE] for i in range(0, len(ids), _TRANSFER_BATCH_SIZE)]
+            for idx, batch in enumerate(batches):
+                if idx > 0:
+                    timing = getattr(client, "timing", None)
+                    sleep_fn = getattr(client, "_sleep_interruptible", None)
+                    if timing is not None and callable(sleep_fn):
+                        delay = 1.05
+                        sample_fn = getattr(timing, "sample_retry_delay", None)
+                        if callable(sample_fn):
+                            delay = float(sample_fn(0.85, 1.45))
+                        sleep_fn(delay)
+                failure = None
+                res = None
+                try:
+                    res = client.call(
+                        "trained_chara/remove",
+                        {"trained_chara_id_array": batch},
+                        retry_208=0,
+                        retry_205=0,
+                        transport_retries=0,
+                        _ticket_refresh_budget=0,
+                        _app_version_retry_budget=0,
+                        _resource_version_retry_budget=0,
+                        _transient_rc_budget=0,
+                    )
+                except Exception as exc:
+                    failure = exc
+                    non_ambiguous = not getattr(exc, "ambiguous", False) and (
+                        getattr(exc, "code", None) in (429, 101, 201, 203, 205, 501)
+                        or getattr(exc, "recovery", None) == "abort"
+                    )
+                    if non_ambiguous:
+                        if transferred:
+                            partial_error = str(exc)
+                            break
+                        raise
+                inner = unwrap_data(res) if isinstance(res, dict) else {}
+                direct_updated = _valid_trained_chara_list(inner.get("trained_chara_array", inner.get("trained_chara")))
+                if failure is None and direct_updated is not None:
+                    returned_ids = {row["trained_chara_id"] for row in direct_updated}
+                    if expected_ids - set(batch) - returned_ids:
+                        raise ValueError("Transfer status unknown. Refresh your roster before trying again.")
+                    raw_latest, latest_session = self._apply_verified_trained_charas(client, direct_updated)
+                    batch_removed = [tid for tid in batch if tid not in returned_ids]
+                    transferred.extend(batch_removed)
+                    expected_ids = returned_ids
+                    if len(batch_removed) < len(batch):
+                        break
+                    continue
+                try:
+                    raw_after, after_session = self._veterans_account(True, sync_account=False)
+                except Exception as exc:
+                    if failure is not None and not getattr(failure, "ambiguous", False):
+                        if transferred:
+                            partial_error = str(failure)
+                            break
+                        raise failure from exc
+                    raise ValueError("Transfer status unknown. Refresh your roster before trying again.") from exc
+                after_payload = self._roster_payload(raw_after, after_session)
+                remaining = {v["trained_chara_id"] for v in after_payload["veterans"]}
+                if expected_ids - set(batch) - remaining:
+                    raise ValueError("Transfer status unknown. Refresh your roster before trying again.")
+                raw_latest, latest_session = raw_after, after_session
+                batch_removed = [tid for tid in batch if tid not in remaining]
+                if failure is not None and not batch_removed and not transferred:
+                    raise ValueError("Transfer failed. All selected veterans are still on your roster.") from failure
+                transferred.extend(batch_removed)
+                expected_ids = remaining
+                if failure is not None:
+                    partial_error = str(failure)
+                    break
+                if len(batch_removed) < len(batch):
+                    break
+            after = self._roster_payload(raw_latest, latest_session)
+            after["transferred"] = transferred
+            if partial_error:
+                after["partial_error"] = partial_error
             return after
 
-    def _veterans_account(self, refresh: bool) -> tuple[dict[str, Any], str]:
+    def _veterans_account(self, refresh: bool, *, sync_account: bool = True) -> tuple[dict[str, Any], str]:
         with self._lock:
             client = self._client
             raw_acc = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
@@ -1478,13 +1674,12 @@ class SweepyAppState:
         if refresh and (self.runner.running or self.dailies.running):
             raise CareerBusyError("Finish or stop the active run before refreshing veterans")
         if refresh and not self.runner.running and not self.dailies.running:
+            if sync_account and callable(getattr(client, "refresh_account", None)):
+                self._merge_refreshed_account(client.refresh_account(), source=client)
             res = client.load_trained_charas()
             inner = unwrap_data(res)
-            updated = inner.get("trained_chara_array", inner.get("trained_chara"))
-            if not isinstance(updated, list):
-                raise ValueError("Could not verify roster")
-            ids = {row.get("trained_chara_id") for row in updated if isinstance(row, dict)}
-            if len(ids) != len(updated) or any(type(tid) is not int or tid <= 0 for tid in ids):
+            updated = _valid_trained_chara_list(inner.get("trained_chara_array", inner.get("trained_chara")))
+            if updated is None:
                 raise ValueError("Could not verify roster")
             with self._lock:
                 if client is not self._client:

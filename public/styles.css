@@ -9030,10 +9030,16 @@ body:has(#parent-turn-modal:not([hidden])) {
 
 #vet-removals {
   overflow-y: auto;
-  overscroll-behavior: contain;
-  max-height: calc(100dvh - var(--bar-h) - 240px);
+  overscroll-behavior: auto;
+  max-height: max(220px, calc(100dvh - var(--bar-h) - 270px));
+  padding-bottom: 8px;
   scrollbar-width: thin;
   scrollbar-color: var(--scroll-thumb) transparent;
+}
+
+#vet-cleanup.is-reviewing #vet-removals,
+#veterans.is-reviewing #vet-removals {
+  max-height: max(200px, calc(100dvh - var(--bar-h) - 340px));
 }
 
 .vet-clean-row {
@@ -10762,6 +10768,7 @@ body:has(#parent-turn-modal:not([hidden])) {
   #vet-list {
     max-height: none;
     overflow: visible;
+    overscroll-behavior: auto;
   }
 
   .vet-row {
@@ -11057,8 +11064,12 @@ body:has(#parent-turn-modal:not([hidden])) {
     padding-left: 0;
   }
 
-  #vet-removals {
+  #vet-removals,
+  #vet-cleanup.is-reviewing #vet-removals,
+  #veterans.is-reviewing #vet-removals {
     max-height: none;
+    overflow: visible;
+    overscroll-behavior: auto;
   }
 
   .vet-clean-bar {
@@ -12410,10 +12421,16 @@ body:has(#parent-turn-modal:not([hidden])) {
   }
 
   #vet-list {
+    overflow-y: auto;
+    overscroll-behavior: auto;
     max-height: max(160px, calc(100dvh - 180px));
   }
 
-  #vet-removals {
+  #vet-removals,
+  #vet-cleanup.is-reviewing #vet-removals,
+  #veterans.is-reviewing #vet-removals {
+    overflow-y: auto;
+    overscroll-behavior: auto;
     max-height: max(150px, calc(100dvh - 200px));
   }
 }

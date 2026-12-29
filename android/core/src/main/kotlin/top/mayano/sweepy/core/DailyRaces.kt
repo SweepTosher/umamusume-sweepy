@@ -304,7 +304,12 @@ internal class DailyRaces(assets: AssetSource, private val onRunningChanged: (Bo
                 val roster = account["trained_chara_array"] ?: account["trained_chara"]
                 if (roster is List<*>) merged["trained_chara_array"] = roster
             }
-            for (pkey in listOf("team_data_array", "trained_chara_favorite_array", "room_match_entry_chara_id_array")) {
+            for (pkey in listOf(
+                "team_data_array",
+                "trained_chara_favorite_array",
+                "room_match_entry_chara_id_array",
+                "stadium_race_chara_id_array",
+            )) {
                 if (pkey !in merged && account[pkey] is List<*>) merged[pkey] = account[pkey]
             }
             if ("circle_data" !in merged && account["circle_data"] is Map<*, *>) {

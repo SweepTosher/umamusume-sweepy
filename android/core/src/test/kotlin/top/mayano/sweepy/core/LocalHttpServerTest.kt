@@ -1816,4 +1816,132 @@ class LocalHttpServerTest {
             }
         }
     }
+
+    @Test
+    fun `transferVeterans protects game-locked veterans chunks multi-delete and adopts remove response`() {
+        val dir = Files.createTempDirectory("sweepy-vet-transfer-test").toFile()
+        val store = RuntimeStore(dir)
+        val udid = "00112233-4455-6677-8899-aabbccddeeff"
+        val udidRaw = UmaCrypto.getRawUdid(udid)
+        val authHex = "cd".repeat(48)
+        val authBytes = UmaCrypto.hexToBytes(authHex)
+        val remainingVets = (1L..26L).map { tid ->
+            linkedMapOf<String, Any?>(
+                "trained_chara_id" to tid,
+                "card_id" to 100101,
+                "rank_score" to 12000,
+                "is_locked" to 0,
+                "use_type" to 0,
+                "is_saved" to 1,
+                "viewer_id" to 777L,
+                "owner_viewer_id" to 0L,
+                "create_time" to "2026-12-26",
+            )
+        }.toMutableList()
+        val umaCalls = mutableListOf<Pair<String, List<Long>?>>()
+
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            if (!url.startsWith(UmaClient.BASE_URL)) error("Unexpected URL $url")
+            val ep = url.removePrefix(UmaClient.BASE_URL)
+            val bodyBuf = okio.Buffer()
+            req.body?.writeTo(bodyBuf)
+            val unpacked = if (bodyBuf.size > 0L) {
+                JsonCodec.asMap(UmaCrypto.unpack(bodyBuf.readByteArray(), udid).payload).orEmpty()
+            } else emptyMap()
+            val respPayload: Map<String, Any?> = when (ep) {
+                "load/index" -> {
+                    umaCalls.add(ep to null)
+                    linkedMapOf(
+                        "response_code" to 1,
+                        "data" to linkedMapOf(
+                            "user_info" to linkedMapOf("name" to "T", "viewer_id" to 777L, "partner_chara_id" to 1L),
+                            "single_mode_chara_light" to linkedMapOf("succession_trained_chara_id_1" to 2L, "succession_trained_chara_id_2" to 0L),
+                            "champions_info" to linkedMapOf("entry_trained_chara_id_array" to listOf(3L)),
+                            "heroes_load_info" to linkedMapOf("team_trained_chara_id_array" to listOf(4L)),
+                            "daily_race_playing_info" to linkedMapOf("state" to 1, "trained_chara_id" to 5L),
+                            "daily_legend_race_playing_info" to linkedMapOf("state" to 0, "trained_chara_id" to 6L),
+                            "trained_chara_array" to remainingVets.map { LinkedHashMap(it) },
+                        ),
+                    )
+                }
+                "trained_chara/load" -> {
+                    umaCalls.add(ep to null)
+                    linkedMapOf(
+                        "response_code" to 1,
+                        "data" to linkedMapOf(
+                            "trained_chara_array" to remainingVets.map { LinkedHashMap(it) },
+                            "trained_chara_favorite_array" to emptyList<Any>(),
+                            "room_match_entry_chara_id_array" to emptyList<Any>(),
+                        ),
+                    )
+                }
+                "trained_chara/remove" -> {
+                    val sent = JsonCodec.asList(unpacked["trained_chara_id_array"]).orEmpty().mapNotNull(JsonCodec::asLongOrNull)
+                    umaCalls.add(ep to sent)
+                    val sentSet = sent.toSet()
+                    remainingVets.removeAll { JsonCodec.asLong(it["trained_chara_id"]) in sentSet }
+                    linkedMapOf(
+                        "response_code" to 1,
+                        "data" to linkedMapOf(
+                            "trained_chara_array" to remainingVets.map { LinkedHashMap(it) },
+                        ),
+                    )
+                }
+                else -> error("Unexpected endpoint $ep")
+            }
+            val packed = UmaCrypto.pack(UmaCrypto.makeSid("777", udid), udidRaw, authBytes, respPayload, udid)
+            Response.Builder()
+                .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(packed.toResponseBody("application/x-msgpack".toMediaType())).build()
+        }
+
+        val offlineHttp = OkHttpClient.Builder().addInterceptor(interceptor).build()
+        val umaClient = UmaClient(
+            http = offlineHttp, udidStr = udid, deviceId = "ef".repeat(20), deviceName = "Windows PC",
+            graphicsDevice = "Direct3D 11", ipAddress = "127.0.0.1", platformOs = DeviceIdentity.PORTABLE_WINDOWS_OS,
+            viewerId = 777L, authKeyHex = authHex, steamId = "76561198000000002", steamTicket = "",
+            appVer = UmaClient.DEFAULT_APP_VER, resVer = "10008795", provider = null, timing = null,
+        )
+
+        SweepyEngine(store, createRepoAssetSource(), http = offlineHttp).use { engine ->
+            val clientField = engine.javaClass.getDeclaredField("client").apply { isAccessible = true }
+            val rawField = engine.javaClass.getDeclaredField("rawAccountData").apply { isAccessible = true }
+            val dashField = engine.javaClass.getDeclaredField("dashboard").apply { isAccessible = true }
+            val seedRaw = linkedMapOf<String, Any?>(
+                "user_info" to linkedMapOf("name" to "T", "viewer_id" to 777L, "partner_chara_id" to 1L),
+                "trained_chara_array" to remainingVets.map { LinkedHashMap(it) },
+            )
+            clientField.set(engine, umaClient)
+            rawField.set(engine, seedRaw)
+            dashField.set(engine, engine.catalog.formatAccountStatus(seedRaw))
+
+            val refreshed = engine.veteranRoster(refresh = true)
+            val vets = JsonCodec.asList(refreshed["veterans"]).orEmpty().mapNotNull(JsonCodec::asMap)
+            val byId = vets.associateBy { JsonCodec.asLong(it["trained_chara_id"]) }
+            assertEquals("Star Uma", byId[1L]?.get("protected"))
+            assertEquals("Active career", byId[2L]?.get("protected"))
+            assertEquals("Champions", byId[3L]?.get("protected"))
+            assertEquals("Heroes", byId[4L]?.get("protected"))
+            assertEquals("Daily Race", byId[5L]?.get("protected"))
+            assertNull(byId[6L]?.get("protected"))
+
+            val rsession = refreshed["roster_session"].toString()
+            assertFailsWith<IllegalStateException> {
+                engine.transferVeterans(mapOf("confirmed" to true, "roster_session" to rsession, "veterans" to listOf(byId[1L])))
+            }
+
+            umaCalls.clear()
+            val toDelete = (6L..26L).map { byId[it]!! }
+            val result = engine.transferVeterans(mapOf("confirmed" to true, "roster_session" to rsession, "veterans" to toDelete))
+            val removed = JsonCodec.asList(result["transferred"]).orEmpty().mapNotNull(JsonCodec::asLongOrNull)
+            assertEquals(21, removed.size)
+            assertEquals(
+                listOf("load/index", "trained_chara/load", "trained_chara/remove", "trained_chara/remove"),
+                umaCalls.map { it.first },
+            )
+            assertEquals(listOf(20, 1), umaCalls.filter { it.first == "trained_chara/remove" }.map { it.second!!.size })
+        }
+    }
 }

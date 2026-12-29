@@ -1,6 +1,4 @@
-# Sweepy
-
-Headless Umamusume bot and account utilities for PC and Android.
+# Headless Uma bot and account utilities for PC and Android.
 
 > Ace Factory is in training. No ETA, likely won't make next CM due to compute.
 

@@ -6601,8 +6601,8 @@ function bindStatic() {
         loginBook.addEventListener("focusout", () => setTimeout(syncLoginKeyboardState, 0));
     }
     if (window.visualViewport) {
-        window.visualViewport.addEventListener("resize", syncLoginKeyboardState);
-        window.visualViewport.addEventListener("scroll", syncLoginKeyboardState);
+        window.visualViewport.addEventListener("resize", syncLoginKeyboardState, { passive: true });
+        window.visualViewport.addEventListener("scroll", syncLoginKeyboardState, { passive: true });
     }
     window.addEventListener("resize", syncLoginKeyboardState, { passive: true });
 
@@ -6903,14 +6903,14 @@ function bindStatic() {
     };
     window.addEventListener("resize", repositionSuggest, { passive: true });
     if (window.visualViewport) {
-        window.visualViewport.addEventListener("resize", repositionSuggest);
-        window.visualViewport.addEventListener("scroll", repositionSuggest);
+        window.visualViewport.addEventListener("resize", repositionSuggest, { passive: true });
+        window.visualViewport.addEventListener("scroll", repositionSuggest, { passive: true });
     }
     document.addEventListener("scroll", (event) => {
         if (parentSkillSuggest && !parentSkillSuggest.hidden && !parentSkillSuggest.contains(event.target)) {
             positionParentSkillSuggest();
         }
-    }, true);
+    }, { capture: true, passive: true });
 
     const parentDeckToggle = $("parent-deck-skills-toggle");
     if (parentDeckToggle) {
@@ -7980,12 +7980,12 @@ function bindUtilitiesPicker() {
         dialog.style.top = Math.round(top) + "px";
     }
 
-    window.addEventListener("resize", positionPicker);
-    window.visualViewport?.addEventListener("resize", positionPicker);
-    window.visualViewport?.addEventListener("scroll", positionPicker);
+    window.addEventListener("resize", positionPicker, { passive: true });
+    window.visualViewport?.addEventListener("resize", positionPicker, { passive: true });
+    window.visualViewport?.addEventListener("scroll", positionPicker, { passive: true });
     document.addEventListener("scroll", (event) => {
-        if (!dialog.contains(event.target)) positionPicker();
-    }, true);
+        if (dialog.open && !dialog.contains(event.target)) positionPicker();
+    }, { capture: true, passive: true });
     document.addEventListener("pointerdown", (event) => {
         if (dialog.open && !dialog.contains(event.target) && (!anchor || !anchor.contains(event.target))) dialog.close();
     });

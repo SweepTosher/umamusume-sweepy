@@ -599,14 +599,6 @@
                                                 <div id="vet-hints" role="listbox" aria-label="Prompt suggestions" hidden></div>
                                                 <div id="vet-error" role="status" hidden></div>
                                             </div>
-                                            <select id="vet-clean-filter" aria-label="Cleanup filter">
-                                                <option value="spares">Weaker copies</option>
-                                                <option value="">All eligible</option>
-                                                <option value="weak">1★ stat</option>
-                                                <option value="copies">Same outfit</option>
-                                                <option value="review">Review</option>
-                                                <option value="risk">Flagged</option>
-                                            </select>
                                             <button id="vet-reset" class="text-btn" type="button" hidden>Reset</button>
                                             <button id="vet-filter" class="text-btn" type="button" aria-expanded="false" aria-controls="vet-filters">Filters</button>
                                             <label for="vet-sort" class="field-lbl vet-sort-lbl">Sort</label>
@@ -641,10 +633,9 @@
                                         <label>Spark<select id="vet-spark"><option value="">Any</option></select></label>
                                     </div>
                                     <section id="vet-cleanup" hidden>
-                                        <div id="vet-clean-presets" class="vet-clean-presets" role="tablist" aria-label="Cleanup presets"></div>
                                         <div class="vet-clean-bar">
                                             <span id="vet-eligible"></span>
-                                            <button id="vet-batch" class="text-btn" type="button">Select 5</button>
+                                            <button id="vet-batch" class="text-btn" type="button">Select all</button>
                                         </div>
                                         <div id="vet-space" aria-live="polite"></div>
                                         <div id="vet-confirm" hidden>

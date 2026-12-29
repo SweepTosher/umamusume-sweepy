@@ -1547,7 +1547,24 @@ void main() {
         const reducedMotionMql = window.matchMedia
             ? window.matchMedia("(prefers-reduced-motion: reduce)")
             : null;
-        reducedMotion = Boolean(reducedMotionMql && reducedMotionMql.matches);
+        const mobileLiteMql = window.matchMedia
+            ? window.matchMedia("(max-width: 800px), (pointer: coarse)")
+            : null;
+        reducedMotion = Boolean(
+            (reducedMotionMql && reducedMotionMql.matches)
+            || (mobileLiteMql && mobileLiteMql.matches)
+        );
+        if (mobileLiteMql && mobileLiteMql.matches) {
+            for (const cid of ["loading-shader-canvas", "login-shader-canvas", "utilities-shader-canvas"]) {
+                const el = document.getElementById(cid);
+                if (el) {
+                    el.hidden = true;
+                    el.style.display = "none";
+                }
+            }
+            window.SweepyArt = { triggerFlare: function () {} };
+            return;
+        }
         parallax.winW = window.innerWidth || 1440;
         parallax.winH = window.innerHeight || 900;
         lastWinW = parallax.winW;

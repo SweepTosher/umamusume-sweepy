@@ -1394,29 +1394,40 @@ class LocalHttpServer(
     private fun handleConnection(sock: Socket) {
         try {
             sock.use { s ->
-                s.soTimeout = 15_000
-                val input = BufferedInputStream(s.getInputStream())
+                s.tcpNoDelay = true
+                val input = BufferedInputStream(s.getInputStream(), 16 * 1024)
                 val out = s.getOutputStream()
-                val req = try {
-                    readHttpRequest(input) ?: return
-                } catch (exc: HeaderTooLargeException) {
-                    out.write(jsonResponse(431, mapOf("ok" to false, "error" to (exc.message ?: "Request headers too large"))))
+                var handled = 0
+                while (!closed && handled < MAX_KEEPALIVE_REQUESTS) {
+                    s.soTimeout = if (handled == 0) 15_000 else 10_000
+                    val req = try {
+                        readHttpRequest(input) ?: return
+                    } catch (_: SocketTimeoutException) {
+                        return
+                    } catch (exc: HeaderTooLargeException) {
+                        out.write(jsonResponse(431, mapOf("ok" to false, "error" to (exc.message ?: "Request headers too large"))))
+                        out.flush()
+                        return
+                    } catch (exc: BadRequestException) {
+                        out.write(jsonResponse(400, mapOf("ok" to false, "error" to (exc.message ?: "Bad request"))))
+                        out.flush()
+                        return
+                    }
+                    handled += 1
+                    val qIdx = req.target.indexOf('?')
+                    val reqPath = if (qIdx >= 0) req.target.substring(0, qIdx) else req.target
+                    if (req.method == "POST" && reqPath == "/api/uql/stream") {
+                        handleUqlStream(req, out)
+                        return
+                    }
+                    val connHdr = req.headers["connection"]?.lowercase().orEmpty()
+                    val wantsKeepAlive = req.version == "HTTP/1.1" && "close" !in connHdr && handled < MAX_KEEPALIVE_REQUESTS
+                    val resp = dispatch(req, keepAlive = wantsKeepAlive)
+                    out.write(resp)
                     out.flush()
-                    return
-                } catch (exc: BadRequestException) {
-                    out.write(jsonResponse(400, mapOf("ok" to false, "error" to (exc.message ?: "Bad request"))))
-                    out.flush()
-                    return
+                    val headSlice = resp.copyOfRange(0, minOf(resp.size, 256)).toString(Charsets.ISO_8859_1)
+                    if (!wantsKeepAlive || "\r\nConnection: keep-alive\r\n" !in headSlice) return
                 }
-                val qIdx = req.target.indexOf('?')
-                val reqPath = if (qIdx >= 0) req.target.substring(0, qIdx) else req.target
-                if (req.method == "POST" && reqPath == "/api/uql/stream") {
-                    handleUqlStream(req, out)
-                    return
-                }
-                val resp = dispatch(req)
-                out.write(resp)
-                out.flush()
             }
         } catch (_: Throwable) {
         }
@@ -1425,6 +1436,7 @@ class LocalHttpServer(
     private data class HttpRequest(
         val method: String,
         val target: String,
+        val version: String,
         val headers: Map<String, String>,
         val body: ByteArray,
     )
@@ -1455,6 +1467,7 @@ class LocalHttpServer(
         if (first.size < 2) return null
         val method = first[0].uppercase()
         val target = first[1]
+        val version = if (first.size >= 3) first[2].uppercase() else "HTTP/1.0"
         val hdrs = LinkedHashMap<String, String>()
         for (line in lines.drop(1)) {
             if (line.isEmpty()) break
@@ -1464,7 +1477,7 @@ class LocalHttpServer(
             }
         }
         if (hdrs.containsKey("transfer-encoding")) {
-            return HttpRequest(method, target, hdrs, ByteArray(0))
+            return HttpRequest(method, target, version, hdrs, ByteArray(0))
         }
         val rawLen = hdrs["content-length"]
         val contentLength = if (rawLen != null) {
@@ -1482,7 +1495,7 @@ class LocalHttpServer(
             if (n < 0) throw BadRequestException("Truncated request body")
             read += n
         }
-        return HttpRequest(method, target, hdrs, body)
+        return HttpRequest(method, target, version, hdrs, body)
     }
 
     private fun validateLocalRequest(req: HttpRequest, isPost: Boolean): String? {
@@ -1508,10 +1521,10 @@ class LocalHttpServer(
         (u.scheme == "http" || u.scheme == "https") && h in ALLOWED_LOCAL_HOSTS
     }.getOrDefault(false)
 
-    private fun dispatch(req: HttpRequest): ByteArray {
+    private fun dispatch(req: HttpRequest, keepAlive: Boolean = false): ByteArray {
         val isPost = req.method == "POST"
         validateLocalRequest(req, isPost)?.let { reason ->
-            return jsonResponse(403, mapOf("ok" to false, "error" to reason))
+            return jsonResponse(403, mapOf("ok" to false, "error" to reason), keepAlive = false)
         }
         val qIdx = req.target.indexOf('?')
         val path = if (qIdx >= 0) req.target.substring(0, qIdx) else req.target
@@ -1590,25 +1603,25 @@ class LocalHttpServer(
                     staticFile.first.endsWith(".webp") ||
                     staticFile.first.endsWith(".woff2")
                 ) {
-                    "public, max-age=300"
+                    "public, max-age=86400, immutable"
                 } else {
                     "no-store"
                 }
-                return buildHttpResponse(200, "OK", staticFile.second, data, cacheControl = cache)
+                return buildHttpResponse(200, "OK", staticFile.second, data, cacheControl = cache, keepAlive = keepAlive)
             }
             return try {
                 when (path) {
-                    "/api/account/summary" -> jsonResponse(200, engine.accountSummary(refresh = query["fresh"] == "1"))
+                    "/api/account/summary" -> jsonResponse(200, engine.accountSummary(refresh = query["fresh"] == "1"), keepAlive = keepAlive)
                     "/api/utilities/veterans" -> {
                         if (!AppConstants.UQL_ENABLED && (query["uql"]?.isNotBlank() == true || query["query"]?.isNotBlank() == true)) {
-                            jsonResponse(403, mapOf("ok" to false, "error" to "uql_sealed", "detail" to "UQL is not available"))
+                            jsonResponse(403, mapOf("ok" to false, "error" to "uql_sealed", "detail" to "UQL is not available"), keepAlive = keepAlive)
                         } else {
-                            jsonResponse(200, engine.veteranRoster(query["fresh"] == "1"))
+                            jsonResponse(200, engine.veteranRoster(query["fresh"] == "1"), keepAlive = keepAlive)
                         }
                     }
-                    "/api/session" -> jsonResponse(200, engine.sessionPayload(refresh = query["fresh"] == "1"))
-                    "/api/utilities/dailies" -> jsonResponse(200, engine.dailiesStatus())
-                    "/api/career/runner" -> jsonResponse(200, engine.runnerStatus())
+                    "/api/session" -> jsonResponse(200, engine.sessionPayload(refresh = query["fresh"] == "1"), keepAlive = keepAlive)
+                    "/api/utilities/dailies" -> jsonResponse(200, engine.dailiesStatus(), keepAlive = keepAlive)
+                    "/api/career/runner" -> jsonResponse(200, engine.runnerStatus(), keepAlive = keepAlive)
                     "/api/career/final-turn-export" -> {
                         val exp = engine.finalTurnExport()
                         if (query["download"] == "1") {
@@ -2006,7 +2019,7 @@ class LocalHttpServer(
         return jsonResponse(status, payload)
     }
 
-    private fun jsonResponse(status: Int, payload: Any?): ByteArray {
+    private fun jsonResponse(status: Int, payload: Any?, keepAlive: Boolean = false): ByteArray {
         val reason = when (status) {
             200 -> "OK"
             400 -> "Bad Request"
@@ -2024,6 +2037,7 @@ class LocalHttpServer(
         return buildHttpResponse(
             status, reason, "application/json; charset=utf-8",
             JsonCodec.encode(payload).toByteArray(Charsets.UTF_8),
+            keepAlive = keepAlive,
         )
     }
 
@@ -2034,11 +2048,12 @@ class LocalHttpServer(
         body: ByteArray,
         cacheControl: String = "no-store",
         extraHeaders: Map<String, String> = emptyMap(),
+        keepAlive: Boolean = false,
     ): ByteArray {
         val hdr = StringBuilder()
         hdr.append("HTTP/1.1 ").append(status).append(' ').append(reason).append("\r\n")
         hdr.append("Server: sweepy\r\n")
-        hdr.append("Connection: close\r\n")
+        hdr.append(if (keepAlive) "Connection: keep-alive\r\nKeep-Alive: timeout=10, max=64\r\n" else "Connection: close\r\n")
         hdr.append("Content-Type: ").append(contentType).append("\r\n")
         hdr.append("Content-Length: ").append(body.size).append("\r\n")
         hdr.append("Cache-Control: ").append(cacheControl).append("\r\n")
@@ -2060,6 +2075,7 @@ class LocalHttpServer(
     }
 
     companion object {
+        private const val MAX_KEEPALIVE_REQUESTS = 64
         private const val MAX_BODY_BYTES = 2 * 1024 * 1024
         private const val UQL_MAX_PROMPT_CHARS = 512
         private const val UQL_MAX_PREVIOUS_CHARS = 4096

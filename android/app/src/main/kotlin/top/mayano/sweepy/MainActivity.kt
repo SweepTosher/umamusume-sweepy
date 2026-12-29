@@ -21,6 +21,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -38,6 +39,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import top.mayano.sweepy.core.JsonCodec
+import java.io.ByteArrayInputStream
 import java.util.Locale
 import kotlin.math.round
 
@@ -346,6 +348,56 @@ class MainActivity : ComponentActivity() {
     }
 
     private inner class LoopbackWebClient : WebViewClient() {
+        override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+            if (request == null || !request.method.equals("GET", ignoreCase = true)) return null
+            val uri = request.url ?: return null
+            val rt = runtimeIfReady() ?: return null
+            val host = uri.host?.lowercase(Locale.US)
+            if ((host != "127.0.0.1" && host != "localhost") || uri.port != rt.server.port) return null
+            val path = uri.path ?: return null
+            val resolved: Pair<String, String> = when {
+                path == "/sweepy3.webp" -> "sweepy3.webp" to "image/webp"
+                path == "/sweepy-gm.webp" -> "sweepy-gm.webp" to "image/webp"
+                path == "/sweepy-gl.webp" -> "sweepy-gl.webp" to "image/webp"
+                path == "/sweepy2.png" || path == "/favicon.ico" -> "sweepy2.png" to "image/png"
+                path.startsWith("/assets/parent/races/") -> {
+                    val f = path.substring(21)
+                    if (!SAFE_ASSET_NAME_RE.matches(f) || ".." in f || !f.endsWith(".webp")) return null
+                    "assets/parent/races/$f" to "image/webp"
+                }
+                path.startsWith("/assets/parent/icons/") -> {
+                    val f = path.substring(21)
+                    if (!SAFE_ASSET_NAME_RE.matches(f) || ".." in f || !f.endsWith(".webp")) return null
+                    "assets/parent/icons/$f" to "image/webp"
+                }
+                path.startsWith("/assets/sweepy_art/") -> {
+                    val f = path.substring(19)
+                    if (!SAFE_ASSET_NAME_RE.matches(f) || ".." in f || !f.endsWith(".webp")) return null
+                    "assets/sweepy_art/$f" to "image/webp"
+                }
+                path.startsWith("/fonts/") -> {
+                    val f = path.substring(7)
+                    if (!SAFE_ASSET_NAME_RE.matches(f) || ".." in f || !f.endsWith(".woff2")) return null
+                    "fonts/$f" to "font/woff2"
+                }
+                path.startsWith("/chara/") -> {
+                    val f = path.substring(7)
+                    if (!SAFE_ASSET_NAME_RE.matches(f) || ".." in f || !f.endsWith(".png")) return null
+                    "chara/$f" to "image/png"
+                }
+                else -> return null
+            }
+            val bytes = rt.engine.assets.readBytes(resolved.first) ?: return null
+            return WebResourceResponse(
+                resolved.second,
+                null,
+                200,
+                "OK",
+                STATIC_ASSET_HEADERS,
+                ByteArrayInputStream(bytes),
+            )
+        }
+
         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
             val uri = request?.url ?: return false
             val host = uri.host?.lowercase(Locale.US)
@@ -492,5 +544,11 @@ class MainActivity : ComponentActivity() {
         private const val BACK_DISMISS_JS =
             "(function(){try{return typeof window.dismissSweepyPanel==='function'?Boolean(window.dismissSweepyPanel()):false;}catch(_){return false;}})()"
         private val EXTERNAL_SCHEMES = setOf("https", "http", "steam")
+        private val SAFE_ASSET_NAME_RE = Regex("^[A-Za-z0-9._-]+$")
+        private val STATIC_ASSET_HEADERS = mapOf(
+            "Cache-Control" to "public, max-age=86400, immutable",
+            "X-Content-Type-Options" to "nosniff",
+            "Cross-Origin-Resource-Policy" to "same-origin",
+        )
     }
 }

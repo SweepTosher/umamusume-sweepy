@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.res.AssetManager
 import android.os.Handler
 import android.os.Looper
+import android.util.LruCache
 import okhttp3.OkHttpClient
 import top.mayano.sweepy.core.AssetSource
 import top.mayano.sweepy.core.LocalHttpServer
@@ -20,9 +21,21 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 private class AssetManagerSource(private val assets: AssetManager) : AssetSource {
-    override fun readBytes(relativePath: String): ByteArray? = runCatching {
-        assets.open(relativePath.trimStart('/')).use { it.readBytes() }
-    }.getOrNull()
+    private val cache = object : LruCache<String, ByteArray>(16 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: ByteArray): Int = value.size
+    }
+
+    override fun readBytes(relativePath: String): ByteArray? {
+        val clean = relativePath.trimStart('/')
+        cache.get(clean)?.let { return it }
+        val bytes = runCatching {
+            assets.open(clean).use { it.readBytes() }
+        }.getOrNull() ?: return null
+        if (bytes.size <= 2 * 1024 * 1024) {
+            cache.put(clean, bytes)
+        }
+        return bytes
+    }
 }
 
 data class PendingExport(

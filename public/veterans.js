@@ -18,8 +18,32 @@ const veteranDesk = (() => {
     let uqlCooldownTimer = null;
     let copyUqlTimer = null;
     let savedQueries = loadSavedQueries();
+    const PAGE_SIZE = 48;
+    let rosterCardCounts = new Map();
+    let rosterSourceCounts = new Map();
+    let listObserver = null;
+    let cleanupObserver = null;
     const isRunLocked = () => Boolean(state.session?.runner?.running || state.dailies?.running || state.session?.dailies?.running);
     const modeName = () => cleanup ? "cleanup" : ranked ? "pairs" : "roster";
+    function disconnectListObserver() {
+        if (listObserver) {
+            listObserver.disconnect();
+            listObserver = null;
+        }
+    }
+    function disconnectCleanupObserver() {
+        if (cleanupObserver) {
+            cleanupObserver.disconnect();
+            cleanupObserver = null;
+        }
+    }
+    function resizePromptBox() {
+        const codeEl = get("code");
+        if (codeEl && codeEl.offsetWidth) {
+            codeEl.style.height = "auto";
+            codeEl.style.height = codeEl.scrollHeight + "px";
+        }
+    }
     function clearUqlCooldownTimer() {
         if (uqlCooldownTimer !== null) {
             clearInterval(uqlCooldownTimer);
@@ -241,6 +265,7 @@ const veteranDesk = (() => {
             if (codeEl && codeEl.value.trim() !== promptText) codeEl.value = promptText;
             const rawEl = get("uql-raw");
             if (rawEl) rawEl.value = cleanUql;
+            resizePromptBox();
             selected = expanded = comparing = null;
             if (get("list")) get("list").scrollTop = 0;
             if (get("removals")) get("removals").scrollTop = 0;
@@ -376,14 +401,6 @@ const veteranDesk = (() => {
             render();
         }
     }
-    const cleanPresets = [
-        {value:"spares", label:"Weaker copies"},
-        {value:"", label:"All eligible"},
-        {value:"weak", label:"1★ stat"},
-        {value:"copies", label:"Same outfit"},
-        {value:"review", label:"Review"},
-        {value:"risk", label:"Flagged"},
-    ];
     const cleanText = text => String(text || "")
         .replace(/\s*[\u2013\u2014]\s*/g, " - ")
         .replace(/\s{2,}/g, " ")
@@ -564,6 +581,7 @@ const veteranDesk = (() => {
         const img = make("img", "vet-icon");
         img.src = "/assets/sweepy_art/" + db.avatars[v.id];
         img.loading = "lazy";
+        img.decoding = "async";
         img.alt = "";
         return img;
     }
@@ -1043,10 +1061,14 @@ const veteranDesk = (() => {
                 }
             }
             if (!active) {
+                if (listEl && listEl.parentElement) listEl.parentElement.classList.remove("has-sheet");
                 expanded = null;
                 return;
             }
+            if (listEl && listEl.parentElement) listEl.parentElement.classList.add("has-sheet");
             active.after(host);
+        } else if (listEl && listEl.parentElement) {
+            listEl.parentElement.classList.remove("has-sheet");
         }
         if (!v && !pinned) return;
         const target = charaId(targetValue());
@@ -1346,12 +1368,16 @@ const veteranDesk = (() => {
         uql = uqlEnabled() ? createVeteranUql(db,roster) : null;
         const outfits = new Map();
         const owners = new Map();
+        rosterCardCounts = new Map();
+        rosterSourceCounts = new Map();
         for (const v of roster) {
             if (!outfits.has(v.card)) outfits.set(v.card,[]);
             outfits.get(v.card).push(v);
+            rosterCardCounts.set(v.card, (rosterCardCounts.get(v.card) || 0) + 1);
             for (const f of v.line) {
                 if (!owners.has(f.group)) owners.set(f.group,[]);
                 owners.get(f.group).push(v);
+                rosterSourceCounts.set(f.group, (rosterSourceCounts.get(f.group) || 0) + 1);
             }
         }
         for (const runs of outfits.values()) runs.sort((a,b) => b.score-a.score || b.tid-a.tid);
@@ -1399,24 +1425,26 @@ const veteranDesk = (() => {
     function eligibleForTransfer(v) {
         return !v.protected && v.mark !== "keep" && v !== manualPin && v !== fixed;
     }
-    function matchesCleanPreset(v, group) {
-        if (group === "spares") return Boolean(v.better && v.better.mark !== "review" && !v.cautions.length);
-        if (group === "risk") return v.cautions.length > 0;
-        if (group === "weak") return v.stat === 1;
-        if (group === "copies") return v.copies >= 2;
-        if (group === "review") return v.mark === "review";
-        return true;
-    }
     function transferWarnings() {
-        const remaining = roster.filter(v => !checked.has(v));
-        const cards = new Set(remaining.map(v => v.card));
-        const sources = new Set(remaining.flatMap(v => v.line.map(f => f.group)));
+        if (!checked.size) return [];
+        const selCards = new Map();
+        const selSources = new Map();
+        for (const v of checked) {
+            selCards.set(v.card, (selCards.get(v.card) || 0) + 1);
+            for (const f of v.line) {
+                selSources.set(f.group, (selSources.get(f.group) || 0) + 1);
+            }
+        }
         const lost = new Set();
         const last = new Set();
         for (const v of checked) {
-            if (!cards.has(v.card)) last.add(v.name);
+            if ((rosterCardCounts.get(v.card) || 0) <= (selCards.get(v.card) || 0)) {
+                last.add(v.name);
+            }
             for (const f of v.line) {
-                if (!sources.has(f.group)) lost.add(f.label);
+                if ((rosterSourceCounts.get(f.group) || 0) <= (selSources.get(f.group) || 0)) {
+                    lost.add(f.label);
+                }
             }
         }
         const describe = items => [...items].slice(0,3).join(", ") + (items.size > 3 ? " +" + (items.size-3) : "");
@@ -1425,124 +1453,54 @@ const veteranDesk = (() => {
         if (lost.size) warnings.push({tone:"danger", text:"Last spark source · " + describe(lost)});
         return warnings;
     }
-    function shortlist() {
-        const group = get("clean-filter") ? get("clean-filter").value : "";
-        if (reviewing || !["spares","weak","review"].includes(group)) return [];
-        const kept = new Set([...checked].map(v => v.better).filter(Boolean));
-        const sources = new Map();
-        const cards = new Map();
-        for (const v of roster) {
-            if (checked.has(v)) continue;
-            cards.set(v.card,(cards.get(v.card) || 0) + 1);
-            for (const f of v.line) sources.set(f.group,(sources.get(f.group) || 0) + 1);
-        }
-        const next = [];
-        for (const v of cleanupRows) {
-            if (checked.has(v) || kept.has(v)) continue;
-            if ((cards.get(v.card) || 0) < 2) continue;
-            if (group === "spares") {
-                if (!v.better || checked.has(v.better) || next.includes(v.better)) continue;
-            } else if (group === "weak") {
-                if (!v.complete || v.apt >= 3 || v.blue >= 8 || v.pink >= 8) continue;
-                if (v.better && (checked.has(v.better) || next.includes(v.better))) continue;
-            } else if (group === "review") {
-                if (v.better && (checked.has(v.better) || next.includes(v.better))) continue;
-            }
-            if (v.line.some(f => (sources.get(f.group) || 0) < 2)) continue;
-            next.push(v);
-            cards.set(v.card,cards.get(v.card) - 1);
-            for (const f of v.line) sources.set(f.group,sources.get(f.group) - 1);
-            if (v.better) kept.add(v.better);
-            if (next.length === 5) break;
-        }
-        return next;
-    }
     function capacity() {
         const max = Number(state.session?.account_summary?.counts?.veterans_max);
         return roster && max >= roster.length ? max : 0;
-    }
-    function renderCleanPresets(eligible) {
-        const host = get("clean-presets");
-        if (!host) return;
-        host.hidden = reviewing;
-        if (reviewing) return;
-        const activeGroup = get("clean-filter") ? get("clean-filter").value : "";
-        const focusedPreset = document.activeElement && host.contains(document.activeElement)
-            ? document.activeElement.dataset.preset : null;
-        const queryEligible = query
-            ? eligible.filter(v => {
-                const affinity = fixed ? pairScore(fixed,v) : v.scoreLine?.total;
-                return Boolean(query.match(v,null,affinity));
-            })
-            : eligible;
-        host.replaceChildren();
-        for (const preset of cleanPresets) {
-            const count = queryEligible.filter(v => matchesCleanPreset(v,preset.value)).length;
-            const active = preset.value === activeGroup;
-            const tab = make("button","vet-clean-tab" + (active ? " is-active" : ""));
-            tab.type = "button";
-            tab.dataset.preset = preset.value;
-            tab.setAttribute("role","tab");
-            tab.setAttribute("aria-selected",String(active));
-            tab.tabIndex = active ? 0 : -1;
-            tab.append(make("span","",preset.label),make("span","vet-preset-count",String(count)));
-            tab.onclick = () => {
-                undoKeep = null;
-                if (get("notice")) get("notice").textContent = "";
-                get("clean-filter").value = preset.value;
-                get("removals").scrollTop = 0;
-                render();
-                const updated = host.querySelector('[data-preset="' + preset.value + '"]');
-                if (updated) updated.focus({preventScroll:true});
-            };
-            host.append(tab);
-        }
-        if (focusedPreset !== null) {
-            const restored = host.querySelector('[data-preset="' + focusedPreset + '"]');
-            if (restored) restored.focus({preventScroll:true});
-        }
     }
     function updateTransferButtons() {
         const count = checked.size;
         showCheckedCount();
         const busy = Boolean(state.session?.runner?.running || state.dailies?.running || state.session?.dailies?.running);
-        const ids = new Set([...checked].map(x => String(x.tid)));
-        const removals = get("removals");
-        if (removals) {
-            for (const alt of removals.querySelectorAll(".vet-alternative")) {
-                const both = ids.has(alt.dataset.copy);
-                alt.classList.toggle("both-selected",both);
-                const cue = alt.querySelector(".vet-both-selected");
-                if (cue) cue.hidden = !both;
-            }
-        }
-        const group = get("clean-filter") ? get("clean-filter").value : "";
-        const next = shortlist();
         const batch = get("batch");
         if (batch) {
-            batch.hidden = reviewing || !["spares","weak","review"].includes(group) || !next.length;
-            batch.textContent = count ? "Add " + next.length : "Select " + next.length;
+            const shownCount = cleanupRows.length;
+            const allShownChecked = shownCount > 0 && cleanupRows.every(v => checked.has(v));
+            batch.hidden = reviewing || !shownCount;
+            batch.textContent = allShownChecked ? "Deselect shown" : "Select all (" + shownCount + ")";
             batch.onclick = () => {
                 undoKeep = null;
-                for (const v of next) checked.add(v);
-                render();
+                const addAll = !cleanupRows.every(v => checked.has(v));
+                const byTid = new Map();
+                for (const v of cleanupRows) {
+                    byTid.set(v.tid, v);
+                    if (addAll) checked.add(v);
+                    else checked.delete(v);
+                }
+                const removals = get("removals");
+                if (removals) {
+                    for (const row of removals.querySelectorAll(".vet-clean-row")) {
+                        const v = byTid.get(Number(row.dataset.tid));
+                        if (!v) continue;
+                        const on = checked.has(v);
+                        row.classList.toggle("is-checked", on);
+                        const lbl = row.querySelector(".vet-check");
+                        if (lbl) lbl.classList.toggle("is-checked", on);
+                        const box = row.querySelector('input[type="checkbox"]');
+                        if (box) box.checked = on;
+                    }
+                }
+                updateTransferButtons();
             };
         }
         const maximum = capacity();
         const free = maximum - roster.length;
         const alerts = count ? transferWarnings() : [];
-        if (reviewing && count) {
-            const cautioned = [...checked].filter(v => v.cautions.length);
-            if (cautioned.length) {
-                const detail = cautioned.slice(0,2).map(v => v.name + " (" + v.cautions[0] + ")").join(", ")
-                    + (cautioned.length > 2 ? " +" + (cautioned.length - 2) : "");
-                alerts.push({tone:"warn", text:"Flagged in selection · " + detail});
-            }
-        }
         const space = get("space");
         if (space) {
             space.replaceChildren();
-            if (count && alerts.length) {
+            const showSpace = Boolean(reviewing && count && alerts.length);
+            space.hidden = !showSpace;
+            if (showSpace) {
                 for (const alert of alerts) {
                     const box = make("div","vet-blast-alert is-" + alert.tone);
                     box.append(make("strong","",alert.text));
@@ -1603,43 +1561,123 @@ const veteranDesk = (() => {
             }
         }
     }
+    function buildCleanupRow(v, spark, scope) {
+        const isChecked = checked.has(v);
+        const row = make("div","vet-clean-row" + (isChecked ? " is-checked" : ""));
+        row.dataset.tid = String(v.tid);
+        const label = make("label","vet-check" + (isChecked ? " is-checked" : ""));
+        const input = make("input");
+        input.type = "checkbox";
+        input.checked = isChecked;
+        input.setAttribute("aria-label","Select " + v.name + " " + v.score);
+        input.onchange = () => {
+            const on = input.checked;
+            if (on) checked.add(v);
+            else checked.delete(v);
+            row.classList.toggle("is-checked", on);
+            label.classList.toggle("is-checked", on);
+            if (reviewing) {
+                if (!checked.size) reviewing = false;
+                render();
+            } else {
+                updateTransferButtons();
+            }
+        };
+        const body = make("div","vet-clean-body");
+        const head = make("div","vet-clean-head");
+        const nameEl = make("span","vet-name",v.name);
+        if (reviewing) nameEl.append(make("small","vet-transfer-tag","Transfer"));
+        else if (v.mark === "review") nameEl.append(make("small","vet-tag-mark","review"));
+        if (v.outfit) nameEl.append(make("small","vet-outfit",v.outfit));
+        head.append(nameEl, make("span","vet-clean-meta",runLabel(v) + " · " + v.wins.length + " G1"));
+        const sparksEl = make("div","vet-sparks vet-clean-sparks");
+        const match = sparksForRow(v, spark, scope);
+        for (const f of v.sparks) {
+            if ((f.type === 1 || f.type === 2) && f.group !== match?.group) sparksEl.append(sparkNode(f));
+        }
+        if (match) sparksEl.append(sparkNode(match));
+        sparksEl.append(make("span","vet-white",v.whites.length + " white"));
+        body.append(head, sparksEl);
+        label.append(input, bust(v), body);
+        const actions = make("div","vet-clean-actions");
+        const extra = make("div","vet-clean-extra");
+        extra.hidden = true;
+        const infoBtn = button("Sparks", () => {
+            const open = extra.hidden;
+            extra.hidden = !open;
+            infoBtn.setAttribute("aria-expanded", String(open));
+            if (open && !extra.childElementCount) {
+                const meta = [v.scenario, v.created, reviewing ? "" : "#" + v.tid].filter(Boolean).join(" · ");
+                if (meta) extra.append(make("small","",meta));
+                const line = make("div","vet-sparks");
+                for (const f of v.line) line.append(sparkNode(f));
+                extra.append(line);
+            }
+        });
+        infoBtn.setAttribute("aria-expanded","false");
+        actions.append(infoBtn);
+        if (!reviewing) actions.append(mark(v,"Keep"));
+        row.append(label, actions, extra);
+        return row;
+    }
     function renderCleanup() {
+        disconnectCleanupObserver();
         const section = get("cleanup");
         if (section) section.classList.toggle("is-reviewing",reviewing);
         const list = get("removals");
         const scroll = list.scrollTop;
-        const group = get("clean-filter").value;
+        const min = Number(get("min").value);
+        const scope = get("scope").value;
+        const status = get("status").value;
+        const spark = Number(get("spark").value);
+        const sort = get("sort").value;
         const eligible = roster.filter(eligibleForTransfer);
         const protectedCount = roster.length - eligible.length;
-        renderCleanPresets(eligible);
-        const rows = eligible.filter(v => {
-            if (reviewing) return checked.has(v);
-            if (!matchesCleanPreset(v,group)) return false;
+        const rows = [];
+        for (const v of eligible) {
+            if (reviewing) {
+                if (checked.has(v)) rows.push(v);
+                continue;
+            }
+            if (status === "copies" && v.copies < 2) continue;
+            if (status === "review" && v.mark !== "review") continue;
+            if (status === "locked" || status === "keep") continue;
+            const sparks = scope === "own" ? v.sparks : v.line;
+            v.sparkStars = sparks.find(f => f.group === spark)?.stars || 0;
+            if (min > 1 && !sparks.some(f => f.stars >= min)) continue;
+            if (spark && v.sparkStars < min) continue;
+            v.stars = sparks.reduce((s,f) => s + f.stars, 0);
             if (query) {
                 const affinity = fixed ? pairScore(fixed,v) : v.scoreLine?.total;
                 v.priority = query.match(v,null,affinity);
-                if (!v.priority) return false;
+                if (!v.priority) continue;
             }
-            return true;
+            rows.push(v);
+        }
+        const dir = sortDir === "asc" ? -1 : 1;
+        rows.sort((a,b) => {
+            if (!reviewing) {
+                const priority = compareUql(a,b);
+                if (priority) return priority;
+            }
+            if (sort === "name") return a.name.localeCompare(b.name);
+            if (sort === "new") return b.tid - a.tid;
+            if (sort === "white") return dir * (b.whiteStars - a.whiteStars || b.whites.length - a.whites.length) || b.score - a.score;
+            if (sort === "stars") return dir * (b.stars - a.stars) || b.score - a.score;
+            if (sort === "g1") return dir * (b.wins.length - a.wins.length) || b.score - a.score;
+            return dir * (b.score - a.score);
         });
-        rows.sort((a,b) => (!reviewing && compareUql(a,b)) || (group === "copies" ? a.card-b.card : 0) ||
-            a.cautions.length-b.cautions.length || (a.stat||4)-(b.stat||4) || a.apt-b.apt ||
-            a.whiteStars-b.whiteStars || a.raceBonus-b.raceBonus || a.score-b.score);
         cleanupRows = rows;
         const eligibleEl = get("eligible");
         if (eligibleEl) {
             if (reviewing) {
                 eligibleEl.textContent = rows.length + " selected";
-            } else if (!group) {
-                const parts = [rows.length + " eligible"];
+            } else if (rows.length !== eligible.length) {
+                const parts = [rows.length + " of " + eligible.length + " eligible"];
                 if (protectedCount) parts.push(protectedCount + " protected");
                 eligibleEl.textContent = parts.join(" · ");
             } else {
-                const preset = cleanPresets.find(p => p.value === group);
-                const noun = group === "spares"
-                    ? (rows.length === 1 ? "weaker copy" : "weaker copies")
-                    : (preset ? preset.label.toLowerCase() : "matches");
-                const parts = [rows.length + " " + noun, eligible.length + " eligible"];
+                const parts = [eligible.length + " eligible"];
                 if (protectedCount) parts.push(protectedCount + " protected");
                 eligibleEl.textContent = parts.join(" · ");
             }
@@ -1648,76 +1686,41 @@ const veteranDesk = (() => {
         else if (!rosterSession && get("notice")) get("notice").textContent = "Refresh before transferring again.";
         list.replaceChildren();
         if (!rows.length && get("error").hidden) {
-            list.append(make("p","vet-empty",!eligible.length ? "No eligible veterans." :
-                group === "spares" ? "No weaker copies match." : "No matches."));
-            if (eligible.length && !query && group) list.append(button("Show all eligible",() => {
-                undoKeep = null;
-                get("clean-filter").value = "";
-                render();
-            }));
-        }
-        for (const v of rows) {
-            const row = make("div","vet-clean-row");
-            const label = make("label","vet-check");
-            const input = make("input");
-            input.type = "checkbox";
-            input.checked = checked.has(v);
-            input.setAttribute("aria-label","Select " + v.name + " " + v.score);
-            input.onchange = () => {
-                if (input.checked) checked.add(v);
-                else checked.delete(v);
-                if (reviewing) {
-                    if (!checked.size) reviewing = false;
-                    render();
-                } else updateTransferButtons();
-            };
-            const identity = make("div","vet-copy");
-            const nameEl = make("span","vet-name",v.name);
-            if (reviewing) nameEl.append(make("small","vet-transfer-tag","Transfer"));
-            identity.append(nameEl,make("small","",runLabel(v) + " · " + v.wins.length + " G1"));
-            if (v.outfit) identity.append(make("small","vet-outfit",v.outfit));
-            label.append(input,bust(v),identity);
-            const data = make("details","vet-clean-info");
-            const primary = mainSparks(v);
-            primary.append(make("span","vet-white",v.whites.length + " white"));
-            const summary = make("summary");
-            summary.append(primary);
-            const other = v.better || v.outfitRuns.find(x => x !== v);
-            if (other) {
-                const changes = changesFor(v,other);
-                const more = changes.find(f => f.left > f.right) || changes.find(f => f.left === f.right && f.leftCount > f.rightCount);
-                const less = changes.find(f => f.left < f.right) || changes.find(f => f.left === f.right && f.leftCount < f.rightCount);
-                const brief = make("span","vet-sparks vet-brief");
-                for (const f of [more,less].filter(Boolean)) {
-                    const item = f.left === f.right ? delta(f.leftCount-f.rightCount,"×") : delta(f.left-f.right,"★");
-                    item.prepend(formatSkillLabel(f.label) + " ");
-                    brief.append(item);
+            const emptyText = !eligible.length
+                ? "No eligible veterans."
+                : "No matching veterans.";
+            list.append(make("p","vet-empty",emptyText));
+        } else {
+            let shown = 0;
+            function appendCleanupChunk() {
+                const until = Math.min(rows.length, shown + PAGE_SIZE);
+                const frag = document.createDocumentFragment();
+                for (; shown < until; shown++) {
+                    frag.append(buildCleanupRow(rows[shown], spark, scope));
                 }
-                if (!changes.length) brief.append(make("span","","Same spark totals"));
-                else if (changes.length > brief.childElementCount) brief.append(make("small","", (changes.length-brief.childElementCount) + " more"));
-                const alt = make("span","vet-alternative");
-                alt.dataset.copy = String(other.tid);
-                alt.append(make("span","vet-vs-label","vs " + runLabel(other)));
-                const bothTag = make("span","vet-both-selected","also selected");
-                bothTag.hidden = !checked.has(other);
-                alt.append(bothTag);
-                brief.append(alt);
-                summary.append(brief);
+                list.append(frag);
+                if (shown < rows.length) {
+                    const rem = rows.length - shown;
+                    const moreBtn = button("Show more (" + rem + ")", () => {
+                        disconnectCleanupObserver();
+                        moreBtn.remove();
+                        appendCleanupChunk();
+                    });
+                    moreBtn.className = "text-btn vet-more-btn";
+                    list.append(moreBtn);
+                    if (typeof IntersectionObserver === "function") {
+                        cleanupObserver = new IntersectionObserver(entries => {
+                            if (entries.some(e => e.isIntersecting)) {
+                                disconnectCleanupObserver();
+                                moreBtn.remove();
+                                appendCleanupChunk();
+                            }
+                        }, {rootMargin: "320px"});
+                        cleanupObserver.observe(moreBtn);
+                    }
+                }
             }
-            if (v.cautions.length) summary.append(make("span","vet-caution",v.cautions.join(" · ")));
-            data.append(summary);
-            data.ontoggle = () => {
-                if (!data.open || data.childElementCount > 1) return;
-                if (other) data.append(compareRuns(v,other));
-                const line = make("div","vet-sparks");
-                for (const f of v.line) line.append(sparkNode(f));
-                data.append(make("small","",[v.scenario,v.created,reviewing ? "" : "#" + v.tid].filter(Boolean).join(" · ")),
-                    make("span","field-lbl","Lineage"),line);
-            };
-            row.append(label,data);
-            if (!reviewing) row.append(mark(v,"Keep"));
-            else if (!v.sameRating) identity.append(make("small","","#" + v.tid));
-            list.append(row);
+            appendCleanupChunk();
         }
         list.scrollTop = scroll;
         updateTransferButtons();
@@ -1846,13 +1849,11 @@ const veteranDesk = (() => {
         if (desk) desk.hidden = cleanup;
         if (tools) tools.hidden = cleanup && reviewing;
         if (get("cleanup")) get("cleanup").hidden = !cleanup;
-        const cleanFilterTrigger = get("clean-filter")?.nextElementSibling;
-        if (cleanFilterTrigger) cleanFilterTrigger.hidden = !cleanup;
-        if (get("filter")) get("filter").hidden = cleanup;
+        if (get("filter")) get("filter").hidden = cleanup && reviewing;
         const sortLabel = section.querySelector('.vet-sort-lbl, label[for="vet-sort"], label[for="vet-sort-trigger"]');
         const sortTrigger = get("sort")?.nextElementSibling;
-        if (sortTrigger) sortTrigger.hidden = cleanup || ranked;
-        if (sortLabel) sortLabel.hidden = cleanup || ranked;
+        if (sortTrigger) sortTrigger.hidden = ranked || (cleanup && reviewing);
+        if (sortLabel) sortLabel.hidden = ranked || (cleanup && reviewing);
         const maximum = capacity();
         if (get("capacity")) get("capacity").textContent = maximum ? fmtNum(roster.length) + " / " + fmtNum(maximum) : "";
         const maxStars = (get("scope").value === "line" ? 9 : 3) * (ranked && get("spark").value ? 2 : 1);
@@ -1924,20 +1925,17 @@ const veteranDesk = (() => {
             addIcon(targetButton,query.target);
             targetButton.disabled=true;
         }
-        const sortHidden = cleanup || ranked || query?.ordered===true;
+        const sortHidden = ranked || (cleanup && reviewing) || query?.ordered===true;
         if (sortTrigger) sortTrigger.hidden = sortHidden;
         if (sortLabel) sortLabel.hidden = sortHidden;
-        if (uqlOn && code.offsetWidth) {
-            code.style.height = "auto";
-            code.style.height = code.scrollHeight + "px";
-        }
         fixed=query?.legacy || manualPin;
         if (!cleanup && fixed && fixed.id===charaId(targetValue())) fixed=null;
         if (fixed) checked.delete(fixed);
         if (cleanup && query) for (const v of roster) v.scoreLine=branchScore(v,charaId(targetValue()));
         if (cleanup) {
             if (!checked.size) reviewing = false;
-            if (get("reset")) get("reset").hidden = true;
+            const cleanActiveFilters = countActiveFilters();
+            if (get("reset")) get("reset").hidden = reviewing || (!cleanActiveFilters && get("sort").value === "rating" && sortDir === "desc");
             renderCleanup();
             return;
         }
@@ -2027,6 +2025,7 @@ const veteranDesk = (() => {
         });
         if (!visible.includes(selected)) { selected = visible[0]; comparing = null; }
         get("count").textContent = visible.length === roster.length ? roster.length + " veterans" : visible.length + " of " + roster.length;
+        disconnectListObserver();
         if (!visible.length && get("error").hidden) {
             const emptyMsg = !roster.length
                 ? "No veterans. Refresh to sync."
@@ -2034,27 +2033,61 @@ const veteranDesk = (() => {
                 ? "No matching veterans. Tweak to relax or Copy for uma.moe."
                 : "No matches. Try fewer filters.";
             list.append(make("p","vet-empty",emptyMsg));
-        }
-        for (const v of visible) {
-            const row = button("",() => choose(v));
-            row.className = "vet-row";
-            row.dataset.id = String(v.tid);
-            const copy = make("div","vet-copy");
-            const name = makeNameNode(v);
-            const line = make("div","vet-sparks");
-            const match = sparksForRow(v,spark,scope);
-            for (const f of v.sparks.filter(f => (f.type === 1 || f.type === 2) && f.group !== match?.group)) line.append(sparkNode(f));
-            if (match) line.append(sparkNode(match));
-            if (compact.matches && metric === "affinity" && !match) line.append(make("span","vet-white",v.whites.length + " white"));
-            if (!line.children.length) line.textContent = v.scenario || "No sparks";
-            copy.append(name,line);
-            const runner = make("div","vet-runner");
-            runner.append(bust(v),copy);
-            const value = {stars:v.stars,white:v.whiteStars,g1:v.wins.length,affinity:v.affinity,whites:v.whites.length}[metric];
-            const stat = make("span","vet-value",value == null ? "N/A" : fmtNum(value));
-            if (value == null) stat.title = "Incomplete lineage";
-            row.append(runner,family(v),make("span","vet-score",runLabel(v)),stat);
-            list.append(row);
+        } else {
+            let shown = 0;
+            const selIdx = selected && (expanded || !compact.matches) ? visible.indexOf(selected) + 1 : 0;
+            function buildRosterRow(v) {
+                const row = button("",() => choose(v));
+                row.className = "vet-row";
+                row.dataset.id = String(v.tid);
+                const copy = make("div","vet-copy");
+                const name = makeNameNode(v);
+                const line = make("div","vet-sparks");
+                const match = sparksForRow(v,spark,scope);
+                for (const f of v.sparks.filter(f => (f.type === 1 || f.type === 2) && f.group !== match?.group)) line.append(sparkNode(f));
+                if (match) line.append(sparkNode(match));
+                if (compact.matches && metric === "affinity" && !match) line.append(make("span","vet-white",v.whites.length + " white"));
+                if (!line.children.length) line.textContent = v.scenario || "No sparks";
+                copy.append(name,line);
+                const runner = make("div","vet-runner");
+                runner.append(bust(v),copy);
+                const value = {stars:v.stars,white:v.whiteStars,g1:v.wins.length,affinity:v.affinity,whites:v.whites.length}[metric];
+                const stat = make("span","vet-value",value == null ? "N/A" : fmtNum(value));
+                if (value == null) stat.title = "Incomplete lineage";
+                row.append(runner,family(v),make("span","vet-score",runLabel(v)),stat);
+                return row;
+            }
+            function appendRosterChunk(minUntil = 0) {
+                const until = Math.min(visible.length, Math.max(shown + PAGE_SIZE, minUntil));
+                const frag = document.createDocumentFragment();
+                for (; shown < until; shown++) {
+                    frag.append(buildRosterRow(visible[shown]));
+                }
+                list.append(frag);
+                if (shown < visible.length) {
+                    const rem = visible.length - shown;
+                    const moreBtn = button("Show more (" + rem + ")", () => {
+                        disconnectListObserver();
+                        moreBtn.remove();
+                        appendRosterChunk();
+                        syncScrollbar();
+                    });
+                    moreBtn.className = "text-btn vet-more-btn";
+                    list.append(moreBtn);
+                    if (typeof IntersectionObserver === "function") {
+                        listObserver = new IntersectionObserver(entries => {
+                            if (entries.some(e => e.isIntersecting)) {
+                                disconnectListObserver();
+                                moreBtn.remove();
+                                appendRosterChunk();
+                                syncScrollbar();
+                            }
+                        }, {rootMargin: "320px"});
+                        listObserver.observe(moreBtn);
+                    }
+                }
+            }
+            appendRosterChunk(selIdx);
         }
         list.scrollTop = oldTop;
         renderSheet();
@@ -2071,13 +2104,6 @@ const veteranDesk = (() => {
             return;
         }
         if (cleanup !== (mode === "cleanup")) {
-            get("clean-filter").selectedIndex = 0;
-            if (mode === "cleanup" && !roster?.some(v => eligibleForTransfer(v) && v.better && v.better.mark !== "review" && !v.cautions.length)) {
-                get("clean-filter").value = "";
-            }
-            if (mode === "cleanup" && roster?.some(v => v.mark === "review" && eligibleForTransfer(v))) {
-                get("clean-filter").value = "review";
-            }
             filters(false);
         }
         if (uqlEnabled()) {
@@ -2089,6 +2115,7 @@ const veteranDesk = (() => {
                 if (aiStates[modeName()]) aiStates.pairs = {...aiStates[modeName()]};
             }
             get("code").value=queries[mode];
+            resizePromptBox();
         } else {
             queries.cleanup = queries.pairs = queries.roster = "";
             aiStates.cleanup = aiStates.pairs = aiStates.roster = null;
@@ -2107,12 +2134,31 @@ const veteranDesk = (() => {
         const btn = get("filter");
         if (panel) panel.hidden = !open;
         if (btn) btn.setAttribute("aria-expanded",String(open));
+        $("veterans")?.classList.toggle("filters-open", Boolean(open));
         syncFilterButton();
     }
     function reset(full = false) {
         expanded = comparing = null;
         undoKeep = null;
         sortDir = "desc";
+        if (!full && cleanup) {
+            query = null;
+            abortUqlRequest();
+            uqlNetError = "";
+            aiStates.cleanup = null;
+            if (get("code")) get("code").value = queries.cleanup = "";
+            if (get("uql-raw")) get("uql-raw").value = "";
+            if (get("hints")) get("hints").hidden = true;
+            for (const id of ["status","scope","min","sort","spark"]) {
+                if (get(id)) get(id).selectedIndex = 0;
+            }
+            resizePromptBox();
+            if (get("notice")) get("notice").textContent = "";
+            if (get("removals")) get("removals").scrollTop = 0;
+            filters(false);
+            render();
+            return;
+        }
         if (!full && ranked) {
             allCopies = false;
             pinned = fixed = manualPin = null;
@@ -2380,6 +2426,7 @@ const veteranDesk = (() => {
                 aiStates[mode] = null;
             }
             queries[mode] = code.value;
+            resizePromptBox();
             selected=expanded=comparing=null;
             get("list").scrollTop=get("removals").scrollTop=0;
             render();
@@ -2524,7 +2571,7 @@ const veteranDesk = (() => {
         narrowPhone.addEventListener("change", () => {
             updatePickers();
         });
-        window.addEventListener("resize", syncScrollbar);
+        window.addEventListener("resize", syncScrollbar, { passive: true });
         document.addEventListener("pointerdown", event => {
             const section = $("veterans");
             if (!section || section.hidden) return;
@@ -2543,31 +2590,6 @@ const veteranDesk = (() => {
         if (get("find")) get("find").onclick = () => view("pairs");
         if (get("clean")) get("clean").onclick = () => view("cleanup");
         if ($("daily-picker")) $("daily-picker").addEventListener("close", () => { pendingPairs = false; });
-        if (get("clean-filter")) {
-            get("clean-filter").onchange = () => {
-                undoKeep = null;
-                if (get("notice")) get("notice").textContent = "";
-                get("removals").scrollTop = 0;
-                render();
-            };
-        }
-        const presetsHost = get("clean-presets");
-        if (presetsHost) {
-            presetsHost.onkeydown = event => {
-                const tabs = [...presetsHost.querySelectorAll('[role="tab"]')];
-                const idx = tabs.indexOf(document.activeElement);
-                if (idx < 0 || !tabs.length) return;
-                let nextIdx = -1;
-                if (event.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
-                else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
-                else if (event.key === "Home") nextIdx = 0;
-                else if (event.key === "End") nextIdx = tabs.length - 1;
-                if (nextIdx >= 0) {
-                    event.preventDefault();
-                    tabs[nextIdx].click();
-                }
-            };
-        }
         const ratingBtn = get("rating");
         if (ratingBtn) {
             ratingBtn.onclick = () => {
@@ -2659,6 +2681,8 @@ const veteranDesk = (() => {
         }
     }
     function clear() {
+        disconnectListObserver();
+        disconnectCleanupObserver();
         dockSheet();
         expanded = null;
         undoKeep = null;

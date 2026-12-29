@@ -136,11 +136,14 @@ const veteranDesk = (() => {
     }
     function resizePromptBox() {
         const codeEl = get("code");
-        if (codeEl && codeEl.offsetWidth) {
-            codeEl.style.height = "auto";
-            const minH = isTouchOrCompact() ? 44 : 0;
-            codeEl.style.height = Math.max(minH, codeEl.scrollHeight) + "px";
+        if (!codeEl || !codeEl.offsetWidth) return;
+        if (!codeEl.value) {
+            codeEl.style.height = "";
+            return;
         }
+        codeEl.style.height = "auto";
+        const minH = isTouchOrCompact() ? 38 : 34;
+        codeEl.style.height = Math.max(minH, codeEl.scrollHeight) + "px";
     }
     function clearUqlCooldownTimer() {
         if (uqlCooldownTimer !== null) {
@@ -152,9 +155,10 @@ const veteranDesk = (() => {
         const askBtn = get("ask");
         if (!askBtn) return;
         const rem = cooldownRemaining();
-        askBtn.hidden = !uqlOn || uqlBusy || !typedVal || compiledLocally || promptUnchanged;
-        askBtn.disabled = !uqlOn || uqlBusy || rem > 0;
-        askBtn.textContent = rem > 0 ? "Wait " + rem + "s" : "Ask";
+        const ready = Boolean(uqlOn && !uqlBusy && typedVal && !compiledLocally && !promptUnchanged && rem <= 0);
+        askBtn.hidden = !uqlOn || uqlBusy || compiledLocally || promptUnchanged;
+        askBtn.disabled = !ready;
+        askBtn.textContent = rem > 0 ? "Wait " + rem + "s" : "Find";
     }
     function syncSavedButton(uqlOn) {
         const savedBtn = get("saved-btn");
@@ -173,11 +177,6 @@ const veteranDesk = (() => {
             stopBtn.disabled = !uqlOn;
         }
         syncAskButton(uqlOn, typedVal, compiledLocally, promptUnchanged);
-        const eraseBtn = get("erase");
-        if (eraseBtn) {
-            eraseBtn.hidden = !uqlOn || uqlBusy || (!typedVal && !(activeAi && (activeAi.uql || activeAi.tweakOpen)));
-            eraseBtn.disabled = !uqlOn;
-        }
         syncSavedButton(uqlOn);
         resizePromptBox();
     }
@@ -194,8 +193,9 @@ const veteranDesk = (() => {
                 clearUqlCooldownTimer();
                 uqlCooldownUntil = 0;
                 if (askBtn) {
-                    askBtn.textContent = "Ask";
-                    askBtn.disabled = !uqlEnabled() || uqlBusy;
+                    const hasText = Boolean(get("code") && get("code").value.trim());
+                    askBtn.textContent = "Find";
+                    askBtn.disabled = !uqlEnabled() || uqlBusy || !hasText;
                 }
                 if (uqlNetStatus === 429) {
                     uqlNetError = "";
@@ -385,7 +385,7 @@ const veteranDesk = (() => {
         }
         if (drawerEl) drawerEl.hidden = true;
         if (uqlBusy) {
-            statusEl.textContent = "Translating...";
+            statusEl.textContent = "Loading...";
             statusEl.hidden = false;
             return;
         }
@@ -3831,30 +3831,6 @@ const veteranDesk = (() => {
             get("stop").onclick = () => {
                 abortUqlRequest();
                 render();
-            };
-        }
-        if (get("erase")) {
-            get("erase").onclick = () => {
-                clearCopyUqlTimer();
-                clearRawDebounce();
-                abortUqlRequest();
-                uqlNetError = "";
-                uqlNetStatus = 0;
-                aiStates[modeName()] = null;
-                if (!uqlEnabled()) {
-                    code.value = "";
-                    hideHints();
-                    return;
-                }
-                code.value = "";
-                queries[modeName()] = "";
-                resizePromptBox();
-                selected = expanded = comparing = null;
-                if (get("list")) get("list").scrollTop = 0;
-                if (get("removals")) get("removals").scrollTop = 0;
-                render();
-                code.focus();
-                suggest(false);
             };
         }
         function toggleTweakDrawer() {

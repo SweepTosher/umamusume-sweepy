@@ -9175,8 +9175,10 @@ body:has(#parent-turn-modal:not([hidden])) {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   column-gap: 22px;
+  row-gap: 10px;
   align-items: center;
   max-width: 1460px;
+  padding-bottom: 10px;
 }
 
 .vet-views {
@@ -9264,10 +9266,9 @@ body:has(#parent-turn-modal:not([hidden])) {
 
 .vet-tools {
   grid-column: 1 / -1;
-  gap: 18px;
-  padding: 2px 0;
-  border-block: 1px solid var(--rule-hair);
-  min-height: 46px;
+  gap: 20px;
+  padding: 0;
+  min-height: 40px;
 }
 
 #vet-editor {
@@ -9278,23 +9279,39 @@ body:has(#parent-turn-modal:not([hidden])) {
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 0 12px;
-  padding-right: 16px;
-  border-right: 1px solid var(--rule-warm);
+  min-height: 38px;
+  padding: 0 0 2px;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid rgba(244, 224, 200, 0.22);
+  border-radius: 0;
+  transition: border-color 140ms ease;
+}
+
+@media (hover: hover) {
+  #vet-editor:hover:not(.is-sealed) {
+    border-bottom-color: rgba(244, 224, 200, 0.38);
+  }
+}
+
+#vet-editor:focus-within:not(.is-sealed) {
+  border-bottom-color: var(--tosho-brass);
 }
 
 #vet-editor label[for="vet-code"] {
   white-space: nowrap;
-  text-transform: none;
-  letter-spacing: 0.04em;
-  color: var(--ink-umber);
+  font: 600 var(--t-meta)/1 var(--f-mono);
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+  color: #c9a672;
 }
 
 #vet-editor.is-sealed {
   grid-template-columns: auto auto minmax(0, 1fr) auto;
-  flex: 0 1 340px;
-  max-width: 340px;
-  padding-right: 12px;
-  border-right: 1px solid var(--rule-hair);
+  flex: 0 1 360px;
+  max-width: 360px;
+  background: transparent;
+  border-bottom-color: var(--rule-hair);
   cursor: not-allowed;
   user-select: none;
   -webkit-user-select: none;
@@ -9602,24 +9619,30 @@ body:has(#parent-turn-modal:not([hidden])) {
   box-sizing: border-box;
   width: 100%;
   resize: none;
-  min-height: 38px;
+  min-height: 34px;
   max-height: 144px;
-  padding: 8px 0;
+  padding: 7px 0;
   border: 0;
   border-radius: 0;
   color: #f4e6d4;
   background: none;
-  font: 400 var(--t-body)/1.45 var(--f-mono);
+  font: 400 var(--t-ctrl)/1.4 var(--f-ui);
   caret-color: #f6be6b;
 }
 
+#vet-code:placeholder-shown {
+  height: 34px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 #vet-code:focus-visible {
-  outline: var(--focus-ring);
-  outline-offset: 2px;
+  outline: none;
 }
 
 #vet-code::placeholder {
-  color: var(--ink-muted);
+  color: rgba(214, 198, 184, 0.52);
 }
 
 #vet-error {
@@ -14670,17 +14693,55 @@ textarea,
   #vet-editor.is-sealed {
     grid-column: 1 / -1;
     grid-row: 3;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    gap: 0 8px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0 10px;
     max-width: none;
-    padding: 4px 0;
-    border-right: 0;
-    border-top: 1px solid var(--rule-hair);
-    border-bottom: 1px solid var(--rule-hair);
+    min-height: 0;
+    padding: 4px 0 4px;
+    background: transparent;
+    border: 0;
+    border-bottom: 1px solid rgba(244, 224, 200, 0.22);
+    border-radius: 0;
+  }
+
+  #vet-editor label[for="vet-code"] {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    justify-self: start;
+    font-size: 10px;
+    line-height: 1.2;
+    padding-bottom: 2px;
+  }
+
+  #vet-editor #vet-code {
+    grid-column: 1;
+    grid-row: 2;
+    min-height: 36px;
+    padding: 6px 0;
+  }
+
+  #vet-editor .vet-editor-actions {
+    grid-column: 2;
+    grid-row: 2;
+    justify-self: end;
+    align-self: center;
   }
 
   #vet-editor.is-sealed {
-    grid-template-columns: auto auto minmax(0, 1fr) auto;
+    grid-template-columns: auto auto minmax(0, 1fr);
+    align-items: center;
+    padding: 4px 0;
+  }
+
+  #vet-editor.is-sealed label[for="vet-code"] {
+    grid-column: 1;
+    grid-row: 1;
+    padding-bottom: 0;
+  }
+
+  #vet-editor.is-sealed #vet-code {
+    grid-column: 3;
+    grid-row: 1;
   }
 
   #vet-editor.is-sealed #vet-code::placeholder {
@@ -14699,9 +14760,13 @@ textarea,
 
   #vet-code,
   #vet-editor.is-sealed #vet-code {
-    min-height: 44px;
-    padding: 10px 0;
+    min-height: 38px;
+    padding: 7px 0;
     font-size: 16px;
+  }
+
+  #vet-code:placeholder-shown {
+    height: 38px;
   }
 
   .vet-uql-bar {

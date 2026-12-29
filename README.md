@@ -6,7 +6,7 @@ Headless Umamusume bot and account utilities for PC and Android.
 
 ## Install
 
-**PC** · `Python 3.11-3.14`
+**PC:** `Python 3.11-3.14`
 
 ```bash
 git clone https://github.com/SweepTosher/umamusume-sweepy
@@ -15,8 +15,9 @@ python -m pip install -r requirements.txt
 python main.py
 ```
 
-- **Android** · [Releases](https://github.com/SweepTosher/umamusume-sweepy/releases) APK, or build it yourself.
-- **Access Key** · [mayano.top/sweepy](https://mayano.top/sweepy) (unlimited for now, might cut back if my laptop gets stressed).
+**Android:** [Releases](https://github.com/SweepTosher/umamusume-sweepy/releases) APK, or build it yourself.
+
+**Access Key:** [mayano.top/sweepy](https://mayano.top/sweepy) (unlimited for now, might cut back if my laptop gets stressed).
 
 ## Modes
 

@@ -9,7 +9,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.math.min
+import kotlin.math.round
 import kotlin.math.roundToLong
+import kotlin.random.Random
 
 private class StopCareerLoop : Throwable()
 
@@ -21,6 +23,8 @@ class CareerRunner(
     private val onRunningChanged: ((Boolean) -> Unit)? = null,
 ) {
     private val lock = ReentrantLock()
+    private val restWakeLock = ReentrantLock()
+    private val restWakeCond = restWakeLock.newCondition()
     private val stopRequested = AtomicBoolean(false)
     @Volatile private var workerThread: Thread? = null
     @Volatile private var stopLatch = CountDownLatch(0)
@@ -33,6 +37,15 @@ class CareerRunner(
         private set
     private var cmOptions: LinkedHashMap<String, Any?>? = null
     private var parentOptions: LinkedHashMap<String, Any?>? = null
+    private var skillOptions: LinkedHashMap<String, Any?>? = null
+    private var loopConfig: LinkedHashMap<String, Any?> = normalizeLoopConfig(null)
+    private var loopBlueprint: LinkedHashMap<String, Any?>? = null
+    private var loopRunIndex: Int = 1
+    private var loopRunsCompleted: Int = 0
+    private var loopPhase: String = ""
+    private var loopRestTotalSec: Double = 0.0
+    private var loopRestUntilNano: Long = 0L
+    private var terminalEvoSig: List<Any>? = null
     private var scenarioId: Int = 5
     private var expectedScenarioId: Int? = null
     private var modelMode: String = DEFAULT_MODEL_MODE
@@ -134,8 +147,36 @@ class CareerRunner(
         }
     }
 
+    fun setParentOptions(options: Map<String, Any?>?) {
+        lock.withLock {
+            parentOptions = options?.let { LinkedHashMap(it) }
+        }
+    }
+
+    fun setSkillOptions(options: Map<String, Any?>?) {
+        lock.withLock {
+            skillOptions = options?.let { buildTerminalSkillOptions(it) }
+        }
+    }
+
+    fun setLoopConfig(config: Map<String, Any?>?) {
+        lock.withLock {
+            loopConfig = normalizeLoopConfig(config)
+        }
+        restWakeLock.withLock {
+            restWakeCond.signalAll()
+        }
+    }
+
+    private fun isLoopEnabled(): Boolean = lock.withLock {
+        JsonCodec.asBool(loopConfig["enabled"], false) && modelMode in setOf("scoremaxxer", "parent_farmer")
+    }
+
     fun stop() {
         stopRequested.set(true)
+        restWakeLock.withLock {
+            restWakeCond.signalAll()
+        }
         runCatching { brain?.close() }
         val latch = stopLatch
         val t = workerThread
@@ -160,6 +201,12 @@ class CareerRunner(
             0.0
         }
         val roundedElapsed = Math.round(elapsedSec * 10.0) / 10.0
+        val loopCfg = LinkedHashMap(loopConfig)
+        val restRemSec = if (loopPhase in setOf("resting", "waiting_tp") && loopRestUntilNano > 0L) {
+            maxOf(0.0, (loopRestUntilNano - System.nanoTime()) / 1_000_000_000.0)
+        } else {
+            0.0
+        }
         @Suppress("UNCHECKED_CAST")
         val gmLevels = (telemetryGm["venus_levels"] as? List<Int>)?.toList() ?: listOf(0, 0, 0)
         @Suppress("UNCHECKED_CAST")
@@ -176,6 +223,13 @@ class CareerRunner(
             "burn_clocks" to burnClocks,
             "scenario_id" to scenarioId,
             "mode" to modelMode,
+            "loop_enabled" to JsonCodec.asBool(loopCfg["enabled"], false),
+            "loop_config" to loopCfg,
+            "loop_run_index" to loopRunIndex,
+            "loop_runs_completed" to loopRunsCompleted,
+            "loop_phase" to loopPhase,
+            "loop_rest_remaining_sec" to (round(restRemSec * 10.0) / 10.0),
+            "loop_rest_total_sec" to (round(loopRestTotalSec * 10.0) / 10.0),
             "turn" to telemetryTurn,
             "playing_state" to telemetryPlayingState,
             "stats" to LinkedHashMap(telemetryStats),
@@ -232,6 +286,8 @@ class CareerRunner(
         burnClocks: Boolean = false,
         cmOptions: Map<String, Any?>? = null,
         parentOptions: Map<String, Any?>? = null,
+        skillOptions: Map<String, Any?>? = null,
+        loopConfig: Map<String, Any?>? = null,
         scenarioId: Int? = null,
         mode: String? = null,
         initialState: Map<String, Any?>? = null,
@@ -250,6 +306,8 @@ class CareerRunner(
                 burnClocks = burnClocks,
                 cmOptions = cmOptions,
                 parentOptions = parentOptions,
+                skillOptions = skillOptions,
+                loopConfig = loopConfig,
                 scenarioId = expectedScen,
                 mode = resolvedMode,
             )
@@ -296,6 +354,8 @@ class CareerRunner(
         burnClocks: Boolean = false,
         cmOptions: Map<String, Any?>? = null,
         parentOptions: Map<String, Any?>? = null,
+        skillOptions: Map<String, Any?>? = null,
+        loopConfig: Map<String, Any?>? = null,
         scenarioId: Int? = null,
         mode: String? = null,
         initialState: Map<String, Any?>? = null,
@@ -314,6 +374,8 @@ class CareerRunner(
                 burnClocks = burnClocks,
                 cmOptions = cmOptions,
                 parentOptions = parentOptions,
+                skillOptions = skillOptions,
+                loopConfig = loopConfig,
                 scenarioId = expectedScen,
                 mode = resolvedMode,
             )
@@ -373,6 +435,8 @@ class CareerRunner(
         burnClocks: Boolean,
         cmOptions: Map<String, Any?>?,
         parentOptions: Map<String, Any?>? = null,
+        skillOptions: Map<String, Any?>? = null,
+        loopConfig: Map<String, Any?>? = null,
         scenarioId: Int? = null,
         mode: String = DEFAULT_MODEL_MODE,
     ) {
@@ -380,6 +444,15 @@ class CareerRunner(
         this.burnClocks = burnClocks
         this.cmOptions = cmOptions?.let { LinkedHashMap(it) }
         this.parentOptions = parentOptions?.let { LinkedHashMap(it) }
+        this.skillOptions = skillOptions?.let { buildTerminalSkillOptions(it) }
+        this.loopConfig = normalizeLoopConfig(loopConfig)
+        this.loopBlueprint = null
+        this.loopRunIndex = 1
+        this.loopRunsCompleted = 0
+        this.loopPhase = if (JsonCodec.asBool(this.loopConfig["enabled"], false)) "running" else ""
+        this.loopRestTotalSec = 0.0
+        this.loopRestUntilNano = 0L
+        this.terminalEvoSig = null
         this.expectedScenarioId = scenarioId
         this.scenarioId = scenarioId ?: 5
         this.modelMode = normalizeModelMode(mode, DEFAULT_MODEL_MODE)
@@ -604,9 +677,27 @@ class CareerRunner(
         return (System.getenv(AUTOBUY_SKILLS_ENV) ?: "0").trim().lowercase() in ON_VALUES
     }
 
-    private fun terminalSkillBundle(chara: Map<String, Any?>?): List<Map<String, Int>> {
+    private fun terminalSkillBundle(
+        chara: Map<String, Any?>?,
+        purchaseMode: String = "auto",
+        filterMasks: List<Int>? = null,
+        skillWhitelist: List<Int>? = null,
+        skillPriorities: Map<*, *>? = null,
+        skillBlacklist: Collection<Int>? = null,
+        fallbackScoremax: Boolean = true,
+        rejectedSkills: Collection<Int>? = null,
+    ): List<Map<String, Int>> {
         val shop = catalog?.skillShop ?: return emptyList()
-        return shop.bundle(chara)
+        return shop.bundle(
+            chara,
+            purchaseMode = purchaseMode,
+            filterMasks = filterMasks,
+            skillWhitelist = skillWhitelist,
+            skillPriorities = skillPriorities,
+            skillBlacklist = skillBlacklist,
+            fallbackScoremax = fallbackScoremax,
+            rejectedSkills = rejectedSkills,
+        )
     }
 
     private fun isMasterSquarePhase(state: Map<String, Any?>): Boolean {
@@ -2314,7 +2405,10 @@ class CareerRunner(
             }
             mergeCareerState(state, unwrapEnvelope(res))
             reloadCareerState(state)
-            val sidsStr = skillItems.joinToString(", ") { it["skill_id"].toString() }
+            val sidsStr = skillItems.joinToString(", ") { item ->
+                val sid = JsonCodec.asInt(item["skill_id"], 0)
+                catalog?.skillShop?.skillName(sid) ?: sid.toString()
+            }
             val label = if (skillItems.size == 1) "Learned skill $sidsStr" else "Learned ${skillItems.size} skills ($sidsStr)"
             val spLeft = JsonCodec.asInt(JsonCodec.asMap(state["chara_info"])?.get("skill_point"), 0)
             recordHistory(turn, "Skill", label, "SP left: $spLeft")
@@ -2619,6 +2713,854 @@ class CareerRunner(
         }
     }
 
+    private fun formatCountdown(seconds: Double): String {
+        val secs = maxOf(0L, seconds.roundToLong())
+        val hours = secs / 3600L
+        val rem = secs % 3600L
+        val mins = rem / 60L
+        val sec = rem % 60L
+        if (hours > 0L) return "${hours}h ${"%02d".format(mins)}m"
+        if (mins > 0L) return "${mins}m ${"%02d".format(sec)}s"
+        return "${sec}s"
+    }
+
+    private fun captureLoopBlueprint(
+        state: Map<String, Any?>?,
+        accountData: Map<String, Any?>? = null,
+    ) {
+        if (state == null) return
+        val chara = JsonCodec.asMap(state["chara_info"]) ?: return
+        val cardId = JsonCodec.asInt(chara["card_id"], 0)
+        if (cardId <= 0) return
+        val prev = loopBlueprint ?: emptyMap()
+        val rawSups = JsonCodec.asList(chara["support_card_array"])
+        val supPairs = mutableListOf<Pair<Int, Int>>()
+        var friendCardId = JsonCodec.asInt(prev["friend_card_id"], 0)
+        var friendViewerId = JsonCodec.asLong(prev["friend_viewer_id"], 0L)
+        var friendLb = JsonCodec.asInt(prev["friend_lb"], 0)
+        if (!rawSups.isNullOrEmpty()) {
+            rawSups.forEachIndexed { idxS, item ->
+                val row = JsonCodec.asMap(item) ?: return@forEachIndexed
+                val pos = JsonCodec.asInt(row["position"], idxS + 1)
+                val scid = JsonCodec.asInt(row["support_card_id"], 0)
+                if (scid <= 0) return@forEachIndexed
+                if (pos == 6) {
+                    friendCardId = scid
+                    val ownerVid = JsonCodec.asLong(row["owner_viewer_id"], 0L)
+                    if (ownerVid > 0L) friendViewerId = ownerVid
+                    val lbVal = row["limit_break_count"]
+                    if (lbVal != null && lbVal !is Boolean) {
+                        friendLb = JsonCodec.asInt(lbVal, friendLb)
+                    }
+                } else if (pos in 1..5) {
+                    supPairs.add(pos to scid)
+                }
+            }
+        }
+        supPairs.sortBy { it.first }
+        @Suppress("UNCHECKED_CAST")
+        val prevSups = (prev["support_card_ids"] as? List<Int>) ?: emptyList()
+        val supportCardIds = if (supPairs.size == 5) supPairs.map { it.second } else prevSups.toList()
+
+        val p1 = JsonCodec.asLong(chara["succession_trained_chara_id_1"], 0L)
+            .takeIf { it > 0L } ?: JsonCodec.asLong(prev["parent_id_1"], 0L)
+        val p2 = JsonCodec.asLong(chara["succession_trained_chara_id_2"], 0L)
+            .takeIf { it > 0L } ?: JsonCodec.asLong(prev["parent_id_2"], 0L)
+        val rental = JsonCodec.asMap(chara["rental_succession_trained_chara"])
+            ?: JsonCodec.asMap(state["rental_succession_trained_chara"])
+        val rentalVid = JsonCodec.asLong(rental?.get("viewer_id"), 0L)
+            .takeIf { it > 0L } ?: JsonCodec.asLong(prev["rental_viewer_id"], 0L)
+        val rentalTid = JsonCodec.asLong(rental?.get("trained_chara_id"), 0L)
+            .takeIf { it > 0L } ?: JsonCodec.asLong(prev["rental_trained_chara_id"], 0L)
+
+        val acct = if (accountData != null) unwrapEnvelope(accountData) else (lock.withLock { _latestAccountData } ?: emptyMap())
+        var deckId = JsonCodec.asInt(prev["deck_id"], 1).coerceAtLeast(1)
+        if (supportCardIds.isNotEmpty() && acct.isNotEmpty()) {
+            val wantSet = supportCardIds.toSet()
+            for (item in JsonCodec.asList(acct["support_card_deck_array"]) ?: emptyList()) {
+                val deck = JsonCodec.asMap(item) ?: continue
+                val dCards = (JsonCodec.asList(deck["support_card_id_array"]) ?: emptyList())
+                    .mapNotNull { JsonCodec.asLongOrNull(it)?.toInt() }
+                if (dCards.size == supportCardIds.size && dCards.toSet() == wantSet) {
+                    val did = JsonCodec.asInt(deck["deck_id"], 0)
+                    if (did > 0) {
+                        deckId = did
+                        break
+                    }
+                }
+            }
+        }
+
+        val parentStyle = JsonCodec.asInt(parentOptions?.get("parent_running_style"), 0)
+        val charaStyle = JsonCodec.asInt(chara["race_running_style"], 0)
+        val runningStyle = when {
+            parentStyle > 0 -> parentStyle
+            charaStyle > 0 -> charaStyle
+            else -> JsonCodec.asInt(prev["running_style"], 0)
+        }
+
+        loopBlueprint = linkedMapOf(
+            "card_id" to cardId,
+            "scenario_id" to JsonCodec.asInt(chara["scenario_id"], scenarioId).let { if (it > 0) it else 5 },
+            "support_card_ids" to supportCardIds,
+            "friend_card_id" to friendCardId,
+            "friend_viewer_id" to friendViewerId,
+            "friend_lb" to friendLb,
+            "parent_id_1" to p1,
+            "parent_id_2" to p2,
+            "rental_viewer_id" to rentalVid,
+            "rental_trained_chara_id" to rentalTid,
+            "deck_id" to deckId,
+            "running_style" to runningStyle,
+        )
+    }
+
+    private fun resetPerCareerState() {
+        _terminalSkillsBought = false
+        terminalEvoSig = null
+        pendingDrainedStories.clear()
+        pendingSettledRaces.clear()
+        lastCommand = null
+        rejectedPrograms.clear()
+        rejectedCommands.clear()
+        rejectedSquares.clear()
+        rejectedSquareBoard = null
+        pendingSquareAttempt = null
+        commandAttempts.clear()
+        prevEndpointWasMasterSquare = false
+        masterSquareStreak = 0
+        lastTrainingFailed = false
+        rejectedSkills.clear()
+        rejectedWisdom = false
+        rejectedTurn = 0
+        resumePending = true
+        lock.withLock {
+            _finalTurnPayload = null
+        }
+    }
+
+    private fun maybeHandleTerminalState(
+        state: LinkedHashMap<String, Any?>,
+        brain: BrainClient,
+    ): String {
+        if (isCmActive() || scenarioId != 5 || modelMode !in setOf("scoremaxxer", "parent_farmer")) {
+            return "delegate"
+        }
+        val activeSkillOpts = lock.withLock { skillOptions }
+        if (activeSkillOpts == null && !isLoopEnabled()) {
+            return "delegate"
+        }
+        if (!JsonCodec.asList(state["unchecked_event_array"]).isNullOrEmpty()) {
+            return "delegate"
+        }
+
+        val chara = JsonCodec.asMap(state["chara_info"]) ?: emptyMap()
+        val turn = JsonCodec.asInt(chara["turn"], 0)
+        val ps = JsonCodec.asInt(chara["playing_state"], 0)
+        val careerSt = JsonCodec.asInt(chara["state"], 0)
+
+        if (
+            JsonCodec.asMap(state["single_mode_finish_common"]) != null ||
+            careerSt == 2 ||
+            turn > UmaDumpExport.FINAL_CAREER_TURN
+        ) {
+            closeBrainCareer(brain)
+            return "career_done"
+        }
+
+        val factorCommon = JsonCodec.asMap(state["single_mode_factor_select_common"])
+        if (factorCommon != null) {
+            if (modelMode == "scoremaxxer" || isLoopEnabled()) {
+                val entries = JsonCodec.asList(factorCommon["factor_select_info_array"]) ?: emptyList()
+                var lotteryId = JsonCodec.asInt(factorCommon["select_lottery_id"], 0)
+                if (lotteryId <= 0) {
+                    lotteryId = entries.mapNotNull { JsonCodec.asMap(it) }
+                        .map { JsonCodec.asInt(it["lottery_id"], 0) }
+                        .firstOrNull { it > 0 } ?: 1
+                }
+                executeRpcStep(
+                    linkedMapOf(
+                        "endpoint" to scenarioEp("finish"),
+                        "payload" to linkedMapOf(
+                            "current_turn" to maxOf(1, turn),
+                            "factor_lottery_id" to lotteryId,
+                        ),
+                    ),
+                    state,
+                )
+                closeBrainCareer(brain)
+                return "career_done"
+            }
+            closeBrainCareer(brain)
+            return "career_done"
+        }
+
+        val atTerminal = (ps == 5 && turn >= UmaDumpExport.FINAL_CAREER_TURN) || careerSt == 3
+        if (!atTerminal) return "delegate"
+
+        val opts = activeSkillOpts ?: buildTerminalSkillOptions(null)
+        val purchaseMode = (opts["purchase_mode"] ?: "auto").toString().trim().lowercase()
+        if (purchaseMode == "manual") {
+            closeBrainCareer(brain)
+            lock.withLock {
+                _finished = true
+                _status = "finished"
+                _error = null
+                loopPhase = ""
+                _result = linkedMapOf(
+                    "reason" to "manual_skills_ready",
+                    "turn" to turn,
+                    "runs_completed" to loopRunsCompleted,
+                )
+                lastAction = "FINISHED: manual skill purchase (buy in-game)"
+            }
+            recordHistory(turn, "Finish", "Paused for manual skill purchase", "Buy skills in-game")
+            return "stop_loop_done"
+        }
+
+        if (!_terminalSkillsBought) {
+            @Suppress("UNCHECKED_CAST")
+            val filterMasks = opts["filter_masks"] as? List<Int>
+            @Suppress("UNCHECKED_CAST")
+            val skillWhitelist = opts["skill_whitelist"] as? List<Int>
+            val skillPriorities = JsonCodec.asMap(opts["skill_priorities"])
+            @Suppress("UNCHECKED_CAST")
+            val skillBlacklist = opts["skill_blacklist"] as? List<Int>
+            val fallbackScoremax = JsonCodec.asBool(opts["fallback_scoremax"], true)
+            val bundle = terminalSkillBundle(
+                chara,
+                purchaseMode = purchaseMode,
+                filterMasks = filterMasks,
+                skillWhitelist = skillWhitelist,
+                skillPriorities = skillPriorities,
+                skillBlacklist = skillBlacklist,
+                fallbackScoremax = fallbackScoremax,
+                rejectedSkills = rejectedSkills,
+            )
+            if (bundle.isNotEmpty()) {
+                for (chunk in bundle.chunked(64)) {
+                    executeRpcStep(
+                        linkedMapOf(
+                            "endpoint" to scenarioEp("gain_skills"),
+                            "payload" to linkedMapOf(
+                                "gain_skill_info_array" to chunk,
+                                "current_turn" to maxOf(1, turn),
+                            ),
+                        ),
+                        state,
+                    )
+                }
+                _terminalSkillsBought = true
+                return "continue"
+            }
+            _terminalSkillsBought = true
+        }
+
+        if (modelMode == "scoremaxxer" || isLoopEnabled()) {
+            val freshChara = JsonCodec.asMap(state["chara_info"]) ?: chara
+            val resumeFs = JsonCodec.asMap(state["resume_factor_select"])
+            var evoCands: List<Int> = if (resumeFs != null && JsonCodec.asList(resumeFs["skill_id_array"]) != null) {
+                (JsonCodec.asList(resumeFs["skill_id_array"]) ?: emptyList())
+                    .mapNotNull { JsonCodec.asLongOrNull(it)?.toInt()?.takeIf { id -> id > 0 } }
+            } else {
+                catalog?.resolveTerminalEvolutions(freshChara) ?: emptyList()
+            }
+            val fsSig = listOf<Any>(maxOf(1, turn), JsonCodec.asInt(freshChara["skill_point"], 0), evoCands)
+            if (evoCands.isNotEmpty() && terminalEvoSig == fsSig) {
+                evoCands = emptyList()
+            }
+            terminalEvoSig = fsSig
+            executeRpcStep(
+                linkedMapOf(
+                    "endpoint" to scenarioEp("factor_select"),
+                    "payload" to linkedMapOf(
+                        "skill_id_array" to evoCands.ifEmpty { null },
+                        "current_turn" to maxOf(1, turn),
+                    ),
+                ),
+                state,
+            )
+            return "continue"
+        }
+
+        closeBrainCareer(brain)
+        return "career_done"
+    }
+
+    private fun waitInterruptibleLoopPause(waitMs: Long) {
+        if (waitMs <= 0L) return
+        restWakeLock.withLock {
+            if (!stopRequested.get()) {
+                try {
+                    restWakeCond.await(waitMs, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+        }
+    }
+
+    private fun waitLoopRest(nextRun: Int): Boolean {
+        val cfg = lock.withLock { LinkedHashMap(loopConfig) }
+        val loSec = maxOf(0.0, JsonCodec.asDouble(cfg["rest_min_minutes"], 1.0) * 60.0)
+        val hiSec = maxOf(loSec, JsonCodec.asDouble(cfg["rest_max_minutes"], 3.0) * 60.0)
+        val waitSec = if (fastSleep) {
+            0.0
+        } else if (hiSec > loSec) {
+            loSec + (hiSec - loSec) * Random.nextDouble()
+        } else {
+            loSec
+        }
+        if (waitSec <= 0.0) {
+            checkStop()
+            return isLoopEnabled()
+        }
+        val endNano = System.nanoTime() + (waitSec * 1_000_000_000.0).roundToLong()
+        val doneNow = lock.withLock {
+            loopPhase = "resting"
+            _status = "resting"
+            loopRestTotalSec = waitSec
+            loopRestUntilNano = endNano
+            lastAction = "Resting ${formatCountdown(waitSec)} before run $nextRun"
+            loopRunsCompleted
+        }
+        recordHistory(
+            lock.withLock { telemetryTurn },
+            "Rest",
+            "Resting ${formatCountdown(waitSec)} before run $nextRun",
+            "Runs done: $doneNow",
+        )
+        try {
+            while (true) {
+                checkStop()
+                if (!isLoopEnabled()) return false
+                val remSec = (endNano - System.nanoTime()) / 1_000_000_000.0
+                if (remSec <= 0.0) return true
+                lock.withLock {
+                    lastAction = "Resting ${formatCountdown(remSec)} before run $nextRun"
+                }
+                val chunkMs = minOf(250L, maxOf(10L, (remSec * 1000.0).roundToLong()))
+                waitInterruptibleLoopPause(chunkMs)
+            }
+        } finally {
+            lock.withLock {
+                loopRestTotalSec = 0.0
+                loopRestUntilNano = 0L
+            }
+        }
+    }
+
+    private fun waitForTpRegen(waitSec: Double, currentTp: Int, needTp: Int = 30): Boolean {
+        if (fastSleep || waitSec <= 0.0) {
+            checkStop()
+            return isLoopEnabled()
+        }
+        val endNano = System.nanoTime() + (waitSec * 1_000_000_000.0).roundToLong()
+        lock.withLock {
+            loopPhase = "waiting_tp"
+            _status = "resting"
+            loopRestTotalSec = waitSec
+            loopRestUntilNano = endNano
+            lastAction = "Waiting for TP ($currentTp/$needTp · ${formatCountdown(waitSec)})"
+        }
+        recordHistory(
+            lock.withLock { telemetryTurn },
+            "TP",
+            "Waiting ${formatCountdown(waitSec)} for TP ($currentTp/$needTp)",
+            "Auto-loop",
+        )
+        try {
+            while (true) {
+                checkStop()
+                if (!isLoopEnabled()) return false
+                val remSec = (endNano - System.nanoTime()) / 1_000_000_000.0
+                if (remSec <= 0.0) return true
+                lock.withLock {
+                    lastAction = "Waiting for TP ($currentTp/$needTp · ${formatCountdown(remSec)})"
+                }
+                val chunkMs = minOf(500L, maxOf(10L, (remSec * 1000.0).roundToLong()))
+                waitInterruptibleLoopPause(chunkMs)
+            }
+        } finally {
+            lock.withLock {
+                loopRestTotalSec = 0.0
+                loopRestUntilNano = 0L
+            }
+        }
+    }
+
+    private data class FriendCandidate(
+        val viewerId: Long,
+        val supportCardId: Int,
+        val limitBreakCount: Int,
+        val exp: Int,
+        val friendState: Int,
+    )
+
+    private fun extractFriendCandidates(data: Map<String, Any?>): Pair<List<FriendCandidate>, List<Long>> {
+        val friendData = JsonCodec.asMap(data["friend_support_card_data"]) ?: data
+        val summaries = JsonCodec.asList(friendData["summary_user_info_array"]) ?: emptyList()
+        val cards = JsonCodec.asList(friendData["support_card_data_array"]) ?: emptyList()
+        val byKey = LinkedHashMap<Pair<Long, Int>, Map<String, Any?>>()
+        for (item in cards) {
+            val row = JsonCodec.asMap(item) ?: continue
+            val vid = JsonCodec.asLong(row["viewer_id"], 0L)
+            val scid = JsonCodec.asInt(row["support_card_id"], 0)
+            if (vid > 0L && scid > 0) byKey[vid to scid] = row
+        }
+        val friendStateByVid = HashMap<Long, Int>()
+        for (item in summaries) {
+            val info = JsonCodec.asMap(item) ?: continue
+            val vid = JsonCodec.asLong(info["viewer_id"], 0L)
+            if (vid > 0L) friendStateByVid[vid] = JsonCodec.asInt(info["friend_state"], 0)
+        }
+        val out = mutableListOf<FriendCandidate>()
+        val vids = mutableListOf<Long>()
+        val seen = HashSet<Pair<Long, Int>>()
+        for (item in summaries) {
+            val info = JsonCodec.asMap(item) ?: continue
+            val vid = JsonCodec.asLong(info["viewer_id"], 0L)
+            val userCard = JsonCodec.asMap(info["user_support_card"])
+            val scid = JsonCodec.asInt(info["support_card_id"], 0)
+                .takeIf { it > 0 } ?: JsonCodec.asInt(userCard?.get("support_card_id"), 0)
+            if (vid <= 0L || scid <= 0 || !seen.add(vid to scid)) continue
+            vids.add(vid)
+            val cardRow = byKey[vid to scid] ?: userCard ?: emptyMap()
+            out.add(
+                FriendCandidate(
+                    viewerId = vid,
+                    supportCardId = scid,
+                    limitBreakCount = JsonCodec.asInt(cardRow["limit_break_count"], 0),
+                    exp = JsonCodec.asInt(cardRow["exp"], 0),
+                    friendState = JsonCodec.asInt(info["friend_state"], 0),
+                )
+            )
+        }
+        for ((key, cardRow) in byKey) {
+            if (!seen.add(key)) continue
+            vids.add(key.first)
+            out.add(
+                FriendCandidate(
+                    viewerId = key.first,
+                    supportCardId = key.second,
+                    limitBreakCount = JsonCodec.asInt(cardRow["limit_break_count"], 0),
+                    exp = JsonCodec.asInt(cardRow["exp"], 0),
+                    friendState = friendStateByVid[key.first] ?: 0,
+                )
+            )
+        }
+        return out to vids
+    }
+
+    private fun selectLoopFriend(
+        blueprint: Map<String, Any?>,
+        preData: Map<String, Any?>,
+    ): Pair<Long, Int> {
+        val wantScid = JsonCodec.asInt(blueprint["friend_card_id"], 0)
+        val wantVid = JsonCodec.asLong(blueprint["friend_viewer_id"], 0L)
+        val wantLb = JsonCodec.asInt(blueprint["friend_lb"], 0)
+        if (wantScid <= 0) return 0L to 0
+
+        fun pick(cands: List<FriendCandidate>): Pair<Long, Int>? {
+            if (wantVid > 0L) {
+                for (row in cands) {
+                    if (row.viewerId == wantVid && row.supportCardId == wantScid) {
+                        return wantVid to wantScid
+                    }
+                }
+            }
+            val matching = cands.filter { it.supportCardId == wantScid }
+            if (matching.isEmpty()) return null
+            val qualified = matching.filter { it.limitBreakCount >= wantLb }.ifEmpty { matching }
+            val best = qualified.sortedWith(
+                compareByDescending<FriendCandidate> { if (it.friendState > 0) 1 else 0 }
+                    .thenByDescending { it.limitBreakCount }
+                    .thenByDescending { it.exp }
+            ).first()
+            return best.viewerId to best.supportCardId
+        }
+
+        val (cands, seenVids) = extractFriendCandidates(preData)
+        pick(cands)?.let { return it }
+
+        val c = client
+        if (c != null) {
+            val exclude = seenVids.distinct().toMutableList()
+            for (page in 0 until 5) {
+                checkStop()
+                sleepEndpointPacing("pre_single_mode/index", allowDistraction = false)
+                checkStop()
+                lock.withLock { apiCalls += 1 }
+                val res = c.preSingleModeReloadFriends(exclude)
+                val (nextCands, nextVids) = extractFriendCandidates(unwrapEnvelope(res))
+                pick(nextCands)?.let { return it }
+                for (vid in nextVids) {
+                    if (vid !in exclude) exclude.add(vid)
+                }
+            }
+        }
+        return 0L to 0
+    }
+
+    private fun liveTpInfo(tpInfo: Map<String, Any?>, serverNowSec: Double): LinkedHashMap<String, Any?> {
+        var cur = JsonCodec.asInt(tpInfo["current_tp"], 0)
+        val mx = JsonCodec.asInt(tpInfo["max_tp"], 100)
+        val rec = JsonCodec.asLong(tpInfo["max_recovery_time"], 0L)
+        if (cur < mx && rec > 0L && serverNowSec > 0.0) {
+            val rem = rec - serverNowSec.toLong()
+            if (rem <= 0L) {
+                cur = mx
+            } else {
+                val missing = minOf(mx.toLong(), (rem + 599L) / 600L).toInt()
+                val calc = mx - missing
+                if (calc > cur) cur = calc
+            }
+        }
+        return linkedMapOf(
+            "current_tp" to cur,
+            "max_tp" to mx,
+            "max_recovery_time" to rec,
+        )
+    }
+
+    private fun computeSuccessionRankPoint(
+        cardId: Int,
+        acct: Map<String, Any?>,
+        p1: Long,
+        p2: Long,
+        preData: Map<String, Any?>? = null,
+        rentalVid: Long = 0L,
+        rentalTid: Long = 0L,
+    ): Int {
+        val ownByTid = HashMap<Long, Map<String, Any?>>()
+        val vets = JsonCodec.asList(acct["trained_chara_array"] ?: acct["trained_chara"]) ?: emptyList()
+        for (item in vets) {
+            val row = JsonCodec.asMap(item) ?: continue
+            val tid = JsonCodec.asLong(row["trained_chara_id"], 0L)
+            if (tid > 0L) ownByTid[tid] = row
+        }
+        val rentalByKey = HashMap<Pair<Long, Long>, Map<String, Any?>>()
+        val rentalByTid = HashMap<Long, Map<String, Any?>>()
+        if (preData != null) {
+            for (sectionKey in listOf("succession_trained_chara_data", "event_succession_trained_chara_data")) {
+                val section = JsonCodec.asMap(preData[sectionKey]) ?: continue
+                for (listKey in listOf("trained_chara_array", "trained_chara")) {
+                    val rows = JsonCodec.asList(section[listKey]) ?: continue
+                    for (item in rows) {
+                        val row = JsonCodec.asMap(item) ?: continue
+                        val tid = JsonCodec.asLong(row["trained_chara_id"], 0L)
+                        val vid = JsonCodec.asLong(row["viewer_id"], 0L)
+                        if (tid <= 0L) continue
+                        if (vid > 0L) rentalByKey[vid to tid] = row
+                        rentalByTid.putIfAbsent(tid, row)
+                    }
+                }
+            }
+        }
+        fun resolve(pid: Long): Map<String, Any?>? {
+            if (pid <= 0L) return null
+            ownByTid[pid]?.let { return it }
+            if (rentalVid > 0L) {
+                rentalByKey[rentalVid to pid]?.let { return it }
+            }
+            return rentalByTid[pid]
+        }
+        var p1Row = resolve(p1)
+        var p2Row = resolve(p2)
+        if (p1Row == null && rentalTid > 0L && p1 == 0L) {
+            p1Row = resolve(rentalTid)
+        } else if (p2Row == null && rentalTid > 0L && p2 == 0L) {
+            p2Row = resolve(rentalTid)
+        }
+        return catalog?.calcSuccessionRankPoint(cardId, p1Row, p2Row) ?: 0
+    }
+
+    private fun startNextLoopCareer(): Pair<LinkedHashMap<String, Any?>?, String?> {
+        val nextRun = lock.withLock { loopRunIndex + 1 }
+        val blueprint = loopBlueprint?.let { LinkedHashMap(it) }
+        val cardId = JsonCodec.asInt(blueprint?.get("card_id"), 0)
+        if (blueprint == null || cardId <= 0) {
+            return null to "Loop stopped: missing career launch setup"
+        }
+        @Suppress("UNCHECKED_CAST")
+        val supportCardIds = (blueprint["support_card_ids"] as? List<Int>) ?: emptyList()
+        if (supportCardIds.size != 5) {
+            return null to "Loop stopped: incomplete support card deck"
+        }
+        if (JsonCodec.asInt(blueprint["friend_card_id"], 0) <= 0) {
+            return null to "Loop stopped: missing friend support card"
+        }
+        val p1 = JsonCodec.asLong(blueprint["parent_id_1"], 0L)
+        val p2 = JsonCodec.asLong(blueprint["parent_id_2"], 0L)
+        if (p1 <= 0L || p2 <= 0L) {
+            return null to "Loop stopped: missing succession parents"
+        }
+        val c = client ?: return null to "Loop stopped: client not initialized"
+
+        lock.withLock {
+            loopPhase = "starting"
+            _status = "running"
+            lastAction = "Preparing run $nextRun..."
+        }
+
+        while (true) {
+            checkStop()
+            val doneCount = lock.withLock { loopRunsCompleted }
+            if (!isLoopEnabled()) {
+                return null to "Loop ended after $doneCount run(s)"
+            }
+
+            checkStop()
+            lock.withLock { apiCalls += 1 }
+            val acctRes = c.refreshAccount()
+            val acct = unwrapEnvelope(acctRes)
+            if (acct.isNotEmpty()) {
+                syncAlarmClockInventory(acct)
+                lock.withLock {
+                    _latestAccountData = LinkedHashMap(acct)
+                    _latestAccountDataVersion += 1
+                }
+            }
+
+            val activeLight = JsonCodec.asMap(acct["single_mode_chara_light"] ?: acct["single_mode_chara"])
+            if (activeLight != null && JsonCodec.asLong(activeLight["single_mode_chara_id"], 0L) > 0L) {
+                val loaded = loadCareer(activeLight)
+                resetPerCareerState()
+                lock.withLock {
+                    loopRunIndex = nextRun
+                    loopPhase = "running"
+                }
+                updateTelemetry(loaded)
+                captureLoopBlueprint(loaded, acct)
+                recordHistory(
+                    JsonCodec.asInt(JsonCodec.asMap(loaded["chara_info"])?.get("turn"), 1),
+                    "Loop",
+                    "Resumed run $nextRun",
+                    "Completed: $doneCount",
+                )
+                return loaded to null
+            }
+
+            sleepEndpointPacing("pre_single_mode/index", allowDistraction = false)
+            checkStop()
+            lock.withLock { apiCalls += 1 }
+            val preData = unwrapEnvelope(c.preSingleMode())
+
+            val tpInfoRaw: Map<String, Any?> = JsonCodec.asMap(preData["tp_info"])
+                ?: JsonCodec.asMap(acct["tp_info"])
+                ?: c.tpInfo.takeIf { it.isNotEmpty() }
+                ?: mapOf("current_tp" to 100, "max_tp" to 100, "max_recovery_time" to 0)
+            var tpInfoMap = liveTpInfo(tpInfoRaw, c.serverTimeNow())
+            val useTp = 30
+            var currentTp = JsonCodec.asInt(tpInfoMap["current_tp"], 0)
+            val tpPolicy = lock.withLock {
+                (loopConfig["tp_refill"] ?: "stop").toString().trim().lowercase()
+            }
+
+            if (currentTp < useTp) {
+                if (tpPolicy in setOf("bottles", "bottles_carats")) {
+                    val needed = ((useTp - currentTp) + 29) / 30
+                    val itemsLive = acct["item_list"] ?: acct["user_item_array"]
+                    var ownBottles = Catalog.itemCount(itemsLive, UmaClient.TOUGHNESS_30_ITEM_ID)
+                    if (ownBottles <= 0) {
+                        ownBottles = synchronized(c.itemMap) { c.itemMap[UmaClient.TOUGHNESS_30_ITEM_ID] ?: 0 }
+                    }
+                    if (ownBottles >= needed) {
+                        sleepEndpointPacing("item/use_recovery_item", allowDistraction = false)
+                        checkStop()
+                        lock.withLock { apiCalls += 1 }
+                        val recRes = c.useTpBottles(count = needed, clientOwnNum = ownBottles)
+                        val recData = unwrapEnvelope(recRes)
+                        JsonCodec.asMap(recData["tp_info"])?.let { tpInfoMap = LinkedHashMap(it) }
+                            ?: c.tpInfo.takeIf { it.isNotEmpty() }?.let { tpInfoMap = LinkedHashMap(it) }
+                        currentTp = JsonCodec.asInt(tpInfoMap["current_tp"], 0)
+                        val leftBottles = maxOf(0, ownBottles - needed)
+                        recordHistory(
+                            lock.withLock { telemetryTurn },
+                            "TP",
+                            "Used Toughness 30 -> $currentTp TP",
+                            "${needed}x ($leftBottles left)",
+                        )
+                    } else if (tpPolicy == "bottles") {
+                        return null to "Loop paused: low TP ($currentTp/$useTp) and 0 Toughness 30 left"
+                    }
+                }
+
+                if (currentTp < useTp && tpPolicy in setOf("bottles_carats", "carats")) {
+                    val needed = ((useTp - currentTp) + 29) / 30
+                    val coinInfo = JsonCodec.asMap(acct["coin_info"]) ?: c.coinInfo
+                    val totalCarats = JsonCodec.asInt(coinInfo["fcoin"], 0) + JsonCodec.asInt(coinInfo["coin"], 0)
+                    if (coinInfo.isNotEmpty() && totalCarats < needed * 10) {
+                        return null to "Loop paused: low TP ($currentTp/$useTp) and insufficient Carats ($totalCarats)"
+                    }
+                    sleepEndpointPacing("user/recovery_trainer_point", allowDistraction = false)
+                    checkStop()
+                    lock.withLock { apiCalls += 1 }
+                    val recRes = c.recoverTp(count = needed)
+                    val recData = unwrapEnvelope(recRes)
+                    JsonCodec.asMap(recData["tp_info"])?.let { tpInfoMap = LinkedHashMap(it) }
+                        ?: c.tpInfo.takeIf { it.isNotEmpty() }?.let { tpInfoMap = LinkedHashMap(it) }
+                    currentTp = JsonCodec.asInt(tpInfoMap["current_tp"], 0)
+                    recordHistory(
+                        lock.withLock { telemetryTurn },
+                        "TP",
+                        "Refilled TP with Carats -> $currentTp",
+                        "${needed}x (+${needed * 30} TP)",
+                    )
+                    if (currentTp < useTp) {
+                        return null to "Loop paused: TP still low ($currentTp/$useTp)"
+                    }
+                } else if (currentTp < useTp && tpPolicy == "wait") {
+                    val missingTp = useTp - currentTp
+                    val maxTp = JsonCodec.asInt(tpInfoMap["max_tp"], 100)
+                    val maxRec = JsonCodec.asLong(tpInfoMap["max_recovery_time"], 0L)
+                    val nowSrv = c.serverTimeNow()
+                    val waitSec = if (maxRec > 0L && maxTp > currentTp) {
+                        val timeToFull = maxOf(0.0, maxRec.toDouble() - nowSrv)
+                        val fullMinusTarget = maxOf(0, maxTp - useTp)
+                        maxOf(60.0, timeToFull - fullMinusTarget * 600.0)
+                    } else {
+                        missingTp * 600.0
+                    }
+                    if (!waitForTpRegen(waitSec, currentTp, useTp)) {
+                        return null to "Loop ended after $doneCount run(s)"
+                    }
+                    continue
+                } else if (currentTp < useTp) {
+                    return null to "Loop paused: low TP ($currentTp/$useTp)"
+                }
+            }
+
+            val (friendVid, friendScid) = selectLoopFriend(blueprint, preData)
+            if (friendVid <= 0L || friendScid <= 0) {
+                return null to "Loop paused: friend support card ${blueprint["friend_card_id"]} not available"
+            }
+
+            var rentalVid = JsonCodec.asLong(blueprint["rental_viewer_id"], 0L)
+            var rentalTid = JsonCodec.asLong(blueprint["rental_trained_chara_id"], 0L)
+            var startP1 = p1
+            var startP2 = p2
+            val rawVets = JsonCodec.asList(acct["trained_chara_array"] ?: acct["trained_chara"])
+            if (!rawVets.isNullOrEmpty()) {
+                val ownIds = rawVets.mapNotNull { JsonCodec.asMap(it)?.let { m -> JsonCodec.asLong(m["trained_chara_id"], 0L) } }
+                    .filter { it > 0L }.toHashSet()
+                if (p1 in ownIds && p2 in ownIds) {
+                    rentalVid = 0L
+                    rentalTid = 0L
+                } else {
+                    val usedRentals = JsonCodec.asInt(
+                        preData["single_mode_rental_succession_num"] ?: acct["single_mode_rental_succession_num"],
+                        0,
+                    )
+                    if (usedRentals >= 5) {
+                        return null to "Loop paused: daily friend parent borrows exhausted (5/5)"
+                    }
+                    if (rentalVid <= 0L || rentalTid <= 0L) {
+                        return null to "Loop paused: borrowed friend parent cannot be auto-rented"
+                    }
+                    if (p1 !in ownIds && p2 in ownIds) {
+                        startP1 = 0L
+                        startP2 = p2
+                    } else if (p2 !in ownIds && p1 in ownIds) {
+                        startP1 = p1
+                        startP2 = 0L
+                    }
+                }
+            }
+
+            val items = acct["item_list"] ?: acct["user_item_array"]
+            var currentMoney = Catalog.itemCount(items, 59)
+            if (currentMoney <= 0) {
+                currentMoney = synchronized(c.itemMap) { c.itemMap[59] ?: 0 }
+            }
+            val succRp = computeSuccessionRankPoint(
+                cardId = cardId,
+                acct = acct,
+                p1 = p1,
+                p2 = p2,
+                preData = preData,
+                rentalVid = rentalVid,
+                rentalTid = rentalTid,
+            )
+
+            var runningStyle = JsonCodec.asInt(blueprint["running_style"], 0)
+            if (runningStyle <= 0) {
+                val defaultStyles = JsonCodec.asList(preData["default_running_style_array"]) ?: emptyList()
+                for (item in defaultStyles) {
+                    val entry = JsonCodec.asMap(item) ?: continue
+                    if (JsonCodec.asInt(entry["card_id"], 0) == cardId) {
+                        val rsVal = JsonCodec.asInt(entry["running_style"], 0)
+                        if (rsVal > 0) runningStyle = rsVal
+                        break
+                    }
+                }
+            }
+
+            sleepEndpointPacing(scenarioEp("start"), allowDistraction = false)
+            checkStop()
+            tpInfoMap = liveTpInfo(tpInfoMap, c.serverTimeNow())
+            currentTp = JsonCodec.asInt(tpInfoMap["current_tp"], 0)
+            lock.withLock { apiCalls += 1 }
+            val startRes = c.startCareer(
+                cardId = cardId,
+                supportCardIds = supportCardIds,
+                friendViewerId = friendVid,
+                friendCardId = friendScid,
+                parentId1 = startP1,
+                parentId2 = startP2,
+                scenarioId = JsonCodec.asInt(blueprint["scenario_id"], scenarioId).let { if (it > 0) it else 5 },
+                deckId = JsonCodec.asInt(blueprint["deck_id"], 1).coerceAtLeast(1),
+                useTp = useTp,
+                tpInfoOverride = tpInfoMap,
+                currentMoney = currentMoney,
+                successionRankPoint = succRp,
+                rentalViewerId = rentalVid,
+                rentalTrainedCharaId = rentalTid,
+                runningStyle = runningStyle,
+            )
+
+            val freshState = normalizeCareerState(unwrapEnvelope(startRes))
+            resetPerCareerState()
+            lock.withLock {
+                loopRunIndex = nextRun
+                loopPhase = "running"
+                _status = "running"
+                val newChara = JsonCodec.asMap(freshState["chara_info"])
+                if (acct.isNotEmpty()) {
+                    val updatedAcct = LinkedHashMap(acct)
+                    val newSmCid = JsonCodec.asLong(newChara?.get("single_mode_chara_id"), 0L)
+                    if (newChara != null && newSmCid > 0L) {
+                        updatedAcct["single_mode_chara_light"] = linkedMapOf(
+                            "single_mode_chara_id" to newSmCid,
+                            "card_id" to JsonCodec.asInt(newChara["card_id"], cardId),
+                            "scenario_id" to JsonCodec.asInt(newChara["scenario_id"], scenarioId),
+                            "turn" to JsonCodec.asInt(newChara["turn"], 1),
+                        )
+                    }
+                    val freshTp = JsonCodec.asMap(freshState["tp_info"])
+                    if (freshTp != null) {
+                        updatedAcct["tp_info"] = LinkedHashMap(freshTp)
+                    } else {
+                        val patchedTp = LinkedHashMap(tpInfoMap)
+                        patchedTp["current_tp"] = maxOf(0, currentTp - useTp)
+                        updatedAcct["tp_info"] = patchedTp
+                    }
+                    _latestAccountData = updatedAcct
+                    _latestAccountDataVersion += 1
+                }
+            }
+            updateTelemetry(freshState)
+            captureLoopBlueprint(freshState, acct)
+            recordHistory(
+                JsonCodec.asInt(JsonCodec.asMap(freshState["chara_info"])?.get("turn"), 1),
+                "Loop",
+                "Started run $nextRun",
+                "TP ${maxOf(0, currentTp - useTp)} · Runs done: $doneCount",
+            )
+            return freshState to null
+        }
+    }
+
     private fun workerEntry(
         umaClient: UmaClient,
         brainClient: BrainClient,
@@ -2632,165 +3574,258 @@ class CareerRunner(
             umaClient.timing?.beginRun("career")
             checkStop()
             setViewerHash(umaClient)
-            val state = bootstrapOrResumeState(initialState, accountData)
+            var state = bootstrapOrResumeState(initialState, accountData)
+            captureLoopBlueprint(state, accountData)
             resumePending = true
-            var consecutiveRecoveries = 0
-            var repeatedRejectKey: Pair<String, Int?>? = null
-            var repeatedRejectCount = 0
 
-            for (step in 0 until maxSteps) {
+            while (true) {
                 checkStop()
-                if (lock.withLock { _finished }) break
-                try {
-                    drainSingleChoiceEvents(state)
+                var consecutiveRecoveries = 0
+                var repeatedRejectKey: Pair<String, Int?>? = null
+                var repeatedRejectCount = 0
+                var careerCompletedThisRun = false
+                var exhaustedMaxSteps = true
+
+                for (step in 0 until maxSteps) {
                     checkStop()
-                    if (completeMinigameIfActive(state)) {
-                        checkStop()
-                        drainSingleChoiceEvents(state)
-                        checkStop()
-                    }
-                    if (autobuySkillsEnabled() && !_terminalSkillsBought && !isCmActive() && modelMode != "parent_farmer") {
-                        buyTerminalSkills(state)
-                    }
-                    val decision = decideRecovering(brainClient, state)
-                    val op = (decision["op"] ?: "").toString()
-                    val params = JsonCodec.asMap(decision["params"])
-                        ?: throw BrainApiException("bad decision: params missing")
-
-                    when (op) {
-                        "rpc_step" -> executeRpcStep(params, state)
-                        "race_macro", "race_resume_macro" -> {
-                            prevEndpointWasMasterSquare = false
-                            masterSquareStreak = 0
-                            executeRaceMacro(op, params, state)
-                        }
-                        "venus_race_macro" -> {
-                            prevEndpointWasMasterSquare = false
-                            masterSquareStreak = 0
-                            executeVenusRaceMacro(params, state)
-                        }
-                        "terminal_skills" -> {
-                            if (!autobuySkillsEnabled()) throw BrainApiException("Skill purchases are disabled")
-                            var skillArr: List<Any?> = JsonCodec.asList(params["gain_skill_info_array"])
-                                ?: JsonCodec.asList(params["skill_select_array"])
-                                ?: JsonCodec.asList(params["skill_Select_array"])
-                                ?: emptyList()
-                            if (skillArr.isEmpty() && !isCmActive()) {
-                                skillArr = terminalSkillBundle(JsonCodec.asMap(state["chara_info"]))
-                            }
-                            val stepPayload = linkedMapOf<String, Any?>("gain_skill_info_array" to skillArr)
-                            if (params["current_turn"] != null) {
-                                stepPayload["current_turn"] = params["current_turn"]
-                            }
-                            executeRpcStep(
-                                linkedMapOf("endpoint" to scenarioEp("gain_skills"), "payload" to stepPayload),
-                                state,
-                            )
-                        }
-                        "terminal_finish" -> throw BrainApiException("Career ending is disabled")
-                        else -> throw BrainApiException("Unsupported brain opcode: $op")
-                    }
-                    consecutiveRecoveries = 0
-                    repeatedRejectKey = null
-                    repeatedRejectCount = 0
-                } catch (stop: StopCareerLoop) {
-                    throw stop
-                } catch (exc: BrainApiException) {
-                    if (exc.statusCode == 409) {
-                        closeBrainCareer(brainClient)
-                        if (exc.code == "career_complete") {
-                            val turnNow = lock.withLock {
-                                _finished = true
-                                _status = "finished"
-                                _error = null
-                                _result = linkedMapOf("reason" to "career_complete", "turn" to telemetryTurn)
-                                lastAction = "FINISHED: career_complete"
-                                telemetryTurn
-                            }
-                            recordHistory(turnNow, "Finish", "career complete", "career_complete")
-                            break
-                        }
-                    }
-                    throw exc
-                } catch (exc: StateRecoveryException) {
-                    val mode = exc.recovery?.takeIf { it.isNotBlank() } ?: "reconcile"
-                    val code = exc.code
-                    val ep = exc.endpoint.orEmpty()
-                    if (mode == "abort" || code in TERMINAL_RECOVERY_CODES) {
-                        throw IllegalStateException("Unrecoverable game error: ${exc.message}", exc)
-                    }
-                    consecutiveRecoveries += 1
-                    val isTransient = exc.ambiguous || code == null || code in TRANSIENT_RECOVERY_CODES || code in RELOGIN_RECOVERY_CODES
-                    if (!isTransient) {
-                        val rkey = ep to code
-                        if (rkey == repeatedRejectKey) {
-                            repeatedRejectCount += 1
-                        } else {
-                            repeatedRejectKey = rkey
-                            repeatedRejectCount = 1
-                        }
-                        if (repeatedRejectCount > 3) {
-                            throw IllegalStateException("Repeated rejection (${repeatedRejectCount - 1}x): ${exc.message}", exc)
-                        }
-                    } else {
-                        repeatedRejectKey = null
-                        repeatedRejectCount = 0
-                    }
-                    if (consecutiveRecoveries > 6) {
-                        throw IllegalStateException("6 consecutive recovery failures: ${exc.message}", exc)
-                    }
-
-                    var recoveryCode = code
-                    var recoveryMode = mode
-                    while (true) {
-                        checkStop()
-                        val retryKind = when {
-                            recoveryCode == 1503 -> "day_change"
-                            recoveryCode in RELOGIN_RECOVERY_CODES || recoveryMode in setOf("rebootstrap_and_reconcile", "replace_identity_and_rebootstrap") -> "session"
-                            recoveryCode in setOf(205, 208, 2501, 2502) -> "cooltime"
-                            else -> "dialog"
-                        }
-                        sleepErrorRetry(retryKind, consecutiveRecoveries - 1)
-                        val needRelogin = recoveryMode in setOf("rebootstrap_and_reconcile", "replace_identity_and_rebootstrap") ||
-                            recoveryCode in RELOGIN_RECOVERY_CODES ||
-                            consecutiveRecoveries >= 2
-                        try {
-                            if (needRelogin) {
-                                lock.withLock { apiCalls += 1 }
-                                val loginRes = umaClient.login(readInfo = false)
-                                syncAlarmClockInventory(unwrapEnvelope(loginRes))
-                                setViewerHash(umaClient)
-                            }
-                            reloadCareerState(state, updateTelemetryFlag = false)
-                            reconcileRejectedSquare(exc, state)
-                            updateTelemetry(state)
-                        } catch (recExc: StateRecoveryException) {
-                            val recMode = recExc.recovery?.takeIf { it.isNotBlank() } ?: "reconcile"
-                            if (recMode == "abort" || recExc.code in TERMINAL_RECOVERY_CODES) {
-                                throw IllegalStateException("Unrecoverable game error during recovery: ${recExc.message}", recExc)
-                            }
-                            if (consecutiveRecoveries >= 6) {
-                                throw IllegalStateException("6 consecutive recovery failures: ${recExc.message}", recExc)
-                            }
-                            recordHistory(
-                                lock.withLock { telemetryTurn },
-                                "Recovery",
-                                "Recovery retry ($consecutiveRecoveries/6): ${recExc.message}",
-                                "retry",
-                            )
-                            consecutiveRecoveries++
-                            recoveryCode = recExc.code
-                            recoveryMode = recMode
-                            continue
-                        }
+                    if (lock.withLock { _finished }) {
+                        exhaustedMaxSteps = false
                         break
                     }
-                    val turn = JsonCodec.asInt(JsonCodec.asMap(state["chara_info"])?.get("turn"), 0)
-                    recordHistory(turn, "Recovery", "State reconciled ($consecutiveRecoveries/6)", mode)
+                    try {
+                        drainSingleChoiceEvents(state)
+                        checkStop()
+                        if (completeMinigameIfActive(state)) {
+                            checkStop()
+                            drainSingleChoiceEvents(state)
+                            checkStop()
+                        }
+
+                        when (maybeHandleTerminalState(state, brainClient)) {
+                            "continue" -> {
+                                consecutiveRecoveries = 0
+                                repeatedRejectKey = null
+                                repeatedRejectCount = 0
+                                continue
+                            }
+                            "stop_loop_done" -> {
+                                exhaustedMaxSteps = false
+                                break
+                            }
+                            "career_done" -> {
+                                careerCompletedThisRun = true
+                                exhaustedMaxSteps = false
+                                break
+                            }
+                        }
+
+                        if (autobuySkillsEnabled() && !_terminalSkillsBought && !isCmActive() && modelMode != "parent_farmer") {
+                            buyTerminalSkills(state)
+                        }
+                        val decision = decideRecovering(brainClient, state)
+                        val op = (decision["op"] ?: "").toString()
+                        val params = JsonCodec.asMap(decision["params"])
+                            ?: throw BrainApiException("bad decision: params missing")
+
+                        when (op) {
+                            "rpc_step" -> executeRpcStep(params, state)
+                            "race_macro", "race_resume_macro" -> {
+                                prevEndpointWasMasterSquare = false
+                                masterSquareStreak = 0
+                                executeRaceMacro(op, params, state)
+                            }
+                            "venus_race_macro" -> {
+                                prevEndpointWasMasterSquare = false
+                                masterSquareStreak = 0
+                                executeVenusRaceMacro(params, state)
+                            }
+                            "terminal_skills" -> {
+                                if (!autobuySkillsEnabled()) throw BrainApiException("Skill purchases are disabled")
+                                var skillArr: List<Any?> = JsonCodec.asList(params["gain_skill_info_array"])
+                                    ?: JsonCodec.asList(params["skill_select_array"])
+                                    ?: JsonCodec.asList(params["skill_Select_array"])
+                                    ?: emptyList()
+                                if (skillArr.isEmpty() && !isCmActive()) {
+                                    skillArr = terminalSkillBundle(JsonCodec.asMap(state["chara_info"]))
+                                }
+                                val stepPayload = linkedMapOf<String, Any?>("gain_skill_info_array" to skillArr)
+                                if (params["current_turn"] != null) {
+                                    stepPayload["current_turn"] = params["current_turn"]
+                                }
+                                executeRpcStep(
+                                    linkedMapOf("endpoint" to scenarioEp("gain_skills"), "payload" to stepPayload),
+                                    state,
+                                )
+                            }
+                            "terminal_finish" -> throw BrainApiException("Career ending is disabled")
+                            else -> throw BrainApiException("Unsupported brain opcode: $op")
+                        }
+                        consecutiveRecoveries = 0
+                        repeatedRejectKey = null
+                        repeatedRejectCount = 0
+                    } catch (stop: StopCareerLoop) {
+                        throw stop
+                    } catch (exc: BrainApiException) {
+                        if (exc.statusCode == 409) {
+                            closeBrainCareer(brainClient)
+                            if (exc.code == "career_complete") {
+                                careerCompletedThisRun = true
+                                exhaustedMaxSteps = false
+                                break
+                            }
+                        }
+                        throw exc
+                    } catch (exc: StateRecoveryException) {
+                        val mode = exc.recovery?.takeIf { it.isNotBlank() } ?: "reconcile"
+                        val code = exc.code
+                        val ep = exc.endpoint.orEmpty()
+                        if (mode == "abort" || code in TERMINAL_RECOVERY_CODES) {
+                            throw IllegalStateException("Unrecoverable game error: ${exc.message}", exc)
+                        }
+                        consecutiveRecoveries += 1
+                        val isTransient = exc.ambiguous || code == null || code in TRANSIENT_RECOVERY_CODES || code in RELOGIN_RECOVERY_CODES
+                        if (!isTransient) {
+                            val rkey = ep to code
+                            if (rkey == repeatedRejectKey) {
+                                repeatedRejectCount += 1
+                            } else {
+                                repeatedRejectKey = rkey
+                                repeatedRejectCount = 1
+                            }
+                            if (repeatedRejectCount > 3) {
+                                throw IllegalStateException("Repeated rejection (${repeatedRejectCount - 1}x): ${exc.message}", exc)
+                            }
+                        } else {
+                            repeatedRejectKey = null
+                            repeatedRejectCount = 0
+                        }
+                        if (consecutiveRecoveries > 6) {
+                            throw IllegalStateException("6 consecutive recovery failures: ${exc.message}", exc)
+                        }
+
+                        var recoveryCode = code
+                        var recoveryMode = mode
+                        while (true) {
+                            checkStop()
+                            val retryKind = when {
+                                recoveryCode == 1503 -> "day_change"
+                                recoveryCode in RELOGIN_RECOVERY_CODES || recoveryMode in setOf("rebootstrap_and_reconcile", "replace_identity_and_rebootstrap") -> "session"
+                                recoveryCode in setOf(205, 208, 2501, 2502) -> "cooltime"
+                                else -> "dialog"
+                            }
+                            sleepErrorRetry(retryKind, consecutiveRecoveries - 1)
+                            val needRelogin = recoveryMode in setOf("rebootstrap_and_reconcile", "replace_identity_and_rebootstrap") ||
+                                recoveryCode in RELOGIN_RECOVERY_CODES ||
+                                consecutiveRecoveries >= 2
+                            try {
+                                if (needRelogin) {
+                                    lock.withLock { apiCalls += 1 }
+                                    val loginRes = umaClient.login(readInfo = false)
+                                    syncAlarmClockInventory(unwrapEnvelope(loginRes))
+                                    setViewerHash(umaClient)
+                                }
+                                reloadCareerState(state, updateTelemetryFlag = false)
+                                reconcileRejectedSquare(exc, state)
+                                updateTelemetry(state)
+                            } catch (recExc: StateRecoveryException) {
+                                val recMode = recExc.recovery?.takeIf { it.isNotBlank() } ?: "reconcile"
+                                if (recMode == "abort" || recExc.code in TERMINAL_RECOVERY_CODES) {
+                                    throw IllegalStateException("Unrecoverable game error during recovery: ${recExc.message}", recExc)
+                                }
+                                if (consecutiveRecoveries >= 6) {
+                                    throw IllegalStateException("6 consecutive recovery failures: ${recExc.message}", recExc)
+                                }
+                                recordHistory(
+                                    lock.withLock { telemetryTurn },
+                                    "Recovery",
+                                    "Recovery retry ($consecutiveRecoveries/6): ${recExc.message}",
+                                    "retry",
+                                )
+                                consecutiveRecoveries++
+                                recoveryCode = recExc.code
+                                recoveryMode = recMode
+                                continue
+                            }
+                            break
+                        }
+                        val turn = JsonCodec.asInt(JsonCodec.asMap(state["chara_info"])?.get("turn"), 0)
+                        recordHistory(turn, "Recovery", "State reconciled ($consecutiveRecoveries/6)", mode)
+                    }
                 }
-            }
-            if (!lock.withLock { _finished }) {
-                throw IllegalStateException("Run hit max_steps=$maxSteps")
+
+                if (exhaustedMaxSteps && !lock.withLock { _finished } && !careerCompletedThisRun) {
+                    throw IllegalStateException("Run hit max_steps=$maxSteps")
+                }
+
+                if (lock.withLock { _finished }) break
+
+                if (careerCompletedThisRun) {
+                    val doneCount = lock.withLock {
+                        loopRunsCompleted += 1
+                        loopRunsCompleted
+                    }
+                    if (!isLoopEnabled()) {
+                        val turnNow = lock.withLock {
+                            _finished = true
+                            _status = "finished"
+                            _error = null
+                            loopPhase = ""
+                            _result = linkedMapOf(
+                                "reason" to "career_complete",
+                                "turn" to telemetryTurn,
+                                "runs_completed" to doneCount,
+                            )
+                            lastAction = "FINISHED: career_complete"
+                            telemetryTurn
+                        }
+                        recordHistory(turnNow, "Finish", "career complete", "career_complete")
+                        break
+                    }
+
+                    val nextRunNum = lock.withLock { loopRunIndex + 1 }
+                    if (!waitLoopRest(nextRunNum)) {
+                        val turnNow = lock.withLock {
+                            _finished = true
+                            _status = "finished"
+                            _error = null
+                            loopPhase = ""
+                            _result = linkedMapOf(
+                                "reason" to "loop_stopped_after_run",
+                                "turn" to telemetryTurn,
+                                "runs_completed" to doneCount,
+                            )
+                            lastAction = "FINISHED: loop ended after $doneCount run(s)"
+                            telemetryTurn
+                        }
+                        recordHistory(turnNow, "Finish", "Loop ended after $doneCount run(s)", "Loop disabled")
+                        break
+                    }
+
+                    val (nextState, stopReason) = startNextLoopCareer()
+                    if (nextState == null) {
+                        val detail = stopReason ?: "Loop paused"
+                        val turnNow = lock.withLock {
+                            _finished = true
+                            _status = "finished"
+                            _error = null
+                            loopPhase = ""
+                            _result = linkedMapOf(
+                                "reason" to "loop_paused",
+                                "detail" to detail,
+                                "turn" to telemetryTurn,
+                                "runs_completed" to doneCount,
+                            )
+                            lastAction = "FINISHED: $detail"
+                            telemetryTurn
+                        }
+                        recordHistory(turnNow, "Loop", detail, "Completed: $doneCount")
+                        break
+                    }
+
+                    state = nextState
+                    continue
+                }
+                break
             }
         } catch (_: StopCareerLoop) {
             lock.withLock {
@@ -2817,7 +3852,8 @@ class CareerRunner(
             lock.withLock {
                 endedAtNano = System.nanoTime()
                 _running = false
-                if (_status == "running") {
+                loopPhase = ""
+                if (_status == "running" || _status == "resting") {
                     _status = if (_finished) "finished" else "idle"
                 }
             }

@@ -485,6 +485,8 @@ data class RuntimeSettings(
     val selectedMode: String = DEFAULT_MODEL_MODE,
     val cmConfig: LinkedHashMap<String, Any?>,
     val parentConfig: LinkedHashMap<String, Any?> = defaultParentConfigMap(),
+    val scoreConfig: LinkedHashMap<String, Any?> = defaultScoreConfigMap(),
+    val loopConfig: LinkedHashMap<String, Any?> = defaultLoopConfigMap(),
     val dailyConfig: Map<String, Any?> = normalizeDailyConfig(null),
 )
 
@@ -494,6 +496,9 @@ const val PARENT_SCHEDULE_TURN_MIN = 13
 const val PARENT_SCHEDULE_TURN_MAX = 72
 const val PARENT_MAX_TARGET_SKILLS = 64
 const val PARENT_MAX_EVENT_LOCKS = 256
+const val DEFAULT_SKILL_PRIORITY = 2
+val SKILL_PRIORITY_LEVELS: Set<Int> = setOf(1, 2, 3)
+val LOOP_TP_POLICIES: Set<String> = setOf("stop", "wait", "bottles", "bottles_carats", "carats")
 
 fun defaultParentConfigMap(): LinkedHashMap<String, Any?> = linkedMapOf(
     "filter_masks" to ArrayList(PARENT_FILTER_FULL_MASKS),
@@ -502,11 +507,87 @@ fun defaultParentConfigMap(): LinkedHashMap<String, Any?> = linkedMapOf(
     "filter_preset" to "all",
     "purchase_mode" to "auto",
     "skill_whitelist" to ArrayList<Int>(),
+    "skill_priorities" to LinkedHashMap<String, Int>(),
+    "skill_blacklist" to ArrayList<Int>(),
     "extra_skills" to 0,
     "running_style" to 0,
     "target_skills" to ArrayList<Int>(),
     "event_locks" to LinkedHashMap<String, Int>(),
+    "fallback_scoremax" to true,
 )
+
+fun defaultScoreConfigMap(): LinkedHashMap<String, Any?> = linkedMapOf(
+    "filter_masks" to ArrayList(PARENT_FILTER_FULL_MASKS),
+    "filter_preset" to "all",
+    "purchase_mode" to "auto",
+    "skill_whitelist" to ArrayList<Int>(),
+    "skill_priorities" to LinkedHashMap<String, Int>(),
+    "skill_blacklist" to ArrayList<Int>(),
+    "fallback_scoremax" to true,
+)
+
+fun defaultLoopConfigMap(): LinkedHashMap<String, Any?> = linkedMapOf(
+    "enabled" to false,
+    "rest_min_minutes" to 1.0,
+    "rest_max_minutes" to 3.0,
+    "tp_refill" to "stop",
+)
+
+private fun strictIntOrNull(value: Any?): Int? {
+    if (value == null || value is Boolean) return null
+    return when (value) {
+        is Int -> value
+        is Long -> if (value in Int.MIN_VALUE..Int.MAX_VALUE) value.toInt() else null
+        is Number -> value.toString().toIntOrNull()
+        else -> null
+    }
+}
+
+fun normalizeSkillPriorities(raw: Any?, whitelist: List<Int>): LinkedHashMap<String, Int> {
+    val src = JsonCodec.asMap(raw) ?: return linkedMapOf()
+    if (whitelist.isEmpty()) return linkedMapOf()
+    val allowedSet = whitelist.toHashSet()
+    val parsed = HashMap<Int, Int>()
+    for ((rawK, rawV) in src) {
+        if (rawV == null || rawV is Boolean) continue
+        val sid = rawK.trim().toIntOrNull() ?: continue
+        val tier = JsonCodec.asLongOrNull(rawV)?.toInt() ?: continue
+        if (sid in allowedSet && tier in SKILL_PRIORITY_LEVELS) {
+            parsed[sid] = tier
+        }
+    }
+    val out = LinkedHashMap<String, Int>()
+    for (sid in whitelist) {
+        parsed[sid]?.let { out[sid.toString()] = it }
+    }
+    return out
+}
+
+fun normalizeSkillBlacklist(raw: Any?, whitelist: List<Int>): ArrayList<Int> {
+    val rawList = JsonCodec.asList(raw) ?: return ArrayList()
+    val wlSet = whitelist.toHashSet()
+    val out = ArrayList<Int>()
+    val seen = HashSet<Int>()
+    for (item in rawList) {
+        val sid = strictIntOrNull(item) ?: continue
+        if (sid <= 0 || sid in wlSet || !seen.add(sid)) continue
+        out.add(sid)
+        if (out.size >= 1024) break
+    }
+    return out
+}
+
+fun orderSkillsByPriority(
+    whitelist: List<Int>,
+    priorities: Map<String, Int>? = null,
+): ArrayList<Int> {
+    if (whitelist.isEmpty() || priorities.isNullOrEmpty()) return ArrayList(whitelist)
+    return ArrayList(
+        whitelist.mapIndexed { idx, sid ->
+            Triple(priorities[sid.toString()] ?: DEFAULT_SKILL_PRIORITY, idx, sid)
+        }.sortedWith(compareBy({ it.first }, { it.second })).map { it.third }
+    )
+}
 
 private fun normalizeEventLockKey(rawKey: Any?): String {
     val text = (rawKey ?: "").toString().trim()
@@ -611,9 +692,10 @@ fun normalizeParentConfig(
         "whitelist" -> "whitelist"
         else -> "manual"
     }
-    fun integer(value: Any?): Int? = (value as? Number)?.toString()?.toIntOrNull()
     val whitelist = JsonCodec.asList(src["skill_whitelist"]).orEmpty()
-        .mapNotNull { integer(it)?.takeIf { id -> id > 0 } }.distinct().take(1024)
+        .mapNotNull { strictIntOrNull(it)?.takeIf { id -> id > 0 } }.distinct().take(1024)
+    val skillPriorities = normalizeSkillPriorities(src["skill_priorities"], whitelist)
+    val skillBlacklist = normalizeSkillBlacklist(src["skill_blacklist"], whitelist)
     val rawEl = JsonCodec.asMap(src["event_locks"])
     val parsedLocks = linkedMapOf<String, Int>()
     if (rawEl != null) {
@@ -637,10 +719,89 @@ fun normalizeParentConfig(
         "filter_preset" to rawFp,
         "purchase_mode" to purchaseMode,
         "skill_whitelist" to whitelist,
-        "extra_skills" to (integer(src["extra_skills"])?.takeIf { it in 0..99 } ?: 0),
-        "running_style" to (integer(src["running_style"])?.takeIf { it in 0..4 } ?: 0),
+        "skill_priorities" to skillPriorities,
+        "skill_blacklist" to skillBlacklist,
+        "extra_skills" to (strictIntOrNull(src["extra_skills"])?.takeIf { it in 0..99 } ?: 0),
+        "running_style" to (strictIntOrNull(src["running_style"])?.takeIf { it in 0..4 } ?: 0),
         "target_skills" to targetSkills,
         "event_locks" to orderedLocks,
+        "fallback_scoremax" to JsonCodec.asBool(src["fallback_scoremax"], true),
+    )
+}
+
+fun normalizeScoreConfig(raw: Any?): LinkedHashMap<String, Any?> {
+    val src = JsonCodec.asMap(raw) ?: emptyMap()
+    val rawMasks = JsonCodec.asList(src["filter_masks"])
+    val filterMasks = PARENT_FILTER_FULL_MASKS.toMutableList()
+    if (rawMasks != null) {
+        for (rIdx in PARENT_FILTER_ROW_WIDTHS.indices) {
+            if (rIdx >= rawMasks.size) break
+            val full = (1 shl PARENT_FILTER_ROW_WIDTHS[rIdx]) - 1
+            val v = rawMasks[rIdx]
+            if (v == null || v is Boolean) continue
+            val iv = JsonCodec.asLongOrNull(v)?.toInt() ?: continue
+            val masked = iv and full
+            filterMasks[rIdx] = if (masked > 0) masked else full
+        }
+    }
+    val allFull = PARENT_FILTER_FULL_MASKS.indices.all { filterMasks[it] == PARENT_FILTER_FULL_MASKS[it] }
+    var rawFp = (src["filter_preset"] ?: (if (allFull) "all" else "custom")).toString().trim()
+    if (rawFp.isEmpty()) rawFp = "custom"
+    if (allFull && rawFp == "custom") rawFp = "all"
+    val purchaseMode = when (src.getOrDefault("purchase_mode", "auto")) {
+        "auto" -> "auto"
+        "whitelist" -> "whitelist"
+        "manual" -> "manual"
+        else -> "auto"
+    }
+    val whitelist = JsonCodec.asList(src["skill_whitelist"]).orEmpty()
+        .mapNotNull { strictIntOrNull(it)?.takeIf { id -> id > 0 } }.distinct().take(1024)
+    val skillPriorities = normalizeSkillPriorities(src["skill_priorities"], whitelist)
+    val skillBlacklist = normalizeSkillBlacklist(src["skill_blacklist"], whitelist)
+    return linkedMapOf(
+        "filter_masks" to filterMasks,
+        "filter_preset" to rawFp,
+        "purchase_mode" to purchaseMode,
+        "skill_whitelist" to whitelist,
+        "skill_priorities" to skillPriorities,
+        "skill_blacklist" to skillBlacklist,
+        "fallback_scoremax" to JsonCodec.asBool(src["fallback_scoremax"], true),
+    )
+}
+
+fun normalizeLoopConfig(raw: Any?): LinkedHashMap<String, Any?> {
+    val src = JsonCodec.asMap(raw) ?: emptyMap()
+    val enabled = JsonCodec.asBool(src["enabled"], false)
+    val lo = max(0.0, min(120.0, JsonCodec.asDouble(src["rest_min_minutes"], 1.0)))
+    val hi = max(lo, min(120.0, JsonCodec.asDouble(src["rest_max_minutes"], 3.0)))
+    val rawTp = (src["tp_refill"] ?: "stop").toString().trim().lowercase()
+    val tpRefill = if (rawTp in LOOP_TP_POLICIES) rawTp else "stop"
+    fun r2(v: Double) = round(v * 100.0) / 100.0
+    return linkedMapOf(
+        "enabled" to enabled,
+        "rest_min_minutes" to r2(lo),
+        "rest_max_minutes" to r2(hi),
+        "tp_refill" to tpRefill,
+    )
+}
+
+fun buildTerminalSkillOptions(raw: Any?): LinkedHashMap<String, Any?> {
+    val cfg = normalizeScoreConfig(raw)
+    @Suppress("UNCHECKED_CAST")
+    val filterMasks = (cfg["filter_masks"] as? List<Int>) ?: PARENT_FILTER_FULL_MASKS
+    @Suppress("UNCHECKED_CAST")
+    val whitelist = (cfg["skill_whitelist"] as? List<Int>) ?: emptyList()
+    @Suppress("UNCHECKED_CAST")
+    val priorities = (cfg["skill_priorities"] as? Map<String, Int>) ?: emptyMap()
+    @Suppress("UNCHECKED_CAST")
+    val blacklist = (cfg["skill_blacklist"] as? List<Int>) ?: emptyList()
+    return linkedMapOf(
+        "purchase_mode" to cfg["purchase_mode"],
+        "filter_masks" to ArrayList(filterMasks),
+        "skill_whitelist" to ArrayList(whitelist),
+        "skill_priorities" to LinkedHashMap(priorities),
+        "skill_blacklist" to ArrayList(blacklist),
+        "fallback_scoremax" to JsonCodec.asBool(cfg["fallback_scoremax"], true),
     )
 }
 
@@ -660,6 +821,11 @@ fun buildParentBrainOptions(
     val targetSkills = (cfg["target_skills"] as? List<Int>) ?: emptyList()
     @Suppress("UNCHECKED_CAST")
     val eventLocks = (cfg["event_locks"] as? Map<String, Int>) ?: emptyMap()
+    @Suppress("UNCHECKED_CAST")
+    val whitelist = (cfg["skill_whitelist"] as? List<Int>) ?: emptyList()
+    @Suppress("UNCHECKED_CAST")
+    val priorities = (cfg["skill_priorities"] as? Map<String, Int>) ?: emptyMap()
+    val orderedWl = orderSkillsByPriority(whitelist, priorities)
     val schedPids79 = MutableList(79) { 0 }
     for ((turnStr, pid) in raceSched) {
         val turn = turnStr.toIntOrNull() ?: continue
@@ -673,7 +839,7 @@ fun buildParentBrainOptions(
         "parent_race_schedule" to LinkedHashMap(raceSched),
         "parent_sched_pids79" to schedPids79,
         "parent_purchase_mode" to cfg["purchase_mode"],
-        "parent_skill_whitelist" to if (cfg["purchase_mode"] == "whitelist") cfg["skill_whitelist"] else emptyList<Int>(),
+        "parent_skill_whitelist" to if (cfg["purchase_mode"] == "whitelist") orderedWl else emptyList<Int>(),
         "parent_extra_skills" to if (cfg["purchase_mode"] == "whitelist") cfg["extra_skills"] else 0,
         "parent_running_style" to cfg["running_style"],
         "parent_target_skills" to ArrayList(targetSkills),
@@ -717,6 +883,8 @@ class RuntimeStore(runtimeDir: Path) {
         selectedMode = DEFAULT_MODEL_MODE,
         cmConfig = defaultCmConfigMap(),
         parentConfig = defaultParentConfigMap(),
+        scoreConfig = defaultScoreConfigMap(),
+        loopConfig = defaultLoopConfigMap(),
     )
 
     private fun diskPayload(settings: RuntimeSettings): LinkedHashMap<String, Any?> = linkedMapOf(
@@ -727,6 +895,8 @@ class RuntimeStore(runtimeDir: Path) {
         "selected_mode" to normalizeModelMode(settings.selectedMode),
         "cm_config" to normalizeCmConfig(settings.cmConfig),
         "parent_config" to normalizeParentConfig(settings.parentConfig),
+        "score_config" to normalizeScoreConfig(settings.scoreConfig),
+        "loop_config" to normalizeLoopConfig(settings.loopConfig),
         "dailies_config" to normalizeDailyConfig(settings.dailyConfig),
     )
 
@@ -799,6 +969,8 @@ class RuntimeStore(runtimeDir: Path) {
             selectedMode = selMode,
             cmConfig = normalizeCmConfig(raw["cm_config"]),
             parentConfig = normalizeParentConfig(raw["parent_config"]),
+            scoreConfig = normalizeScoreConfig(raw["score_config"]),
+            loopConfig = normalizeLoopConfig(raw["loop_config"]),
             dailyConfig = normalizeDailyConfig(raw["dailies_config"]),
         )
     }
@@ -820,6 +992,8 @@ class RuntimeStore(runtimeDir: Path) {
             selectedMode = selMode,
             cmConfig = normalizeCmConfig(settings.cmConfig),
             parentConfig = normalizeParentConfig(settings.parentConfig),
+            scoreConfig = normalizeScoreConfig(settings.scoreConfig),
+            loopConfig = normalizeLoopConfig(settings.loopConfig),
             dailyConfig = normalizeDailyConfig(settings.dailyConfig),
         )
         memoryApiKey = cleanKey
@@ -937,6 +1111,24 @@ class RuntimeStore(runtimeDir: Path) {
             validTurnPrograms = validTurnPrograms,
         )
         val payload = diskPayload(cur.copy(parentConfig = normalized))
+        PrivateFiles.atomicWriteUtf8(settingsFile, JsonCodec.encodePretty(payload))
+        normalized
+    }
+
+    fun setScoreConfig(patch: Map<String, Any?>): LinkedHashMap<String, Any?> = synchronized(lock) {
+        val cur = loadSettings()
+        val merged = LinkedHashMap<String, Any?>(cur.scoreConfig).apply { putAll(patch) }
+        val normalized = normalizeScoreConfig(merged)
+        val payload = diskPayload(cur.copy(scoreConfig = normalized))
+        PrivateFiles.atomicWriteUtf8(settingsFile, JsonCodec.encodePretty(payload))
+        normalized
+    }
+
+    fun setLoopConfig(patch: Map<String, Any?>): LinkedHashMap<String, Any?> = synchronized(lock) {
+        val cur = loadSettings()
+        val merged = LinkedHashMap<String, Any?>(cur.loopConfig).apply { putAll(patch) }
+        val normalized = normalizeLoopConfig(merged)
+        val payload = diskPayload(cur.copy(loopConfig = normalized))
         PrivateFiles.atomicWriteUtf8(settingsFile, JsonCodec.encodePretty(payload))
         normalized
     }

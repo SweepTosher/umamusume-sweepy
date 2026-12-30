@@ -11,13 +11,27 @@ class SkillShop(payload: Map<String, Any?>) {
         val gradeValue: Int,
         val baseCost: Int,
         val branches: List<Branch>,
+        val filterClauses: List<IntArray>,
     )
+
+    private data class ShopContext(
+        val budget: Int,
+        val apts: IntArray,
+        val ownedByGroup: HashMap<Int, SkillEntry>,
+        val hintGroup: Map<Pair<Int, Int>, Int>,
+        val hintSkill: Map<Int, Int>,
+        val fastLearner: Boolean,
+        val innate: Set<Int>,
+    )
+
+    private data class GroupOpt(val cost: Int, val net: Int, val chain: List<Int>)
 
     val skills: MutableMap<Int, Map<String, Any?>> = LinkedHashMap()
     private val typedSkills = HashMap<Int, SkillEntry>()
     private val groups = LinkedHashMap<Int, MutableList<SkillEntry>>()
     val innate: MutableMap<Int, MutableSet<Int>> = HashMap()
     val awakening: MutableMap<Int, MutableList<Pair<Int, Int>>> = HashMap()
+    val names: MutableMap<Int, String> = HashMap()
 
     init {
         val rawInnate = JsonCodec.asMap(payload["innate"]) ?: emptyMap()
@@ -38,18 +52,27 @@ class SkillShop(payload: Map<String, Any?>) {
             }
             awakening[cid] = pairs
         }
+        val rawNames = JsonCodec.asMap(payload["names"]) ?: emptyMap()
+        for ((k, v) in rawNames) {
+            val sid = k.toIntOrNull() ?: continue
+            val text = v?.toString()?.takeIf { it.isNotEmpty() } ?: continue
+            names[sid] = text
+        }
         val rows = JsonCodec.asList(payload["skills"]) ?: emptyList()
         for (item in rows) {
             val row = JsonCodec.asList(item) ?: continue
-            if (row.size < 8) continue
+            if (row.size < 6) continue
             val skillId = JsonCodec.asInt(row[0])
             val rarity = JsonCodec.asInt(row[1])
             val groupId = JsonCodec.asInt(row[2])
             val groupRate = JsonCodec.asInt(row[3])
             val gradeValue = JsonCodec.asInt(row[4])
             val baseCost = JsonCodec.asInt(row[5])
-            val branches = parseBranches(row[6], row[7])
-            val entry = SkillEntry(skillId, rarity, groupId, groupRate, gradeValue, baseCost, branches)
+            val cond1 = if (row.size > 6) row[6] else ""
+            val cond2 = if (row.size > 7) row[7] else ""
+            val branches = parseBranches(cond1, cond2)
+            val filterClauses = compileFilterClauses(cond1, cond2)
+            val entry = SkillEntry(skillId, rarity, groupId, groupRate, gradeValue, baseCost, branches, filterClauses)
             typedSkills[skillId] = entry
             skills[skillId] = mapOf(
                 "skill_id" to skillId,
@@ -172,9 +195,8 @@ class SkillShop(payload: Map<String, Any?>) {
         return unlocked
     }
 
-    fun optimal(chara: Map<String, Any?>): List<Int> {
+    private fun shopContext(chara: Map<String, Any?>): ShopContext {
         val budget = JsonCodec.asInt(chara["skill_point"], 0)
-        if (budget <= 0) return emptyList()
         val apts = aptitudes(chara)
         val ownedByGroup = HashMap<Int, SkillEntry>()
         for (item in JsonCodec.asList(chara["skill_array"]) ?: emptyList()) {
@@ -191,52 +213,11 @@ class SkillShop(payload: Map<String, Any?>) {
             .toSet()
         val fastLearner = (7 in effects) || JsonCodec.asBool(chara["fast_learner"], false)
         val unlocked = unlockedCardSkills(chara)
+        return ShopContext(budget, apts, ownedByGroup, hintGroup, hintSkill, fastLearner, unlocked)
+    }
 
-        fun hintLevel(entry: SkillEntry): Int {
-            val own = hintSkill[entry.skillId] ?: 0
-            val grouped = hintGroup[entry.groupId to entry.rarity] ?: 0
-            return maxOf(own, grouped).coerceIn(0, 5)
-        }
-
-        fun tierCost(entry: SkillEntry): Int {
-            val discount = minOf(100, HINT_DISCOUNT[hintLevel(entry)] + if (fastLearner) 10 else 0)
-            return maxOf(10, (entry.baseCost * (100 - discount)) / 100)
-        }
-
-        data class GroupOpt(val cost: Int, val net: Int, val chain: List<Int>)
-
-        val options = mutableListOf<List<GroupOpt>>()
-        for (entries in groups.values) {
-            val owned = ownedByGroup[entries[0].groupId]
-            val ownedRate = owned?.groupRate ?: 0
-            val anyHint = entries.any { hintLevel(it) > 0 }
-            val anyInnate = entries.any { it.skillId in unlocked }
-            if (!anyHint && !anyInnate) continue
-            val oldScore = if (owned != null) score(owned, apts) else 0
-            val groupOptions = mutableListOf<GroupOpt>()
-            var cumulative = 0
-            val chain = mutableListOf<Int>()
-            for (entry in entries) {
-                if (entry.groupRate <= ownedRate) continue
-                cumulative += tierCost(entry)
-                chain.add(entry.skillId)
-                val legal = if (entry.rarity == 1) {
-                    anyHint || anyInnate
-                } else {
-                    hintLevel(entry) > 0 || entry.skillId in unlocked
-                }
-                if (!legal) continue
-                val net = score(entry, apts) - oldScore
-                if (net > 0 && cumulative <= budget) {
-                    groupOptions.add(GroupOpt(cumulative, net, chain.toList()))
-                }
-            }
-            if (groupOptions.isNotEmpty()) {
-                options.add(groupOptions)
-            }
-        }
-        if (options.isEmpty()) return emptyList()
-
+    private fun solveMckp(budget: Int, options: List<List<GroupOpt>>): Pair<List<Int>, Int> {
+        if (budget <= 0 || options.isEmpty()) return emptyList<Int>() to 0
         var best = IntArray(budget + 1) { -1 }
         best[0] = 0
         val parents = mutableListOf<HashMap<Int, Pair<Int, List<Int>>>>()
@@ -257,7 +238,6 @@ class SkillShop(payload: Map<String, Any?>) {
             best = nxt
             parents.add(choices)
         }
-
         var bestSpent = 0
         var bestValue = 0
         for (spent in 0..budget) {
@@ -266,8 +246,7 @@ class SkillShop(payload: Map<String, Any?>) {
                 bestSpent = spent
             }
         }
-        if (bestValue <= 0) return emptyList()
-
+        if (bestValue <= 0) return emptyList<Int>() to 0
         val chosen = mutableListOf<Int>()
         var cur = bestSpent
         for (idx in options.indices.reversed()) {
@@ -276,12 +255,247 @@ class SkillShop(payload: Map<String, Any?>) {
             cur = choice.first
         }
         chosen.reverse()
-        return chosen
+        return chosen to bestSpent
     }
 
-    fun bundle(chara: Map<String, Any?>?): List<Map<String, Int>> {
+    fun matchesFilter(skillId: Int, filterMasks: List<Int>?): Boolean {
+        val masks = normalizeFilterMasks(filterMasks)
+        val entry = typedSkills[skillId] ?: return false
+        return entryMatchesFilterMasks(entry, masks)
+    }
+
+    fun optimal(
+        chara: Map<String, Any?>,
+        filterMasks: List<Int>? = null,
+        rejectedSkills: Collection<Int>? = null,
+    ): List<Int> {
+        val ctx = shopContext(chara)
+        val budget = ctx.budget
+        if (budget <= 0) return emptyList()
+        val masks = normalizeFilterMasks(filterMasks)
+        val rejected = rejectedSkills?.toHashSet() ?: emptySet()
+
+        fun hintLevel(entry: SkillEntry): Int {
+            val own = ctx.hintSkill[entry.skillId] ?: 0
+            val grouped = ctx.hintGroup[entry.groupId to entry.rarity] ?: 0
+            return maxOf(own, grouped).coerceIn(0, 5)
+        }
+
+        fun tierCost(entry: SkillEntry): Int {
+            val discount = minOf(100, HINT_DISCOUNT[hintLevel(entry)] + if (ctx.fastLearner) 10 else 0)
+            return maxOf(10, (entry.baseCost * (100 - discount)) / 100)
+        }
+
+        val options = mutableListOf<List<GroupOpt>>()
+        for (entries in groups.values) {
+            val owned = ctx.ownedByGroup[entries[0].groupId]
+            val ownedRate = owned?.groupRate ?: 0
+            val anyHint = entries.any { hintLevel(it) > 0 }
+            val anyInnate = entries.any { it.skillId in ctx.innate }
+            if (!anyHint && !anyInnate) continue
+            val oldScore = if (owned != null) score(owned, ctx.apts) else 0
+            val groupOptions = mutableListOf<GroupOpt>()
+            var cumulative = 0
+            val chain = mutableListOf<Int>()
+            var blockedChain = false
+            for (entry in entries) {
+                if (entry.groupRate <= ownedRate) continue
+                if (entry.skillId in rejected) blockedChain = true
+                if (blockedChain) break
+                cumulative += tierCost(entry)
+                chain.add(entry.skillId)
+                val legal = if (entry.rarity == 1) {
+                    anyHint || anyInnate
+                } else {
+                    hintLevel(entry) > 0 || entry.skillId in ctx.innate
+                }
+                if (!legal) continue
+                if (!entryMatchesFilterMasks(entry, masks)) continue
+                val net = score(entry, ctx.apts) - oldScore
+                if (net > 0 && cumulative <= budget) {
+                    groupOptions.add(GroupOpt(cumulative, net, chain.toList()))
+                }
+            }
+            if (groupOptions.isNotEmpty()) {
+                options.add(groupOptions)
+            }
+        }
+        return solveMckp(budget, options).first
+    }
+
+    fun buyWhitelistFirst(
+        chara: Map<String, Any?>,
+        skillWhitelist: List<Int>,
+        skillPriorities: Map<*, *>? = null,
+        rejectedSkills: Collection<Int>? = null,
+    ): Pair<List<Int>, Int> {
+        val ctx = shopContext(chara)
+        if (ctx.budget <= 0 || skillWhitelist.isEmpty()) return emptyList<Int>() to 0
+        val orderedRaw = ArrayList<Int>()
+        val seenRaw = HashSet<Int>()
+        for (sid in skillWhitelist) {
+            if (sid > 0 && seenRaw.add(sid)) orderedRaw.add(sid)
+        }
+        if (orderedRaw.isEmpty()) return emptyList<Int>() to 0
+        val prioMap = HashMap<Int, Int>()
+        if (skillPriorities != null) {
+            for ((rawK, rawV) in skillPriorities) {
+                if (rawK == null || rawK is Boolean || rawV == null || rawV is Boolean) continue
+                val kInt = when (rawK) {
+                    is Number -> rawK.toInt()
+                    else -> rawK.toString().trim().toIntOrNull()
+                } ?: continue
+                val vInt = JsonCodec.asLongOrNull(rawV)?.toInt() ?: continue
+                if (vInt in SKILL_PRIORITY_LEVELS) prioMap[kInt] = vInt
+            }
+        }
+        val ranked = orderedRaw.mapIndexed { idx, sid ->
+            Triple(prioMap[sid] ?: DEFAULT_SKILL_PRIORITY, idx, sid)
+        }.sortedWith(compareBy({ it.first }, { it.second }))
+        val rejected = rejectedSkills?.toHashSet() ?: emptySet()
+
+        fun hintLevel(entry: SkillEntry): Int {
+            val own = ctx.hintSkill[entry.skillId] ?: 0
+            val grouped = ctx.hintGroup[entry.groupId to entry.rarity] ?: 0
+            return maxOf(own, grouped).coerceIn(0, 5)
+        }
+
+        fun tierCost(entry: SkillEntry): Int {
+            val discount = minOf(100, HINT_DISCOUNT[hintLevel(entry)] + if (ctx.fastLearner) 10 else 0)
+            return maxOf(10, (entry.baseCost * (100 - discount)) / 100)
+        }
+
+        var remBudget = ctx.budget
+        var totalSpent = 0
+        val chosen = ArrayList<Int>()
+        val chosenSet = HashSet<Int>()
+        for ((_, _, sid) in ranked) {
+            val target = typedSkills[sid] ?: continue
+            val gid = target.groupId
+            val entries = groups[gid] ?: continue
+            val owned = ctx.ownedByGroup[gid]
+            val ownedRate = owned?.groupRate ?: 0
+            val targetRate = target.groupRate
+            if (targetRate <= ownedRate) continue
+            val anyHint = entries.any { hintLevel(it) > 0 }
+            val anyInnate = entries.any { it.skillId in ctx.innate }
+            if (!anyHint && !anyInnate) continue
+            val legal = if (target.rarity == 1) {
+                anyHint || anyInnate
+            } else {
+                hintLevel(target) > 0 || sid in ctx.innate
+            }
+            if (!legal) continue
+            val chain = ArrayList<Int>()
+            var chainCost = 0
+            var blocked = false
+            for (entry in entries) {
+                if (entry.groupRate <= ownedRate) continue
+                if (entry.groupRate > targetRate) break
+                if (entry.skillId in rejected) {
+                    blocked = true
+                    break
+                }
+                chainCost += tierCost(entry)
+                chain.add(entry.skillId)
+            }
+            if (blocked || chain.isEmpty() || chain.last() != sid || chainCost > remBudget) continue
+            for (cSid in chain) {
+                if (chosenSet.add(cSid)) chosen.add(cSid)
+            }
+            remBudget -= chainCost
+            totalSpent += chainCost
+            ctx.ownedByGroup[gid] = target
+            if (remBudget <= 0) break
+        }
+        return chosen to totalSpent
+    }
+
+    fun planTerminalSkills(
+        chara: Map<String, Any?>,
+        purchaseMode: String = "auto",
+        filterMasks: List<Int>? = null,
+        skillWhitelist: List<Int>? = null,
+        skillPriorities: Map<*, *>? = null,
+        skillBlacklist: Collection<Int>? = null,
+        fallbackScoremax: Boolean = true,
+        rejectedSkills: Collection<Int>? = null,
+    ): List<Int> {
+        val mode = purchaseMode.trim().lowercase().ifEmpty { "auto" }
+        if (mode == "manual") return emptyList()
+        val baseRejected = HashSet<Int>(rejectedSkills.orEmpty())
+        val autoRejected = HashSet<Int>(baseRejected)
+        for (sid in skillBlacklist.orEmpty()) {
+            if (sid > 0) autoRejected.add(sid)
+        }
+        if (mode == "auto") {
+            if (!fallbackScoremax) return emptyList()
+            return optimal(chara, filterMasks = filterMasks, rejectedSkills = autoRejected)
+        }
+        if (mode == "whitelist") {
+            val (wlChosen, spent) = buyWhitelistFirst(
+                chara,
+                skillWhitelist.orEmpty(),
+                skillPriorities = skillPriorities,
+                rejectedSkills = baseRejected,
+            )
+            if (!fallbackScoremax) return wlChosen
+            val remBudget = maxOf(0, JsonCodec.asInt(chara["skill_point"], 0) - spent)
+            if (remBudget <= 0) return wlChosen
+            if (wlChosen.isEmpty()) {
+                return optimal(chara, filterMasks = filterMasks, rejectedSkills = autoRejected)
+            }
+            val remChara = LinkedHashMap(chara)
+            remChara["skill_point"] = remBudget
+            val existing = ArrayList<Any?>(JsonCodec.asList(chara["skill_array"]).orEmpty())
+            for (sid in wlChosen) {
+                existing.add(mapOf("skill_id" to sid, "level" to 1))
+            }
+            remChara["skill_array"] = existing
+            val extra = optimal(remChara, filterMasks = filterMasks, rejectedSkills = autoRejected)
+            val seen = HashSet<Int>(wlChosen)
+            val combined = ArrayList<Int>(wlChosen)
+            for (sid in extra) {
+                if (seen.add(sid)) combined.add(sid)
+            }
+            return combined
+        }
+        return emptyList()
+    }
+
+    fun skillMetaMap(): LinkedHashMap<String, List<Int>> {
+        val out = LinkedHashMap<String, List<Int>>(typedSkills.size)
+        for ((sid, entry) in typedSkills) {
+            out[sid.toString()] = listOf(entry.baseCost, entry.gradeValue)
+        }
+        return out
+    }
+
+    fun skillName(skillId: Int): String = names[skillId] ?: skillId.toString()
+
+    fun bundle(
+        chara: Map<String, Any?>?,
+        purchaseMode: String = "auto",
+        filterMasks: List<Int>? = null,
+        skillWhitelist: List<Int>? = null,
+        skillPriorities: Map<*, *>? = null,
+        skillBlacklist: Collection<Int>? = null,
+        fallbackScoremax: Boolean = true,
+        rejectedSkills: Collection<Int>? = null,
+    ): List<Map<String, Int>> {
         if (chara == null) return emptyList()
-        return runCatching { optimal(chara) }
+        return runCatching {
+            planTerminalSkills(
+                chara,
+                purchaseMode = purchaseMode,
+                filterMasks = filterMasks,
+                skillWhitelist = skillWhitelist,
+                skillPriorities = skillPriorities,
+                skillBlacklist = skillBlacklist,
+                fallbackScoremax = fallbackScoremax,
+                rejectedSkills = rejectedSkills,
+            )
+        }
             .getOrElse { emptyList() }
             .map { mapOf("skill_id" to it, "level" to 1) }
     }
@@ -289,6 +503,29 @@ class SkillShop(payload: Map<String, Any?>) {
     companion object {
         private val HINT_DISCOUNT = intArrayOf(0, 10, 20, 30, 35, 40)
         private val BRANCH_TOKEN = Regex("(distance_type|running_style)==([1-4])")
+        private val PRED_TOKEN = Regex("([a-zA-Z0-9_]+)(==|!=|>=|<=|>|<)(-?\\d+)")
+        private val FILTER_ROW_WIDTHS = intArrayOf(14, 4, 2, 4, 2, 4, 4, 4, 2)
+        private val FILTER_FULL_MASKS = IntArray(FILTER_ROW_WIDTHS.size) { (1 shl FILTER_ROW_WIDTHS[it]) - 1 }
+        private val TRACK_IDS = intArrayOf(
+            10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008, 10009, 10010,
+            10101, 10103, 10104, 10105,
+        )
+        private val FILTER_ROW_SPECS: List<Triple<String, Int, Map<Int, Int>>> = listOf(
+            Triple("track_id", 0, TRACK_IDS.indices.associateWith { TRACK_IDS[it] }),
+            Triple("distance_type", 1, mapOf(0 to 1, 1 to 2, 2 to 3, 3 to 4)),
+            Triple("is_basis_distance", 2, mapOf(0 to 1, 1 to 0)),
+            Triple("running_style", 3, mapOf(0 to 1, 1 to 2, 2 to 3, 3 to 4)),
+            Triple("ground_type", 4, mapOf(0 to 1, 1 to 2)),
+            Triple("weather", 6, mapOf(0 to 1, 1 to 2, 2 to 3, 3 to 4)),
+            Triple("ground_condition", 7, mapOf(0 to 1, 1 to 2, 2 to 3, 3 to 4)),
+            Triple("rotation", 8, mapOf(0 to 1, 1 to 2)),
+        )
+        private val SEASON_BIT_VALS: Map<Int, IntArray> = mapOf(
+            0 to intArrayOf(1, 5),
+            1 to intArrayOf(2),
+            2 to intArrayOf(3),
+            3 to intArrayOf(4),
+        )
         private val APTITUDE_DEFAULTS = listOf(
             "proper_ground_turf" to 7,
             "proper_ground_dirt" to 1,
@@ -301,5 +538,160 @@ class SkillShop(payload: Map<String, Any?>) {
             "proper_running_style_sashi" to 7,
             "proper_running_style_oikomi" to 4,
         )
+
+        private fun opMatch(value: Int, op: String, rhs: Int): Boolean = when (op) {
+            "==" -> value == rhs
+            "!=" -> value != rhs
+            ">=" -> value >= rhs
+            "<=" -> value <= rhs
+            ">" -> value > rhs
+            "<" -> value < rhs
+            else -> false
+        }
+
+        private fun clauseReqMasks(clause: String): Pair<Boolean, IntArray> {
+            val byKey = HashMap<String, MutableList<Pair<String, Int>>>()
+            for (m in PRED_TOKEN.findAll(clause)) {
+                val key = m.groupValues[1]
+                val op = m.groupValues[2]
+                val rhs = m.groupValues[3].toIntOrNull() ?: continue
+                byKey.getOrPut(key) { mutableListOf() }.add(op to rhs)
+            }
+            val req = IntArray(9)
+            for ((key, rIdx, bitToVal) in FILTER_ROW_SPECS) {
+                val preds = byKey[key] ?: continue
+                var mask = 0
+                for ((bit, actualVal) in bitToVal) {
+                    if (preds.all { (op, rhs) -> opMatch(actualVal, op, rhs) }) {
+                        mask = mask or (1 shl bit)
+                    }
+                }
+                if (mask == 0) return false to IntArray(9)
+                req[rIdx] = mask
+            }
+            val seasonPreds = byKey["season"]
+            if (seasonPreds != null) {
+                var mask = 0
+                for ((bit, vals) in SEASON_BIT_VALS) {
+                    if (vals.any { v -> seasonPreds.all { (op, rhs) -> opMatch(v, op, rhs) } }) {
+                        mask = mask or (1 shl bit)
+                    }
+                }
+                if (mask == 0) return false to IntArray(9)
+                req[5] = mask
+            }
+            return true to req
+        }
+
+        private fun compileFilterClauses(cond1: Any?, cond2: Any?): List<IntArray> {
+            val clauses = mutableListOf<IntArray>()
+            val seen = HashSet<List<Int>>()
+            var anyCond = false
+            for (rawCond in listOf(cond1?.toString() ?: "", cond2?.toString() ?: "")) {
+                val text = rawCond.trim()
+                if (text.isEmpty()) continue
+                anyCond = true
+                for (chunk in text.split('@')) {
+                    val (ok, req) = clauseReqMasks(chunk)
+                    if (ok && seen.add(req.toList())) {
+                        clauses.add(req)
+                    }
+                }
+            }
+            if (!anyCond) return listOf(IntArray(9))
+            return clauses
+        }
+
+        fun normalizeFilterMasks(rawMasks: List<Int>?): IntArray {
+            val out = FILTER_FULL_MASKS.copyOf()
+            if (rawMasks == null) return out
+            for (rIdx in FILTER_ROW_WIDTHS.indices) {
+                if (rIdx >= rawMasks.size) break
+                val full = FILTER_FULL_MASKS[rIdx]
+                val masked = rawMasks[rIdx] and full
+                out[rIdx] = if (masked > 0) masked else full
+            }
+            return out
+        }
+
+        private fun entryMatchesFilterMasks(entry: SkillEntry, masks: IntArray): Boolean {
+            if (masks.contentEquals(FILTER_FULL_MASKS)) return true
+            val clauses = entry.filterClauses
+            if (clauses.isEmpty()) return false
+            for (req in clauses) {
+                var ok = true
+                for (rIdx in 0 until 9) {
+                    val need = req[rIdx]
+                    if (need != 0 && (need and masks[rIdx]) == 0) {
+                        ok = false
+                        break
+                    }
+                }
+                if (ok) return true
+            }
+            return false
+        }
+
+        fun resolveTerminalEvolutions(
+            chara: Map<String, Any?>?,
+            evoTable: Map<String, Any?>?,
+        ): List<Int> {
+            if (chara == null || evoTable == null) return emptyList()
+            val upgradeArr = JsonCodec.asList(chara["skill_upgrade_info_array"]) ?: return emptyList()
+            if (upgradeArr.isEmpty()) return emptyList()
+            val descMap = JsonCodec.asMap(evoTable["desc"]) ?: emptyMap()
+            val condToDesc = JsonCodec.asMap(evoTable["cond_to_desc"]) ?: emptyMap()
+            val groupsMap = JsonCodec.asMap(evoTable["groups"]) ?: emptyMap()
+            val baseMap = JsonCodec.asMap(evoTable["base_skill"]) ?: emptyMap()
+
+            val ownedSkills = HashSet<Int>()
+            for (item in JsonCodec.asList(chara["skill_array"]) ?: emptyList()) {
+                val row = JsonCodec.asMap(item) ?: continue
+                val sid = JsonCodec.asLongOrNull(row["skill_id"])?.toInt() ?: continue
+                ownedSkills.add(sid)
+            }
+            val cardId = JsonCodec.asInt(chara["card_id"], 0)
+            val talentLevel = JsonCodec.asInt(chara["talent_level"], 0)
+
+            val prog = HashMap<Int, Pair<Int, Int>>()
+            val byDesc = HashMap<Int, MutableList<Pair<Int, Int>>>()
+            val seenDids = ArrayList<Int>()
+            for (item in upgradeArr) {
+                val entry = JsonCodec.asMap(item) ?: continue
+                val cidU = JsonCodec.asLongOrNull(entry["condition_id"])?.toInt() ?: continue
+                val pair = JsonCodec.asInt(entry["current_count"], 0) to JsonCodec.asInt(entry["total_count"], 1)
+                prog[cidU] = pair
+                val did = JsonCodec.asLongOrNull(condToDesc[cidU.toString()])?.toInt() ?: continue
+                if (did !in byDesc) seenDids.add(did)
+                byDesc.getOrPut(did) { mutableListOf() }.add(pair)
+            }
+
+            val evoCands = ArrayList<Int>()
+            for (did in seenDids) {
+                val rawDesc = JsonCodec.asList(descMap[did.toString()]) ?: continue
+                if (rawDesc.size < 3) continue
+                val descRank = JsonCodec.asInt(rawDesc[1], 0)
+                val evoSid = JsonCodec.asInt(rawDesc[2], 0)
+                if (talentLevel > 0 && talentLevel < descRank) continue
+                if (evoSid in ownedSkills || evoSid in evoCands) continue
+                val baseSid = JsonCodec.asLongOrNull(baseMap["$cardId:$descRank"])?.toInt()
+                if (baseSid != null && baseSid !in ownedSkills) continue
+                val groupsObj = JsonCodec.asMap(groupsMap[did.toString()])
+                val unlocked = if (!groupsObj.isNullOrEmpty()) {
+                    groupsObj.values.all { rawCids ->
+                        val cids = JsonCodec.asList(rawCids) ?: return@all true
+                        cids.any { rawCid ->
+                            val cidU = JsonCodec.asLongOrNull(rawCid)?.toInt() ?: return@any false
+                            val p = prog[cidU] ?: return@any false
+                            p.second > 0 && p.first >= p.second
+                        }
+                    }
+                } else {
+                    (byDesc[did] ?: emptyList()).all { (cur, total) -> total > 0 && cur >= total }
+                }
+                if (unlocked) evoCands.add(evoSid)
+            }
+            return evoCands
+        }
     }
 }

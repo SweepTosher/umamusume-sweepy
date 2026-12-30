@@ -481,6 +481,7 @@ class TimingDna(
             "tool/pre_signup" to "pre_signup",
             "tool/signup" to "signup",
             "user/recovery_trainer_point" to "recovery_trainer_point",
+            "item/use_recovery_item" to "recovery_trainer_point",
             "trained_chara/load" to "trained_chara_load",
             "present/index" to "present_index",
             "present/receive_all" to "present_receive_all",

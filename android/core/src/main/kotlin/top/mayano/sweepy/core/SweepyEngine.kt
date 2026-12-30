@@ -87,7 +87,9 @@ class SweepyEngine(
         catalog = catalog,
         onRunningChanged = { active -> onRunnerStateChanged?.invoke(active) },
     ).also { r ->
-        r.setBurnClocks(store.loadSettings().burnClocks)
+        val settings = store.loadSettings()
+        r.setBurnClocks(settings.burnClocks)
+        r.setLoopConfig(settings.loopConfig)
     }
 
     private val stateLock = Any()
@@ -1038,6 +1040,8 @@ class SweepyEngine(
             settings.parentConfig,
             validTurnPrograms = validParentMap,
         )
+        val scoreCfg = normalizeScoreConfig(settings.scoreConfig)
+        val loopCfg = normalizeLoopConfig(settings.loopConfig)
         var selScen = normalizeScenarioId(settings.selectedScenario, DEFAULT_SCENARIO_ID)
         var selMode = normalizeModelMode(settings.selectedMode, DEFAULT_MODEL_MODE)
         if (!isModelUnlocked(selScen, selMode)) {
@@ -1080,6 +1084,8 @@ class SweepyEngine(
             "cm_catalog" to if (cmEnabled) catalog.cmMetadata() else null,
             "parent_enabled" to parentEnabled,
             "parent_config" to parentCfg,
+            "score_config" to scoreCfg,
+            "loop_config" to loopCfg,
             "parent_catalog" to if (parentEnabled) catalog.parentMetadata() else null,
             "uql_enabled" to AppConstants.UQL_ENABLED,
             "veterans" to if (cmEnabled && logged && rawAcc != null) catalog.formatVeterans(rawAcc) else emptyList<Any>(),
@@ -1467,6 +1473,33 @@ class SweepyEngine(
         )
     }
 
+    fun setScoreConfig(body: Map<String, Any?>): LinkedHashMap<String, Any?> {
+        requireNotInstallCritical()
+        val patch = JsonCodec.asMap(body["score_config"]) ?: body
+        val normalized = store.setScoreConfig(patch)
+        return linkedMapOf(
+            "ok" to true,
+            "score_config" to normalized,
+        )
+    }
+
+    fun setLoopConfig(body: Map<String, Any?>): LinkedHashMap<String, Any?> {
+        requireNotInstallCritical()
+        val patch = JsonCodec.asMap(body["loop_config"]) ?: body
+        val normalized = store.setLoopConfig(patch)
+        runner.setLoopConfig(normalized)
+        return linkedMapOf(
+            "ok" to true,
+            "loop_config" to normalized,
+            "runner" to runner.snapshot(),
+        )
+    }
+
+    fun skillMetaPayload(): LinkedHashMap<String, Any?> = linkedMapOf(
+        "ok" to true,
+        "meta" to (catalog.skillShop?.skillMetaMap() ?: emptyMap<String, List<Int>>()),
+    )
+
     private fun buildMateSnapshots(
         mateIds: List<Any?>,
         mateRoles: List<Any?>,
@@ -1648,18 +1681,37 @@ class SweepyEngine(
         } else {
             null
         }
-        val parentOptions = if (reqMode == "parent_farmer" && isModelUnlocked(activeScen, "parent_farmer")) {
+        var parentOptions: LinkedHashMap<String, Any?>? = null
+        var skillOptions: LinkedHashMap<String, Any?>? = null
+        if (reqMode == "parent_farmer" && isModelUnlocked(activeScen, "parent_farmer")) {
             val rawParent = LinkedHashMap(JsonCodec.asMap(body["parent_config"]) ?: settings.parentConfig)
-            for (pk in listOf("filter_masks", "race_schedule", "schedule_preset", "filter_preset", "target_skills", "event_locks", "purchase_mode", "skill_whitelist", "extra_skills", "running_style")) {
+            for (pk in listOf("filter_masks", "race_schedule", "schedule_preset", "filter_preset", "target_skills", "event_locks", "purchase_mode", "skill_whitelist", "skill_priorities", "skill_blacklist", "extra_skills", "running_style", "fallback_scoremax")) {
                 if (body.containsKey(pk)) rawParent[pk] = body[pk]
             }
             val validMap = catalog.validParentTurnPrograms().ifEmpty { null }
-            buildParentBrainOptions(
+            parentOptions = buildParentBrainOptions(
                 rawParent,
                 validTurnPrograms = validMap,
             )
-        } else {
-            null
+            skillOptions = buildTerminalSkillOptions(rawParent)
+        } else if (reqMode == "scoremaxxer") {
+            val rawScore = LinkedHashMap(JsonCodec.asMap(body["score_config"]) ?: settings.scoreConfig)
+            for (sk in listOf("filter_masks", "filter_preset", "purchase_mode", "skill_whitelist", "skill_priorities", "skill_blacklist", "fallback_scoremax")) {
+                if (body.containsKey(sk)) rawScore[sk] = body[sk]
+            }
+            skillOptions = buildTerminalSkillOptions(rawScore)
+        }
+        val rawLoop = LinkedHashMap(settings.loopConfig)
+        JsonCodec.asMap(body["loop_config"])?.let { rawLoop.putAll(it) }
+        for (lk in listOf("enabled", "rest_min_minutes", "rest_max_minutes", "tp_refill")) {
+            if (body.containsKey(lk)) rawLoop[lk] = body[lk]
+        }
+        if (body.containsKey("loop_enabled")) {
+            rawLoop["enabled"] = JsonCodec.asBool(body["loop_enabled"], false)
+        }
+        val loopConfig = normalizeLoopConfig(rawLoop)
+        if (reqMode !in setOf("scoremaxxer", "parent_farmer")) {
+            loopConfig["enabled"] = false
         }
         val brain = BrainClient(settings.apiUrl, settings.apiKey, http)
         brain.onKeyRefresh = { rotatedKey ->
@@ -1682,6 +1734,8 @@ class SweepyEngine(
                 burnClocks = burn,
                 cmOptions = cmOptions,
                 parentOptions = parentOptions,
+                skillOptions = skillOptions,
+                loopConfig = loopConfig,
                 scenarioId = activeScen,
                 mode = reqMode,
                 accountData = probeData,
@@ -2143,6 +2197,7 @@ class LocalHttpServer(
                         }
                     }
                     "/api/session" -> jsonResponseWithNulls(200, engine.sessionPayload(refresh = query["fresh"] == "1"), keepAlive = keepAlive)
+                    "/api/skills/meta" -> jsonResponse(200, engine.skillMetaPayload(), keepAlive = keepAlive)
                     "/api/utilities/dailies" -> jsonResponse(200, engine.dailiesStatus(), keepAlive = keepAlive)
                     "/api/career/runner" -> jsonResponse(200, engine.runnerStatus(), keepAlive = keepAlive)
                     "/api/career/final-turn-export" -> {
@@ -2268,6 +2323,8 @@ class LocalHttpServer(
                     "/api/settings/mode" -> jsonResponse(200, engine.setModeSelection(body))
                     "/api/settings/cm" -> jsonResponse(200, engine.setCmConfig(body))
                     "/api/settings/parent" -> jsonResponse(200, engine.setParentConfig(body))
+                    "/api/settings/score" -> jsonResponse(200, engine.setScoreConfig(body))
+                    "/api/settings/loop" -> jsonResponse(200, engine.setLoopConfig(body))
                     "/api/career/runner/burn_clocks" -> jsonResponse(200, engine.setBurnClocks(body))
                     "/api/utilities/veterans/transfer" -> {
                         val hasUql = listOf("uql", "query").any { (body[it]?.toString() ?: "").isNotBlank() }

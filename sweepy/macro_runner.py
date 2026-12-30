@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from sweepy.brain_client import BrainAPIError, BrainClient
-from sweepy.catalog import item_count
+from sweepy.catalog import calc_succession_rank_point, item_count
 from sweepy.config import (
     DEFAULT_MODEL_MODE,
     DEFAULT_PARENT_CONFIG,
@@ -3333,6 +3333,13 @@ class MacroCareerRunner:
             scid = int(row.get("support_card_id") or 0)
             if vid > 0 and scid > 0:
                 by_key[(vid, scid)] = row
+        friend_state_by_vid: dict[int, int] = {}
+        for info in summaries:
+            if not isinstance(info, dict):
+                continue
+            vid = int(info.get("viewer_id") or 0)
+            if vid > 0:
+                friend_state_by_vid[vid] = int(info.get("friend_state") or 0)
         out: list[dict[str, Any]] = []
         vids: list[int] = []
         seen: set[tuple[int, int]] = set()
@@ -3365,7 +3372,7 @@ class MacroCareerRunner:
                 "support_card_id": scid,
                 "limit_break_count": int(card_row.get("limit_break_count") or 0),
                 "exp": int(card_row.get("exp") or 0),
-                "friend_state": 0,
+                "friend_state": friend_state_by_vid.get(vid, 0),
             })
         return out, vids
 
@@ -3408,7 +3415,7 @@ class MacroCareerRunner:
         reload_fn = getattr(self.client, "pre_single_mode_reload_friends", None)
         if callable(reload_fn):
             exclude: list[int] = list(dict.fromkeys(seen_vids))
-            for _ in range(3):
+            for _ in range(5):
                 self._check_stop()
                 self._sleep_endpoint_pacing("pre_single_mode/index", allow_distraction=False)
                 self._before_game_call()
@@ -3423,32 +3430,85 @@ class MacroCareerRunner:
                     if vid not in exclude:
                         exclude.append(vid)
 
-        if want_vid > 0:
-            return (want_vid, want_scid)
         return (0, 0)
 
     @staticmethod
-    def _compute_succession_rank_point(acct: dict[str, Any], p1: int, p2: int) -> int:
+    def _live_tp_info(tp_info: dict[str, Any], server_now: float) -> dict[str, int]:
+        cur = int(tp_info.get("current_tp") or 0)
+        mx = int(tp_info.get("max_tp") or 100)
+        rec = int(tp_info.get("max_recovery_time") or 0)
+        if cur < mx and rec > 0 and server_now > 0.0:
+            rem = rec - int(server_now)
+            if rem <= 0:
+                cur = mx
+            else:
+                missing = (rem + 599) // 600
+                if missing > mx:
+                    missing = mx
+                calc = mx - missing
+                if calc > cur:
+                    cur = calc
+        return {
+            "current_tp": cur,
+            "max_tp": mx,
+            "max_recovery_time": rec,
+        }
+
+    @staticmethod
+    def _compute_succession_rank_point(
+        card_id: int,
+        acct: dict[str, Any],
+        p1: int,
+        p2: int,
+        pre_data: dict[str, Any] | None = None,
+        rental_vid: int = 0,
+        rental_tid: int = 0,
+    ) -> int:
+        own_by_tid: dict[int, dict[str, Any]] = {}
         vets = acct.get("trained_chara_array") or acct.get("trained_chara") or []
-        by_tid: dict[int, dict[str, Any]] = {}
         if isinstance(vets, list):
             for row in vets:
                 if isinstance(row, dict) and int(row.get("trained_chara_id") or 0) > 0:
-                    by_tid[int(row["trained_chara_id"])] = row
-        total = 0
-        for pid in (p1, p2):
-            row = by_tid.get(int(pid))
-            if not row:
-                continue
-            rank = int(row.get("rank") or 0)
-            if rank == 13:
-                total += 62
-            else:
-                total += int(row.get("rank_point") or 0)
-        if total > 0:
-            return total
-        items = acct.get("item_list") or acct.get("user_item_array") or []
-        return item_count(items, 75)
+                    own_by_tid[int(row["trained_chara_id"])] = row
+
+        rental_by_key: dict[tuple[int, int], dict[str, Any]] = {}
+        rental_by_tid: dict[int, dict[str, Any]] = {}
+        if isinstance(pre_data, dict):
+            for section_key in ("succession_trained_chara_data", "event_succession_trained_chara_data"):
+                section = pre_data.get(section_key)
+                if not isinstance(section, dict):
+                    continue
+                for list_key in ("trained_chara_array", "trained_chara"):
+                    rows = section.get(list_key)
+                    if not isinstance(rows, list):
+                        continue
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            continue
+                        tid = int(row.get("trained_chara_id") or 0)
+                        vid = int(row.get("viewer_id") or 0)
+                        if tid <= 0:
+                            continue
+                        if vid > 0:
+                            rental_by_key[(vid, tid)] = row
+                        rental_by_tid.setdefault(tid, row)
+
+        def _resolve(pid: int) -> dict[str, Any] | None:
+            if pid <= 0:
+                return None
+            if pid in own_by_tid:
+                return own_by_tid[pid]
+            if rental_vid > 0 and (rental_vid, pid) in rental_by_key:
+                return rental_by_key[(rental_vid, pid)]
+            return rental_by_tid.get(pid)
+
+        p1_row = _resolve(int(p1))
+        p2_row = _resolve(int(p2))
+        if p1_row is None and rental_tid > 0 and int(p1) == 0:
+            p1_row = _resolve(int(rental_tid))
+        elif p2_row is None and rental_tid > 0 and int(p2) == 0:
+            p2_row = _resolve(int(rental_tid))
+        return calc_succession_rank_point(int(card_id), p1_row, p2_row)
 
     def _start_next_loop_career(self) -> tuple[dict[str, Any] | None, str | None]:
         next_run = self._loop_run_index + 1
@@ -3519,7 +3579,7 @@ class MacroCareerRunner:
                     self._api_calls += 1
                 pre_data = _unwrap_envelope(pre_res) if isinstance(pre_res, dict) else {}
 
-            tp_info = (
+            tp_info_raw = (
                 dict(pre_data["tp_info"])
                 if isinstance(pre_data.get("tp_info"), dict)
                 else (
@@ -3531,6 +3591,9 @@ class MacroCareerRunner:
                     )
                 )
             )
+            srv_now_fn = getattr(self.client, "server_time_now", None)
+            now_srv_tp = float(srv_now_fn()) if callable(srv_now_fn) else time.time()
+            tp_info = self._live_tp_info(tp_info_raw, now_srv_tp)
             use_tp = 30
             current_tp = int(tp_info.get("current_tp") or 0)
             with self._lock:
@@ -3618,6 +3681,8 @@ class MacroCareerRunner:
 
             rental_vid = int(blueprint.get("rental_viewer_id") or 0)
             rental_tid = int(blueprint.get("rental_trained_chara_id") or 0)
+            start_p1 = p1
+            start_p2 = p2
             raw_vets = acct.get("trained_chara_array") or acct.get("trained_chara")
             if isinstance(raw_vets, list) and raw_vets:
                 own_ids = {
@@ -3638,12 +3703,36 @@ class MacroCareerRunner:
                         return None, "Loop paused: daily friend parent borrows exhausted (5/5)"
                     if rental_vid <= 0 or rental_tid <= 0:
                         return None, "Loop paused: borrowed friend parent cannot be auto-rented"
+                    if p1 not in own_ids and p2 in own_ids:
+                        start_p1 = 0
+                        start_p2 = p2
+                    elif p2 not in own_ids and p1 in own_ids:
+                        start_p1 = p1
+                        start_p2 = 0
 
             items = acct.get("item_list") or acct.get("user_item_array") or []
             current_money = item_count(items, 59)
             if current_money <= 0 and isinstance(getattr(self.client, "item_map", None), dict):
                 current_money = int(self.client.item_map.get(59) or 0)
-            succ_rp = self._compute_succession_rank_point(acct, p1, p2)
+            succ_rp = self._compute_succession_rank_point(
+                int(blueprint["card_id"]),
+                acct,
+                p1,
+                p2,
+                pre_data=pre_data,
+                rental_vid=rental_vid,
+                rental_tid=rental_tid,
+            )
+
+            running_style = int(blueprint.get("running_style") or 0)
+            if running_style <= 0 and isinstance(pre_data.get("default_running_style_array"), list):
+                want_cid = int(blueprint["card_id"])
+                for entry in pre_data["default_running_style_array"]:
+                    if isinstance(entry, dict) and int(entry.get("card_id") or 0) == want_cid:
+                        rs_val = int(entry.get("running_style") or 0)
+                        if rs_val > 0:
+                            running_style = rs_val
+                        break
 
             start_fn = getattr(self.client, "start_career", None)
             if not callable(start_fn):
@@ -3651,13 +3740,16 @@ class MacroCareerRunner:
 
             self._sleep_endpoint_pacing(self._scenario_ep("start"), allow_distraction=False)
             self._before_game_call()
+            now_srv_start = float(srv_now_fn()) if callable(srv_now_fn) else time.time()
+            tp_info = self._live_tp_info(tp_info, now_srv_start)
+            current_tp = int(tp_info.get("current_tp") or 0)
             start_res = start_fn(
                 card_id=int(blueprint["card_id"]),
                 support_card_ids=list(blueprint["support_card_ids"]),
                 friend_viewer_id=friend_vid,
                 friend_card_id=friend_scid,
-                parent_id_1=p1,
-                parent_id_2=p2,
+                parent_id_1=start_p1,
+                parent_id_2=start_p2,
                 scenario_id=int(blueprint.get("scenario_id") or self._scenario_id or 5),
                 deck_id=int(blueprint.get("deck_id") or 1),
                 use_tp=use_tp,
@@ -3666,7 +3758,7 @@ class MacroCareerRunner:
                 succession_rank_point=succ_rp,
                 rental_viewer_id=rental_vid,
                 rental_trained_chara_id=rental_tid,
-                running_style=int(blueprint.get("running_style") or 0),
+                running_style=running_style,
             )
             with self._lock:
                 self._api_calls += 1

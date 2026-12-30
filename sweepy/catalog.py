@@ -63,6 +63,155 @@ def item_count(items: Any, item_id: int) -> int:
     return 0
 
 
+_LINEAGE_CACHE: dict[Path, tuple[dict[int, int], dict[int, frozenset[int]], frozenset[int]]] = {}
+
+
+def _load_lineage_tables(public_dir: Path | str | None = None) -> tuple[dict[int, int], dict[int, frozenset[int]], frozenset[int]]:
+    if public_dir is None:
+        resolved = Path(__file__).resolve().parent.parent / "public"
+    else:
+        resolved = Path(public_dir).resolve()
+    cached = _LINEAGE_CACHE.get(resolved)
+    if cached is not None:
+        return cached
+    raw = _load_json_dict(resolved / "data" / "lineage.json")
+    points: dict[int, int] = {}
+    raw_points = raw.get("points")
+    if isinstance(raw_points, dict):
+        for k, v in raw_points.items():
+            ki = _as_int(k, 0)
+            if ki > 0:
+                points[ki] = _as_int(v, 0)
+    groups: dict[int, frozenset[int]] = {}
+    raw_groups = raw.get("groups")
+    if isinstance(raw_groups, dict):
+        for k, v in raw_groups.items():
+            cid = _as_int(k, 0)
+            if cid > 0 and isinstance(v, list):
+                groups[cid] = frozenset(_as_int(x, 0) for x in v if _as_int(x, 0) > 0)
+    g1_ids: set[int] = set()
+    raw_g1 = raw.get("g1")
+    if isinstance(raw_g1, dict):
+        for k in raw_g1.keys():
+            gi = _as_int(k, 0)
+            if gi > 0:
+                g1_ids.add(gi)
+    elif isinstance(raw_g1, list):
+        for k in raw_g1:
+            gi = _as_int(k, 0)
+            if gi > 0:
+                g1_ids.add(gi)
+    tables = (points, groups, frozenset(g1_ids))
+    _LINEAGE_CACHE[resolved] = tables
+    return tables
+
+
+def _chara_id_from_card(card_id: Any) -> int:
+    cid = _as_int(card_id, 0)
+    if cid >= 100000:
+        return cid // 100
+    return cid
+
+
+def _extract_win_saddles(row: Any) -> list[int]:
+    if not isinstance(row, dict):
+        return []
+    raw = row.get("win_saddle_id_array")
+    if not isinstance(raw, list):
+        return []
+    out: list[int] = []
+    for item in raw:
+        val = _as_int(item, 0)
+        if val > 0:
+            out.append(val)
+    return out
+
+
+def _extract_grandparents(parent_row: Any) -> list[dict[str, Any]]:
+    if not isinstance(parent_row, dict):
+        return []
+    raw = parent_row.get("succession_chara_array")
+    if not isinstance(raw, list) or not raw:
+        raw = parent_row.get("parents")
+    if not isinstance(raw, list):
+        return []
+    by_pos: dict[int, dict[str, Any]] = {}
+    fallback: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        pos = _as_int(item.get("position_id"), 0)
+        if pos in (10, 20):
+            by_pos[pos] = item
+        elif _as_int(item.get("card_id"), 0) > 0:
+            fallback.append(item)
+    if by_pos:
+        return [by_pos[pos] for pos in (10, 20) if pos in by_pos]
+    return fallback[:2]
+
+
+def calc_succession_rank_point(
+    card_id: int,
+    parent_1: dict[str, Any] | None,
+    parent_2: dict[str, Any] | None,
+    public_dir: Path | str | None = None,
+) -> int:
+    points, groups, g1_set = _load_lineage_tables(public_dir)
+    trainee_cid = _chara_id_from_card(card_id)
+
+    def _rel2(a: int, b: int) -> int:
+        if a <= 0 or b <= 0 or a == b:
+            return 0
+        ga = groups.get(a)
+        gb = groups.get(b)
+        if not ga or not gb:
+            return 0
+        return sum(points.get(r, 0) for r in ga if r in gb)
+
+    def _rel3(a: int, b: int, c: int) -> int:
+        if a <= 0 or b <= 0 or c <= 0 or a == b or a == c or b == c:
+            return 0
+        ga = groups.get(a)
+        gb = groups.get(b)
+        gc = groups.get(c)
+        if not ga or not gb or not gc:
+            return 0
+        return sum(points.get(r, 0) for r in ga if r in gb and r in gc)
+
+    def _saddle_pts(wins_a: list[int], wins_b: list[int]) -> int:
+        if not wins_a or not wins_b or not g1_set:
+            return 0
+        b_set = set(wins_b)
+        return sum(3 for w in wins_a if w in b_set and w in g1_set)
+
+    total = 0
+    p1_cid = 0
+    p1_wins: list[int] = []
+    if isinstance(parent_1, dict):
+        p1_cid = _chara_id_from_card(parent_1.get("card_id"))
+        p1_wins = _extract_win_saddles(parent_1)
+        total += _rel2(trainee_cid, p1_cid)
+        for gp in _extract_grandparents(parent_1):
+            total += _rel3(trainee_cid, p1_cid, _chara_id_from_card(gp.get("card_id")))
+            total += _saddle_pts(p1_wins, _extract_win_saddles(gp))
+
+    p2_cid = 0
+    p2_wins: list[int] = []
+    if isinstance(parent_2, dict):
+        p2_cid = _chara_id_from_card(parent_2.get("card_id"))
+        p2_wins = _extract_win_saddles(parent_2)
+        total += _rel2(trainee_cid, p2_cid)
+        for gp in _extract_grandparents(parent_2):
+            total += _rel3(trainee_cid, p2_cid, _chara_id_from_card(gp.get("card_id")))
+            total += _saddle_pts(p2_wins, _extract_win_saddles(gp))
+
+    if isinstance(parent_1, dict) and isinstance(parent_2, dict):
+        total += _rel2(p1_cid, p2_cid)
+        total += _saddle_pts(p1_wins, p2_wins)
+
+    return total
+
+
 class Catalog:
     def __init__(self, public_dir: Path | str | None = None) -> None:
         if public_dir is None:
@@ -230,6 +379,14 @@ class Catalog:
     def chara_name(self, card_id: int | str) -> str:
         cid = str(card_id or "")
         return self.chara_names.get(cid, f"Unknown ({cid})")
+
+    def calc_succession_rank_point(
+        self,
+        card_id: int,
+        parent_1: dict[str, Any] | None,
+        parent_2: dict[str, Any] | None,
+    ) -> int:
+        return calc_succession_rank_point(card_id, parent_1, parent_2, public_dir=self.public_dir)
 
     def format_account_status(
         self,

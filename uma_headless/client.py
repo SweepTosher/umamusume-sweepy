@@ -2021,10 +2021,6 @@ class UmaClient:
             "use_tp": int(use_tp),
             "current_succession_rank_point": int(succession_rank_point),
         }
-        if scenario_id == 5:
-            start_payload["button_info"] = make_race_out_button_info(
-                self.viewer_id, scenario_id, dna=self.timing
-            )
         return self.call(self.scenario_endpoint("start"), start_payload)
 
     def load_career(self, scenario_id: int | None = None) -> dict[str, Any]:

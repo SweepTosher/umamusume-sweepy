@@ -152,8 +152,14 @@ class SweepyForegroundService : Service() {
         val spd = JsonCodec.asInt(stats?.get("speed"), 0)
         val wit = JsonCodec.asInt(stats?.get("wit"), 0)
 
+        val loopOn = JsonCodec.asBool(snap["loop_enabled"], false)
+        val loopRun = JsonCodec.asInt(snap["loop_run_index"], 1)
+        val loopPhase = (snap["loop_phase"] as? String).orEmpty()
         val title = when {
             daily != null -> "Dailies"
+            loopOn && loopPhase == "resting" -> "Auto-loop · Resting"
+            loopOn && loopPhase == "waiting_tp" -> "Auto-loop · Waiting TP"
+            loopOn && turn > 0 -> "Run $loopRun · Turn $turn/78"
             turn > 0 -> "Turn $turn/78"
             else -> "Career running"
         }

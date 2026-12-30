@@ -88,6 +88,10 @@ class Catalog(assets: AssetSource) {
     private val parentBannerRaceIds: List<Int>
     private val parentValidTurnPrograms: Map<Int, Set<Int>>
     val skillShop: SkillShop?
+    val skillEvoTable: Map<String, Any?>?
+    private val lineagePoints: Map<Int, Int>
+    private val lineageGroups: Map<Int, Set<Int>>
+    private val lineageG1: Set<Int>
 
     init {
         val namesRaw = assets.readText("data/chara_names.json")?.let {
@@ -133,7 +137,144 @@ class Catalog(assets: AssetSource) {
         skillShop = assets.readText("skill_catalog.json")?.let { txt ->
             runCatching { SkillShop(JsonCodec.decodeMap(txt)) }.getOrNull()
         }
+        skillEvoTable = assets.readText("skill_evo.json")?.let { txt ->
+            runCatching { JsonCodec.decodeMap(txt) }.getOrNull()
+        }
+        val lineageRaw = assets.readText("data/lineage.json")?.let { txt ->
+            runCatching { JsonCodec.decodeMap(txt) }.getOrNull()
+        } ?: emptyMap()
+        val pts = HashMap<Int, Int>()
+        JsonCodec.asMap(lineageRaw["points"])?.forEach { (k, v) ->
+            val ki = k.toIntOrNull() ?: 0
+            if (ki > 0) pts[ki] = JsonCodec.asInt(v, 0)
+        }
+        lineagePoints = pts
+        val grps = HashMap<Int, Set<Int>>()
+        JsonCodec.asMap(lineageRaw["groups"])?.forEach { (k, v) ->
+            val cid = k.toIntOrNull() ?: 0
+            val list = JsonCodec.asList(v)
+            if (cid > 0 && list != null) {
+                grps[cid] = list.mapNotNull { JsonCodec.asLongOrNull(it)?.toInt()?.takeIf { id -> id > 0 } }.toHashSet()
+            }
+        }
+        lineageGroups = grps
+        val g1Set = HashSet<Int>()
+        val g1Raw = lineageRaw["g1"]
+        when (g1Raw) {
+            is Map<*, *> -> g1Raw.keys.forEach { k ->
+                val gi = k?.toString()?.toIntOrNull() ?: 0
+                if (gi > 0) g1Set.add(gi)
+            }
+            is List<*> -> g1Raw.forEach { item ->
+                val gi = JsonCodec.asInt(item, 0)
+                if (gi > 0) g1Set.add(gi)
+            }
+        }
+        lineageG1 = g1Set
     }
+
+    fun calcSuccessionRankPoint(
+        cardId: Int,
+        parent1: Map<String, Any?>?,
+        parent2: Map<String, Any?>?,
+    ): Int {
+        fun charaIdOf(raw: Any?): Int {
+            val v = JsonCodec.asInt(raw, 0)
+            return if (v >= 100000) v / 100 else v
+        }
+
+        fun winSaddles(row: Map<String, Any?>?): List<Int> {
+            val raw = JsonCodec.asList(row?.get("win_saddle_id_array")) ?: return emptyList()
+            return raw.mapNotNull { JsonCodec.asLongOrNull(it)?.toInt()?.takeIf { id -> id > 0 } }
+        }
+
+        fun grandparents(row: Map<String, Any?>?): List<Map<String, Any?>> {
+            val raw = JsonCodec.asList(row?.get("succession_chara_array"))?.takeIf { it.isNotEmpty() }
+                ?: JsonCodec.asList(row?.get("parents"))
+                ?: return emptyList()
+            val byPos = LinkedHashMap<Int, Map<String, Any?>>()
+            val fallback = mutableListOf<Map<String, Any?>>()
+            for (item in raw) {
+                val m = JsonCodec.asMap(item) ?: continue
+                val pos = JsonCodec.asInt(m["position_id"], 0)
+                if (pos == 10 || pos == 20) {
+                    byPos[pos] = m
+                } else if (JsonCodec.asInt(m["card_id"], 0) > 0) {
+                    fallback.add(m)
+                }
+            }
+            if (byPos.isNotEmpty()) {
+                return listOfNotNull(byPos[10], byPos[20])
+            }
+            return fallback.take(2)
+        }
+
+        fun rel2(a: Int, b: Int): Int {
+            if (a <= 0 || b <= 0 || a == b) return 0
+            val ga = lineageGroups[a] ?: return 0
+            val gb = lineageGroups[b] ?: return 0
+            var sum = 0
+            for (r in ga) {
+                if (r in gb) sum += lineagePoints[r] ?: 0
+            }
+            return sum
+        }
+
+        fun rel3(a: Int, b: Int, c: Int): Int {
+            if (a <= 0 || b <= 0 || c <= 0 || a == b || a == c || b == c) return 0
+            val ga = lineageGroups[a] ?: return 0
+            val gb = lineageGroups[b] ?: return 0
+            val gc = lineageGroups[c] ?: return 0
+            var sum = 0
+            for (r in ga) {
+                if (r in gb && r in gc) sum += lineagePoints[r] ?: 0
+            }
+            return sum
+        }
+
+        fun saddlePts(winsA: List<Int>, winsB: List<Int>): Int {
+            if (winsA.isEmpty() || winsB.isEmpty() || lineageG1.isEmpty()) return 0
+            val bSet = winsB.toHashSet()
+            var sum = 0
+            for (w in winsA) {
+                if (w in bSet && w in lineageG1) sum += 3
+            }
+            return sum
+        }
+
+        val traineeCid = charaIdOf(cardId)
+        var total = 0
+        var p1Cid = 0
+        var p1Wins: List<Int> = emptyList()
+        if (parent1 != null) {
+            p1Cid = charaIdOf(parent1["card_id"])
+            p1Wins = winSaddles(parent1)
+            total += rel2(traineeCid, p1Cid)
+            for (gp in grandparents(parent1)) {
+                total += rel3(traineeCid, p1Cid, charaIdOf(gp["card_id"]))
+                total += saddlePts(p1Wins, winSaddles(gp))
+            }
+        }
+        var p2Cid = 0
+        var p2Wins: List<Int> = emptyList()
+        if (parent2 != null) {
+            p2Cid = charaIdOf(parent2["card_id"])
+            p2Wins = winSaddles(parent2)
+            total += rel2(traineeCid, p2Cid)
+            for (gp in grandparents(parent2)) {
+                total += rel3(traineeCid, p2Cid, charaIdOf(gp["card_id"]))
+                total += saddlePts(p2Wins, winSaddles(gp))
+            }
+        }
+        if (parent1 != null && parent2 != null) {
+            total += rel2(p1Cid, p2Cid)
+            total += saddlePts(p1Wins, p2Wins)
+        }
+        return total
+    }
+
+    fun resolveTerminalEvolutions(chara: Map<String, Any?>?): List<Int> =
+        SkillShop.resolveTerminalEvolutions(chara, skillEvoTable)
 
     fun validParentTurnPrograms(): Map<Int, Set<Int>> =
         parentValidTurnPrograms.entries.associate { it.key to it.value.toSet() }

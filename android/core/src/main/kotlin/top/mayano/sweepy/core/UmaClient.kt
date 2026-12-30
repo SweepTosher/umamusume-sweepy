@@ -896,6 +896,122 @@ class UmaClient(
         }
     }
 
+    fun preSingleMode(): LinkedHashMap<String, Any?> = call("pre_single_mode/index", emptyMap())
+
+    fun preSingleModeReloadFriends(excludeViewerIds: List<Long> = emptyList()): LinkedHashMap<String, Any?> =
+        call(
+            "pre_single_mode/friend_support_card_reload",
+            mapOf("exclude_viewer_id_array" to excludeViewerIds),
+        )
+
+    fun startCareer(
+        cardId: Int,
+        supportCardIds: List<Int>,
+        friendViewerId: Long,
+        friendCardId: Int,
+        parentId1: Long,
+        parentId2: Long,
+        scenarioId: Int = 3,
+        deckId: Int = 1,
+        useTp: Int = 30,
+        tpInfoOverride: Map<String, Any?>? = null,
+        currentMoney: Int = 0,
+        successionRankPoint: Int = 0,
+        rentalViewerId: Long = 0L,
+        rentalTrainedCharaId: Long = 0L,
+        difficultyId: Int = 0,
+        difficulty: Int = 0,
+        isBoost: Int = 0,
+        boostStoryEventId: Int = 0,
+        runningStyle: Int? = null,
+    ): LinkedHashMap<String, Any?> {
+        setScenario(scenarioId)
+        val resolvedTp: LinkedHashMap<String, Any?> = when {
+            tpInfoOverride != null -> LinkedHashMap(tpInfoOverride)
+            tpInfo.isNotEmpty() -> LinkedHashMap(tpInfo)
+            else -> linkedMapOf("current_tp" to 100, "max_tp" to 100, "max_recovery_time" to 0)
+        }
+        val startChara = linkedMapOf<String, Any?>(
+            "card_id" to cardId,
+            "support_card_ids" to supportCardIds.toList(),
+            "friend_support_card_info" to linkedMapOf(
+                "viewer_id" to friendViewerId,
+                "support_card_id" to friendCardId,
+            ),
+            "succession_trained_chara_id_1" to parentId1,
+            "succession_trained_chara_id_2" to parentId2,
+            "rental_succession_trained_chara" to linkedMapOf(
+                "viewer_id" to rentalViewerId,
+                "trained_chara_id" to rentalTrainedCharaId,
+                "is_circle_member" to false,
+                "is_event_rental" to false,
+            ),
+            "scenario_id" to scenarioId,
+            "selected_difficulty_info" to linkedMapOf(
+                "difficulty_id" to difficultyId,
+                "difficulty" to difficulty,
+                "is_boost" to isBoost,
+            ),
+            "select_deck_id" to deckId,
+            "boost_story_event_id" to boostStoryEventId,
+            "boost_factor_research_event_id" to 0,
+            "is_play_training_challenge" to false,
+            "training_challenge_mode" to 0,
+            "running_style" to (runningStyle ?: 0),
+        )
+        val startPayload = linkedMapOf<String, Any?>(
+            "start_chara" to startChara,
+            "tp_info" to resolvedTp,
+            "current_money" to currentMoney,
+            "use_tp" to useTp,
+            "current_succession_rank_point" to successionRankPoint,
+        )
+        return call(scenarioEndpoint("start"), startPayload)
+    }
+
+    fun recoverTp(count: Int = 1, clientOwnNum: Int? = null): LinkedHashMap<String, Any?> {
+        val ownNum = clientOwnNum ?: (JsonCodec.asInt(coinInfo["fcoin"], 0) + JsonCodec.asInt(coinInfo["coin"], 0))
+        val res = call(
+            "user/recovery_trainer_point",
+            mapOf("count" to count, "client_own_num" to ownNum),
+            retry208 = 0,
+            retry205 = 0,
+            transportRetries = 0,
+            ticketRefreshBudget = 0,
+            appVersionRetryBudget = 0,
+            resourceVersionRetryBudget = 0,
+            transientRcBudget = 0,
+        )
+        JsonCodec.asMap(res["data"])?.let { refreshCachedAccountState(it) }
+        return res
+    }
+
+    fun useTpBottles(count: Int = 1, clientOwnNum: Int? = null): LinkedHashMap<String, Any?> {
+        require(count > 0) { "count must be positive" }
+        val ownNum = clientOwnNum ?: synchronized(itemMap) { itemMap[TOUGHNESS_30_ITEM_ID] ?: 0 }
+        require(ownNum >= count) { "Insufficient Toughness 30 bottles ($ownNum/$count)" }
+        val res = call(
+            "item/use_recovery_item",
+            mapOf(
+                "item_id" to TOUGHNESS_30_ITEM_ID,
+                "client_own_num" to ownNum,
+                "item_num" to count,
+            ),
+            retry208 = 0,
+            retry205 = 0,
+            transportRetries = 0,
+            ticketRefreshBudget = 0,
+            appVersionRetryBudget = 0,
+            resourceVersionRetryBudget = 0,
+            transientRcBudget = 0,
+        )
+        JsonCodec.asMap(res["data"])?.let { refreshCachedAccountState(it) }
+        synchronized(itemMap) {
+            itemMap[TOUGHNESS_30_ITEM_ID] = maxOf(0, ownNum - count)
+        }
+        return res
+    }
+
     fun loadCareer(scenarioId: Int? = null): LinkedHashMap<String, Any?> {
         if (scenarioId != null) setScenario(scenarioId)
         else if (currentScenarioId == null) setScenario(3)
@@ -996,6 +1112,7 @@ class UmaClient(
         const val DEFAULT_UNITY_VER = "2022.3.62f2"
         const val PRE_DOWNLOAD_RESOURCE_VERSION_ENDPOINT = "tool/get_pre_download_resource_version"
         const val MAX_RETRY_AFTER_SECONDS = 3600.0
+        const val TOUGHNESS_30_ITEM_ID = 32
 
         private val RFC_850_DATE_TIME: DateTimeFormatter = DateTimeFormatterBuilder()
             .parseCaseInsensitive()

@@ -5,10 +5,13 @@ import json
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import threading
+import time
 import webbrowser
-from typing import Sequence
+from typing import Any, Sequence
+from urllib.request import ProxyHandler, build_opener
 
 import sweepy.config as sweepy_config
 from sweepy.brain_client import BrainClient, verify_contract
@@ -219,7 +222,122 @@ def _run_headless_once_cli(config: RuntimeConfig, args: argparse.Namespace | Non
         provider.close()
 
 
+def _open_restart_log(runtime_dir: Path) -> tuple[Path, Any]:
+    log_path = runtime_dir / "sweepy_restart.log"
+    try:
+        if log_path.is_file() and log_path.stat().st_size > 1024 * 1024:
+            log_path.unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"sweepy: restart log rotation skipped: {exc}", file=sys.stderr)
+    try:
+        return log_path, open(log_path, "ab")
+    except OSError:
+        return log_path, None
+
+
+def _handoff_restart(plan: dict[str, Any]) -> int:
+    mode = str(plan.get("mode") or ("exec" if os.name != "nt" else "popen"))
+    cmd = [str(part) for part in (plan.get("cmd") or [])]
+    repo_root = Path(str(plan.get("repo_root") or Path(__file__).resolve().parent.parent)).resolve()
+    runtime_dir = Path(str(plan.get("runtime_dir") or ".")).resolve()
+    port = int(plan.get("port") or 1616)
+    old_boot_id = str(plan.get("old_boot_id") or "")
+
+    env = dict(os.environ)
+    env["SWEEPY_RESTARTED"] = "1"
+    env["SWEEPY_RESTART_PARENT_PID"] = str(os.getpid())
+    if env.get("PYTHONSAFEPATH"):
+        existing_pp = env.get("PYTHONPATH", "")
+        root_str = str(repo_root)
+        parts = [p for p in existing_pp.split(os.pathsep) if p]
+        if root_str not in parts:
+            parts.insert(0, root_str)
+        env["PYTHONPATH"] = os.pathsep.join(parts)
+
+    sys.stdout.flush()
+    sys.stderr.flush()
+
+    if mode == "helper":
+        helper_path = str(plan.get("helper_path") or "")
+        handoff_path = str(plan.get("handoff_path") or "")
+        helper_cmd = [os.path.abspath(sys.executable), helper_path, handoff_path]
+        _log_path, log_fh = _open_restart_log(runtime_dir)
+        kwargs: dict[str, Any] = {
+            "cwd": str(runtime_dir),
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": log_fh if log_fh is not None else subprocess.DEVNULL,
+            "stderr": subprocess.STDOUT,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+        else:
+            kwargs["start_new_session"] = True
+        try:
+            subprocess.Popen(helper_cmd, **kwargs)
+        finally:
+            if log_fh is not None:
+                log_fh.close()
+        return 0
+
+    if os.name != "nt":
+        os.chdir(str(repo_root))
+        os.execve(cmd[0], cmd, env)
+
+    log_path, log_fh = _open_restart_log(runtime_dir)
+    flags = (
+        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    )
+    try:
+        child = subprocess.Popen(
+            cmd,
+            cwd=str(repo_root),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh if log_fh is not None else subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
+            close_fds=True,
+            creationflags=flags,
+        )
+    finally:
+        if log_fh is not None:
+            log_fh.close()
+
+    health_opener = build_opener(ProxyHandler({}))
+    deadline = time.monotonic() + 5.0
+    health_url = f"http://127.0.0.1:{port}/api/health"
+    while time.monotonic() < deadline:
+        rc = child.poll()
+        if rc is not None:
+            print(f"Sweepy restart child exited early ({rc}); see {log_path}", file=sys.stderr, flush=True)
+            return rc if rc != 0 else 1
+        try:
+            with health_opener.open(health_url, timeout=0.5) as resp:
+                data = json.loads(resp.read(4096).decode("utf-8"))
+                if isinstance(data, dict) and data.get("boot_id") and data.get("boot_id") != old_boot_id:
+                    print(f"Sweepy restarted on http://127.0.0.1:{port} (pid {child.pid})", flush=True)
+                    return 0
+        except Exception:
+            data = None
+        time.sleep(0.15)
+    print(
+        f"Sweepy restarting in background on http://127.0.0.1:{port} (pid {child.pid}, log: {log_path})",
+        flush=True,
+    )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    restarted_env = os.environ.pop("SWEEPY_RESTARTED", "")
+    parent_pid_env = os.environ.pop("SWEEPY_RESTART_PARENT_PID", "")
+    restarted = restarted_env.strip().lower() in ("1", "true", "yes")
+    expected_parent_pid = int(parent_pid_env.strip()) if parent_pid_env.strip().isdigit() else None
+
     args = build_arg_parser().parse_args(argv)
     config = RuntimeConfig(Path(args.runtime_dir) if args.runtime_dir else None)
     if args.api_url:
@@ -229,16 +347,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.headless_once:
         return _run_headless_once_cli(config, args)
 
-    server = SweepyWebServer("127.0.0.1", int(args.port), config=config)
+    server = SweepyWebServer(
+        "127.0.0.1",
+        int(args.port),
+        config=config,
+        restarted=restarted,
+        expected_parent_pid=expected_parent_pid,
+        auto_update_check=True,
+        runtime_dir_arg=args.runtime_dir,
+        api_url_arg=args.api_url,
+    )
     url = server.url
     print(f"Sweepy running on {url}", flush=True)
 
-    if not args.no_browser:
+    if not args.no_browser and not restarted:
         threading.Timer(0.25, lambda: webbrowser.open(url)).start()
 
     stop_once = threading.Event()
+    sig_stopped = threading.Event()
 
     def _handle_sig(_signum: int, _frame: object) -> None:
+        sig_stopped.set()
         if not stop_once.is_set():
             stop_once.set()
             threading.Thread(target=server.stop_serving, daemon=True).start()
@@ -251,6 +380,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         stop_once.set()
         server.close()
+
+    plan = server.pending_restart
+    if plan is not None and not sig_stopped.is_set():
+        return _handoff_restart(plan)
     return 0
 
 

@@ -22,6 +22,27 @@
         </div>
     </div>
 
+    <div id="update-restart-overlay" class="update-restart-overlay" role="dialog" aria-modal="true" aria-labelledby="update-restart-title" aria-describedby="update-restart-status" tabindex="-1" hidden>
+        <div class="update-restart-plate">
+            <div class="update-restart-brand">
+                <span class="brand-word">SWEEPY</span>
+                <span class="brand-jp brand-mark">改三</span>
+                <span id="update-restart-delta" class="update-delta"></span>
+            </div>
+            <h2 id="update-restart-title" class="update-restart-title">Updating Sweepy</h2>
+            <ol class="update-restart-steps">
+                <li id="update-step-download" data-step="download">Downloading update</li>
+                <li id="update-step-deps" data-step="deps">Installing packages</li>
+                <li id="update-step-restart" data-step="restart">Restarting Sweepy</li>
+            </ol>
+            <p id="update-restart-status" class="update-restart-status is-live" role="status" aria-live="polite">Waiting for Sweepy to restart</p>
+            <div id="update-restart-actions" class="update-restart-actions" hidden>
+                <p id="update-restart-hint" class="update-restart-hint" hidden></p>
+                <button id="update-reload-btn" class="btn-amber btn-sm" type="button" hidden>Reload page</button>
+            </div>
+        </div>
+    </div>
+
     <div id="app" class="shell">
         <header class="topbar">
             <div class="brand">
@@ -35,6 +56,7 @@
 
             <div class="topbar-right">
                 <button id="topbar-trainer" class="text-btn topbar-trainer" type="button" title="Copy Viewer ID" hidden></button>
+                <button id="update-badge" class="update-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="update-popover" aria-label="Update available" data-update-status="ready" hidden><svg class="update-ico" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path class="update-ico-up" d="M6 9.5V2.6M2.75 5.4L6 2.15l3.25 3.25" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="butt" stroke-linejoin="miter"/><path class="update-ico-busy" d="M6 1.5V7.4M3.25 4.9L6 7.65L8.75 4.9M2 10H10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="butt" stroke-linejoin="miter" hidden style="display:none"/><path class="update-ico-err" d="M5 1.5h2v5.5H5ZM5 8.6h2v1.9H5Z" fill="currentColor" stroke="none" hidden style="display:none"/></svg><span class="update-badge-short"></span><span class="update-badge-full"></span></button>
                 <button id="key-status-badge" class="status-mark is-idle status-trigger" type="button" aria-expanded="false" aria-controls="keybar-editor" title="API key">No key</button>
                 <button id="logout-btn" class="text-btn topbar-btn logout-btn" type="button">Log out</button>
             </div>
@@ -61,6 +83,37 @@
             <div class="key-popover-actions">
                 <a id="key-link" class="key-link" href="https://mayano.top/sweepy" target="_blank" rel="noreferrer">Get key</a>
                 <button id="key-close-btn" class="key-close-btn" type="button" aria-label="Close API key panel"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 1.5L8.5 8.5M8.5 1.5L1.5 8.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/></svg></button>
+            </div>
+        </div>
+
+        <div id="update-popover" class="key-popover update-popover" role="dialog" aria-modal="false" aria-labelledby="update-popover-title" tabindex="-1" hidden>
+            <div class="update-popover-head">
+                <div class="update-popover-title">
+                    <span id="update-popover-title" class="eyebrow">Update available</span>
+                    <span id="update-delta" class="update-delta"></span>
+                </div>
+                <button id="update-close-btn" class="text-btn update-close-btn" type="button" aria-label="Close"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 1.5L8.5 8.5M8.5 1.5L1.5 8.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/></svg></button>
+            </div>
+            <div id="update-notes-wrap" class="update-notes-wrap" hidden>
+                <div id="update-notes" class="update-notes" aria-label="Release notes"></div>
+            </div>
+            <div id="update-progress-wrap" class="update-progress-wrap" hidden>
+                <div class="update-progress-head">
+                    <span id="update-stage-label"></span>
+                    <span id="update-progress-pct"></span>
+                </div>
+                <div class="bar update-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                    <div id="update-progress-fill" class="bar-fill"></div>
+                </div>
+            </div>
+            <p id="update-lock-note" class="update-lock-note" role="status" hidden>Stop active run to update</p>
+            <p id="update-export-note" class="update-export-note" role="status" hidden>Final turn export is ready. Save it before restarting if needed.</p>
+            <div id="update-error-banner" class="banner error update-error-banner" role="alert" hidden></div>
+            <div class="update-popover-actions">
+                <button id="update-primary-btn" class="btn-crimson btn-sm" type="button">Update &amp; Restart</button>
+                <button id="update-cancel-btn" class="btn-ghost btn-sm" type="button" hidden>Cancel</button>
+                <a id="update-changelog-link" class="text-btn" target="_blank" rel="noopener noreferrer" hidden>Changelog</a>
+                <button id="update-dismiss-btn" class="text-btn" type="button">Dismiss</button>
             </div>
         </div>
 
@@ -282,27 +335,68 @@
                                 </section>
 
                                 <div id="controls-panel" class="atelier-band run-modifiers">
-                                    <div class="action-toggles">
-                                        <button id="tempt-fate-btn" class="toggle-line" type="button" role="switch" aria-checked="false" title="Career turbo mode: skips career pacing waits down to a 140ms floor (risky)">
-                                            <span class="toggle-dot" aria-hidden="true"></span>
-                                            <span class="toggle-copy"><span class="toggle-label">Tempt fate</span><span class="toggle-hint">Career turbo · 140ms floor (risky)</span></span>
-                                            <span class="toggle-state" aria-hidden="true">Off</span>
-                                        </button>
+                                    <div class="modifier-row modifier-row-pacing">
+                                        <div class="action-toggles">
+                                            <button id="tempt-fate-btn" class="toggle-line" type="button" role="switch" aria-checked="false" title="Career turbo mode: skips career pacing waits down to a 140ms floor (risky)">
+                                                <span class="toggle-dot" aria-hidden="true"></span>
+                                                <span class="toggle-copy"><span class="toggle-label">Tempt fate</span><span class="toggle-hint">Career turbo · 140ms floor (risky)</span></span>
+                                                <span class="toggle-state" aria-hidden="true">Off</span>
+                                            </button>
+                                        </div>
+                                        <div class="delay-ctrl">
+                                            <span class="field-lbl">Delay</span>
+                                            <input id="turn-delay-min" class="line-input num-input" type="number" min="0" max="60" step="0.1" inputmode="decimal" value="1.6" aria-label="Minimum delay in seconds">
+                                            <span class="delay-sep" aria-hidden="true">-</span>
+                                            <input id="turn-delay-max" class="line-input num-input" type="number" min="0" max="60" step="0.1" inputmode="decimal" value="3.7" aria-label="Maximum delay in seconds">
+                                            <span class="delay-unit" aria-hidden="true">s</span>
+                                        </div>
+                                        <span id="delay-feedback" class="delay-feedback" role="alert" aria-live="polite" hidden></span>
                                     </div>
-                                    <div class="delay-ctrl">
-                                        <span class="field-lbl">Delay</span>
-                                        <input id="turn-delay-min" class="line-input num-input" type="number" min="0" max="60" step="0.1" inputmode="decimal" value="1.6" aria-label="Minimum delay in seconds">
-                                        <span class="delay-sep" aria-hidden="true">-</span>
-                                        <input id="turn-delay-max" class="line-input num-input" type="number" min="0" max="60" step="0.1" inputmode="decimal" value="3.7" aria-label="Maximum delay in seconds">
-                                        <span class="delay-unit" aria-hidden="true">s</span>
+                                    <div id="loop-modifier-row" class="modifier-row modifier-row-loop" data-loop-on="0">
+                                        <div class="loop-head-row">
+                                            <div class="action-toggles">
+                                                <button id="loop-mode-btn" class="toggle-line loop-toggle" type="button" role="switch" aria-checked="false" title="Automatically finish each career, rest, and start the next run with the same setup">
+                                                    <span class="toggle-dot" aria-hidden="true"></span>
+                                                    <span class="toggle-copy"><span class="toggle-label">Auto-loop</span><span class="toggle-hint">Finish, rest, and start next career</span></span>
+                                                    <span class="toggle-state" aria-hidden="true">Off</span>
+                                                </button>
+                                            </div>
+                                            <span id="loop-idle-caption" class="loop-idle-caption">Finish, rest &amp; repeat</span>
+                                            <div id="loop-rest-wrap" class="delay-ctrl loop-rest-ctrl" hidden title="Minutes to rest between looped careers before starting the next run">
+                                                <span class="field-lbl">Rest</span>
+                                                <input id="loop-rest-min" class="line-input num-input" type="number" min="0" max="120" step="0.5" inputmode="decimal" value="1" aria-label="Minimum loop rest in minutes">
+                                                <span class="delay-sep" aria-hidden="true">-</span>
+                                                <input id="loop-rest-max" class="line-input num-input" type="number" min="0" max="120" step="0.5" inputmode="decimal" value="3" aria-label="Maximum loop rest in minutes">
+                                                <span class="delay-unit" aria-hidden="true">min</span>
+                                            </div>
+                                            <span id="loop-live-pill" class="loop-live-pill" hidden></span>
+                                        </div>
+                                        <div id="loop-settings-group" class="loop-settings-group" hidden>
+                                            <div class="loop-tp-ctrl" title="Action when TP is below 30 before starting the next looped run (Toughness 30 bottles only, never Chocolates)">
+                                                <div class="loop-tp-head">
+                                                    <span id="loop-tp-label" class="field-lbl">Low TP</span>
+                                                    <span id="loop-bottles-pill" class="loop-bottles-pill" hidden></span>
+                                                </div>
+                                                <div id="loop-tp-policy" class="loop-tp-group" role="radiogroup" aria-labelledby="loop-tp-label">
+                                                    <button type="button" role="radio" data-tp="stop" aria-checked="true">Stop</button>
+                                                    <button type="button" role="radio" data-tp="wait" aria-checked="false">Wait</button>
+                                                    <button type="button" role="radio" data-tp="bottles" aria-checked="false" title="Uses Toughness 30 only (never Chocolates)">Bottles</button>
+                                                    <button type="button" role="radio" data-tp="bottles_carats" aria-checked="false" title="Uses Toughness 30 first, then 10 Carats (never Chocolates)"><span class="tp-lbl-full">Bottles + Carats</span><span class="tp-lbl-short">Both</span></button>
+                                                    <button type="button" role="radio" data-tp="carats" aria-checked="false" title="Refills 30 TP using 10 Carats">Carats</button>
+                                                </div>
+                                                <p id="loop-tp-note" class="loop-tp-note" hidden></p>
+                                            </div>
+                                        </div>
+                                        <span id="loop-feedback" class="delay-feedback" role="alert" aria-live="polite" hidden></span>
                                     </div>
-                                    <span id="delay-feedback" class="delay-feedback" role="alert" aria-live="polite" hidden></span>
                                 </div>
 
                                 <section id="turn-log-panel" class="atelier-band apron-bay apron-bay-log" aria-labelledby="log-title">
                                     <div class="sec-head log-sec-head">
                                         <h2 id="log-title" class="sec-title">Turn log</h2>
                                         <div class="log-telemetry">
+                                            <span id="loop-run-meta" class="sec-meta" hidden>Run <strong id="hud-loop-run" class="folio-num">1</strong></span>
+                                            <span id="loop-run-sep" class="log-meta-sep" aria-hidden="true" hidden>·</span>
                                             <span class="sec-meta">Clocks used <strong id="hud-clocks-used">0</strong></span>
                                             <span class="log-meta-sep" aria-hidden="true">·</span>
                                             <span class="sec-meta">Elapsed <strong id="folio-elapsed-val" class="folio-num">-</strong></span>
@@ -469,28 +563,40 @@
                             <div id="parent-folio-filters" class="cm-block parent-block" role="tabpanel" aria-label="Skills" data-purchase="auto" hidden>
                                 <div class="parent-buy-bar">
                                     <div class="parent-pref">
-                                        <span id="parent-purchases-label" class="parent-pref-title">Skill purchases</span>
+                                        <span id="parent-purchases-label" class="parent-pref-title">Skill strategy</span>
                                         <div id="parent-purchases" class="parent-options" role="radiogroup" aria-labelledby="parent-purchases-label"></div>
                                     </div>
-                                    <div id="parent-extra-line" hidden title="0 buys only your whitelist; higher values let the bot spend leftover SP on up to N extra skills">
-                                        <label for="parent-extra">Extra skills<small id="parent-extra-hint">Whitelist only</small></label>
-                                        <div class="parent-stepper">
-                                            <button type="button" data-step="-1" aria-label="Decrease allowance">−</button>
-                                            <input id="parent-extra" type="number" min="0" max="99" step="1" inputmode="numeric" value="0" aria-label="Extra non-whitelist skills">
-                                            <button type="button" data-step="1" aria-label="Increase allowance">+</button>
+                                    <div class="parent-buy-tail">
+                                        <div id="skill-fallback-line" class="skill-fallback-line">
+                                            <button id="skill-fallback-btn" class="toggle-line skill-fallback-toggle" type="button" role="switch" aria-checked="true" title="Spend leftover SP at career end maximizing rating within Auto conditions">
+                                                <span class="toggle-dot" aria-hidden="true"></span>
+                                                <span class="toggle-copy"><span id="skill-fallback-label" class="toggle-label">End scoremax</span></span>
+                                                <span class="toggle-state" aria-hidden="true">On</span>
+                                            </button>
+                                            <span id="skill-scope-pill" class="skill-scope-pill">True scoremax · all Any</span>
+                                            <button id="skill-edit-filters-btn" class="text-btn btn-sm skill-edit-filters-btn" type="button" aria-expanded="false" hidden>Conditions</button>
+                                        </div>
+                                        <div id="parent-extra-line" hidden title="0 buys only your priority queue mid-career; higher values let Parent Farmer spend SP on up to N extra spark skills">
+                                            <label for="parent-extra">Extra skills<small id="parent-extra-hint">Queue only</small></label>
+                                            <div class="parent-stepper">
+                                                <button type="button" data-step="-1" aria-label="Decrease allowance">−</button>
+                                                <input id="parent-extra" type="number" min="0" max="99" step="1" inputmode="numeric" value="0" aria-label="Extra non-whitelist skills">
+                                                <button type="button" data-step="1" aria-label="Increase allowance">+</button>
+                                            </div>
                                         </div>
                                     </div>
                                 </div>
+                                <div id="skill-pipeline-bar" class="skill-pipeline-bar" aria-live="polite"></div>
                                 <div id="parent-manual-note" class="parent-manual-note" hidden>
                                     <p class="parent-manual-lead">You buy skills in game.</p>
                                     <p id="parent-manual-saved" class="parent-manual-saved" hidden></p>
                                 </div>
-                                <section id="parent-whitelist" hidden aria-label="Skill whitelist">
+                                <section id="parent-whitelist" hidden aria-label="Priority skill queue">
                                     <div class="parent-catalog">
                                         <div class="parent-list-tools">
                                             <label class="parent-find">
                                                 <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M12.5 12.5 18 18"/></svg>
-                                                <input id="parent-shop-search" type="search" autocomplete="off" spellcheck="false" enterkeyhint="done" aria-label="Search skills" placeholder="Search name, distance, or style">
+                                                <input id="parent-shop-search" type="search" autocomplete="off" spellcheck="false" enterkeyhint="done" aria-label="Search skills" placeholder="Search name, distance, style, or effect">
                                             </label>
                                             <button type="button" id="parent-search-reset" aria-label="Clear search" hidden>×</button>
                                             <div id="parent-rarity" role="group" aria-label="Skill rarity">
@@ -514,7 +620,7 @@
                                     </div>
                                     <div class="parent-picks">
                                         <div class="parent-picks-head">
-                                            <h3>Selected <span id="parent-selected-count"></span></h3>
+                                            <h3>Priority queue <span id="parent-selected-count"></span><span id="parent-selected-sp" class="pq-sp-est" hidden></span></h3>
                                             <button type="button" id="parent-show-selected" aria-expanded="false" aria-controls="parent-picked-list">
                                                 <span id="parent-selected-label"></span>
                                                 <span id="parent-preview"></span>
@@ -524,17 +630,35 @@
                                                 <button type="button" class="text-btn" id="parent-shop-clear">Clear all</button>
                                             </div>
                                         </div>
-                                        <div id="parent-picked-list" role="group" aria-label="Selected skills"></div>
+                                        <p id="pq-hint-line" class="pq-hint-line">Bought top to bottom. Click tier to cycle; drag or use arrows to reorder.</p>
+                                        <div id="parent-picked-list" role="list" aria-label="Priority skill queue"></div>
                                     </div>
                                 </section>
                                 <div id="parent-conditions-head" class="cm-block-head parent-block-head">
                                     <span class="field-lbl">Skill conditions <span id="parent-conditions-count" class="parent-conditions-count"></span></span>
                                     <div class="parent-filter-actions">
-                                        <button id="parent-filter-match-uma-btn" class="text-btn btn-sm" type="button">Match trainee</button>
-                                        <button id="parent-filter-reset-btn" class="text-btn btn-sm" type="button">Reset</button>
+                                        <button id="parent-filter-match-uma-btn" class="ink-action-btn btn-sm" type="button">Match trainee</button>
+                                        <button id="parent-filter-reset-btn" class="text-btn btn-sm" type="button">All Any</button>
                                     </div>
                                 </div>
                                 <div id="parent-filter-rows" class="parent-filter-ledger"></div>
+                                <section id="skill-blacklist-section" class="skill-blacklist-section" aria-label="Excluded from Scoremax" hidden>
+                                    <div class="skill-bl-head">
+                                        <div class="skill-bl-title-wrap">
+                                            <span class="field-lbl">Excluded from Scoremax</span>
+                                            <span id="skill-bl-count" class="skill-bl-count" hidden></span>
+                                        </div>
+                                        <div class="skill-bl-search-wrap">
+                                            <div class="parent-search-wrap">
+                                                <input id="skill-bl-search" class="cm-input" type="search" autocomplete="off" spellcheck="false" placeholder="Exclude a skill from Scoremax..." role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="skill-bl-suggest">
+                                                <button id="skill-bl-search-reset" class="parent-inline-clear" type="button" aria-label="Clear exclude search" hidden>×</button>
+                                            </div>
+                                            <div id="skill-bl-suggest" class="parent-skill-suggest" role="listbox" aria-label="Exclude skill suggestions" hidden></div>
+                                        </div>
+                                        <button id="skill-bl-clear-btn" class="text-btn btn-sm" type="button" hidden>Clear</button>
+                                    </div>
+                                    <div id="skill-bl-chips" class="skill-bl-chips" hidden></div>
+                                </section>
                             </div>
 
                             <div id="parent-events-block" class="cm-block parent-block parent-events-block" role="tabpanel" aria-label="Event Choices" hidden>

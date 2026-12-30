@@ -5,6 +5,20 @@ plugins {
     id("com.android.application")
 }
 
+val rawRepoVersion = providers.fileContents(
+    rootProject.layout.projectDirectory.file("../VERSION")
+).asText.map { it.trim() }.orElse("7.2").get().ifBlank { "7.2" }
+
+fun computeVersionCode(ver: String): Int {
+    val m = Regex("""^[vV]?(\d{1,4})(?:\.(\d{1,4}))?(?:\.(\d{1,4}))?$""").matchEntire(ver.trim())
+        ?: error("Invalid VERSION '$ver'")
+    val major = m.groupValues[1].toInt()
+    val minor = m.groupValues[2].ifEmpty { "0" }.toInt()
+    val patch = m.groupValues[3].ifEmpty { "0" }.toInt()
+    require(minor in 0..99 && patch in 0..99) { "minor/patch must be 0..99 in '$ver'" }
+    return major * 10000 + minor * 100 + patch
+}
+
 android {
     namespace = "top.mayano.sweepy"
     compileSdk = 35
@@ -13,8 +27,12 @@ android {
         applicationId = "top.mayano.sweepy"
         minSdk = 26
         targetSdk = 35
-        versionCode = (providers.gradleProperty("versionCode").orNull?.toIntOrNull()) ?: 1
-        versionName = providers.gradleProperty("versionName").orNull ?: "2.0.0"
+        val normalizedRawVer = rawRepoVersion.removePrefix("v").removePrefix("V")
+        val resolvedVersionName = providers.gradleProperty("versionName").orNull?.trim()
+            ?.takeIf { it.isNotEmpty() } ?: "v$normalizedRawVer"
+        versionName = resolvedVersionName
+        versionCode = providers.gradleProperty("versionCode").orNull?.toIntOrNull()
+            ?: computeVersionCode(resolvedVersionName)
     }
 
     signingConfigs {

@@ -218,6 +218,9 @@ PARENT_SCHEDULE_TURN_MAX = 72
 PARENT_MAX_TARGET_SKILLS = 64
 PARENT_MAX_EVENT_LOCKS = 256
 
+DEFAULT_SKILL_PRIORITY = 2
+SKILL_PRIORITY_LEVELS: tuple[int, ...] = (1, 2, 3)
+
 DEFAULT_PARENT_CONFIG: dict[str, Any] = {
     "filter_masks": list(PARENT_FILTER_FULL_MASKS),
     "race_schedule": {},
@@ -225,10 +228,32 @@ DEFAULT_PARENT_CONFIG: dict[str, Any] = {
     "filter_preset": "all",
     "purchase_mode": "auto",
     "skill_whitelist": [],
+    "skill_priorities": {},
+    "skill_blacklist": [],
     "extra_skills": 0,
     "running_style": 0,
     "target_skills": [],
     "event_locks": {},
+    "fallback_scoremax": True,
+}
+
+DEFAULT_SCORE_CONFIG: dict[str, Any] = {
+    "filter_masks": list(PARENT_FILTER_FULL_MASKS),
+    "filter_preset": "all",
+    "purchase_mode": "auto",
+    "skill_whitelist": [],
+    "skill_priorities": {},
+    "skill_blacklist": [],
+    "fallback_scoremax": True,
+}
+
+LOOP_TP_POLICIES: tuple[str, ...] = ("stop", "wait", "bottles", "bottles_carats", "carats")
+
+DEFAULT_LOOP_CONFIG: dict[str, Any] = {
+    "enabled": False,
+    "rest_min_minutes": 1.0,
+    "rest_max_minutes": 3.0,
+    "tp_refill": "stop",
 }
 
 
@@ -425,6 +450,53 @@ def _normalize_cm_config(raw: Any) -> dict[str, Any]:
     }
 
 
+def _normalize_skill_priorities(raw: Any, whitelist: list[int]) -> dict[str, int]:
+    if not isinstance(raw, dict) or not whitelist:
+        return {}
+    allowed_set = set(whitelist)
+    parsed: dict[int, int] = {}
+    for raw_k, raw_v in raw.items():
+        if isinstance(raw_k, bool) or isinstance(raw_v, bool) or raw_v is None:
+            continue
+        try:
+            sid = int(raw_k)
+            tier = int(raw_v)
+        except (TypeError, ValueError):
+            continue
+        if sid in allowed_set and tier in SKILL_PRIORITY_LEVELS:
+            parsed[sid] = tier
+    return {str(sid): parsed[sid] for sid in whitelist if sid in parsed}
+
+
+def _normalize_skill_blacklist(raw: Any, whitelist: list[int]) -> list[int]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    wl_set = set(whitelist)
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in raw:
+        if type(item) is not int or not (0 < item < 2**31):
+            continue
+        if item in wl_set or item in seen:
+            continue
+        seen.add(item)
+        out.append(item)
+        if len(out) >= 1024:
+            break
+    return out
+
+
+def order_skills_by_priority(whitelist: list[int], priorities: dict[str, int] | None = None) -> list[int]:
+    if not whitelist or not priorities:
+        return list(whitelist)
+    indexed = [
+        (int(priorities.get(str(sid), DEFAULT_SKILL_PRIORITY)), idx, sid)
+        for idx, sid in enumerate(whitelist)
+    ]
+    indexed.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in indexed]
+
+
 def _normalize_event_lock_key(raw_key: Any) -> str:
     text = str(raw_key or "").strip()
     if not text:
@@ -536,6 +608,8 @@ def normalize_parent_config(
     skill_whitelist = list(dict.fromkeys(
         sid for sid in allowed if type(sid) is int and 0 < sid < 2**31
     ))[:1024] if isinstance(allowed, list) else []
+    skill_priorities = _normalize_skill_priorities(src.get("skill_priorities"), skill_whitelist)
+    skill_blacklist = _normalize_skill_blacklist(src.get("skill_blacklist"), skill_whitelist)
     extra_skills = src.get("extra_skills")
     running_style = src.get("running_style")
 
@@ -563,10 +637,82 @@ def normalize_parent_config(
         "filter_preset": raw_fp,
         "purchase_mode": purchase_mode,
         "skill_whitelist": skill_whitelist,
+        "skill_priorities": skill_priorities,
+        "skill_blacklist": skill_blacklist,
         "extra_skills": extra_skills if type(extra_skills) is int and 0 <= extra_skills <= 99 else 0,
         "running_style": running_style if type(running_style) is int and 0 <= running_style <= 4 else 0,
         "target_skills": target_skills,
         "event_locks": ordered_locks,
+        "fallback_scoremax": bool(src.get("fallback_scoremax", True)),
+    }
+
+
+def normalize_score_config(raw: Any) -> dict[str, Any]:
+    src = raw if isinstance(raw, dict) else {}
+    raw_masks = src.get("filter_masks")
+    filter_masks: list[int] = list(PARENT_FILTER_FULL_MASKS)
+    if isinstance(raw_masks, (list, tuple)):
+        for r_idx, width in enumerate(PARENT_FILTER_ROW_WIDTHS):
+            if r_idx >= len(raw_masks):
+                break
+            full = (1 << width) - 1
+            val = raw_masks[r_idx]
+            if isinstance(val, bool) or val is None:
+                continue
+            try:
+                iv = int(val)
+            except (TypeError, ValueError):
+                continue
+            masked = iv & full
+            filter_masks[r_idx] = masked if masked > 0 else full
+    all_full = all(filter_masks[i] == PARENT_FILTER_FULL_MASKS[i] for i in range(len(PARENT_FILTER_ROW_WIDTHS)))
+    raw_fp = str(src.get("filter_preset") or ("all" if all_full else "custom")).strip() or "custom"
+    if all_full and raw_fp == "custom":
+        raw_fp = "all"
+    purchase_mode = src.get("purchase_mode", "auto")
+    if purchase_mode not in ("auto", "whitelist", "manual"):
+        purchase_mode = "auto"
+    allowed = src.get("skill_whitelist")
+    skill_whitelist = list(dict.fromkeys(
+        sid for sid in allowed if type(sid) is int and 0 < sid < 2**31
+    ))[:1024] if isinstance(allowed, list) else []
+    skill_priorities = _normalize_skill_priorities(src.get("skill_priorities"), skill_whitelist)
+    skill_blacklist = _normalize_skill_blacklist(src.get("skill_blacklist"), skill_whitelist)
+    return {
+        "filter_masks": filter_masks,
+        "filter_preset": raw_fp,
+        "purchase_mode": purchase_mode,
+        "skill_whitelist": skill_whitelist,
+        "skill_priorities": skill_priorities,
+        "skill_blacklist": skill_blacklist,
+        "fallback_scoremax": bool(src.get("fallback_scoremax", True)),
+    }
+
+
+def normalize_loop_config(raw: Any) -> dict[str, Any]:
+    src = raw if isinstance(raw, dict) else {}
+    enabled = bool(src.get("enabled", False))
+    lo = max(0.0, min(120.0, _as_float(src.get("rest_min_minutes", 1.0), 1.0)))
+    hi = max(lo, min(120.0, _as_float(src.get("rest_max_minutes", 3.0), 3.0)))
+    raw_tp = str(src.get("tp_refill") or "stop").strip().lower()
+    tp_refill = raw_tp if raw_tp in LOOP_TP_POLICIES else "stop"
+    return {
+        "enabled": enabled,
+        "rest_min_minutes": round(lo, 2),
+        "rest_max_minutes": round(hi, 2),
+        "tp_refill": tp_refill,
+    }
+
+
+def build_terminal_skill_options(raw: Any) -> dict[str, Any]:
+    cfg = normalize_score_config(raw)
+    return {
+        "purchase_mode": cfg["purchase_mode"],
+        "filter_masks": list(cfg["filter_masks"]),
+        "skill_whitelist": list(cfg["skill_whitelist"]),
+        "skill_priorities": dict(cfg["skill_priorities"]),
+        "skill_blacklist": list(cfg["skill_blacklist"]),
+        "fallback_scoremax": bool(cfg["fallback_scoremax"]),
     }
 
 
@@ -584,13 +730,14 @@ def build_parent_brain_options(
         turn = int(turn_str)
         if PARENT_SCHEDULE_TURN_MIN <= turn <= PARENT_SCHEDULE_TURN_MAX:
             sched_pids79[turn] = int(pid)
+    ordered_wl = order_skills_by_priority(cfg["skill_whitelist"], cfg["skill_priorities"])
     return {
         "parent_mode": True,
         "parent_filter_masks": list(cfg["filter_masks"]),
         "parent_race_schedule": dict(cfg["race_schedule"]),
         "parent_sched_pids79": sched_pids79,
         "parent_purchase_mode": cfg["purchase_mode"],
-        "parent_skill_whitelist": cfg["skill_whitelist"] if cfg["purchase_mode"] == "whitelist" else [],
+        "parent_skill_whitelist": ordered_wl if cfg["purchase_mode"] == "whitelist" else [],
         "parent_extra_skills": cfg["extra_skills"] if cfg["purchase_mode"] == "whitelist" else 0,
         "parent_running_style": cfg["running_style"],
         "parent_target_skills": list(cfg["target_skills"]),
@@ -648,6 +795,10 @@ def _disk_payload(settings: dict[str, Any]) -> dict[str, Any]:
         out["cm_config"] = _normalize_cm_config(settings.get("cm_config"))
     if "parent_config" in settings:
         out["parent_config"] = normalize_parent_config(settings.get("parent_config"))
+    if "score_config" in settings:
+        out["score_config"] = normalize_score_config(settings.get("score_config"))
+    if "loop_config" in settings:
+        out["loop_config"] = normalize_loop_config(settings.get("loop_config"))
     if "dailies_config" in settings:
         out["dailies_config"] = normalize_dailies_config(settings.get("dailies_config"))
     return out
@@ -805,6 +956,8 @@ class RuntimeConfig:
             "selected_mode": DEFAULT_MODEL_MODE,
             "cm_config": _normalize_cm_config(DEFAULT_CM_CONFIG),
             "parent_config": normalize_parent_config(DEFAULT_PARENT_CONFIG),
+            "score_config": normalize_score_config(DEFAULT_SCORE_CONFIG),
+            "loop_config": normalize_loop_config(DEFAULT_LOOP_CONFIG),
             "dailies_config": normalize_dailies_config(None),
         }
 
@@ -853,6 +1006,8 @@ class RuntimeConfig:
                 "selected_mode": sel_mode,
                 "cm_config": _normalize_cm_config(raw.get("cm_config")),
                 "parent_config": normalize_parent_config(raw.get("parent_config")),
+                "score_config": normalize_score_config(raw.get("score_config")),
+                "loop_config": normalize_loop_config(raw.get("loop_config")),
                 "dailies_config": normalize_dailies_config(raw.get("dailies_config")),
             }
 
@@ -873,6 +1028,8 @@ class RuntimeConfig:
                 "selected_mode": sel_mode,
                 "cm_config": _normalize_cm_config(settings.get("cm_config")),
                 "parent_config": normalize_parent_config(settings.get("parent_config")),
+                "score_config": normalize_score_config(settings.get("score_config")),
+                "loop_config": normalize_loop_config(settings.get("loop_config")),
                 "dailies_config": normalize_dailies_config(settings.get("dailies_config")),
             }
             self._memory_api_key = normalized["api_key"]
@@ -938,6 +1095,10 @@ class RuntimeConfig:
                     os.close(fd)
                 return salt
             raise RuntimeError("account_salt could not be persisted")
+
+    def has_pending_api_key_seed(self) -> bool:
+        with self._lock:
+            return bool(self._api_key_seed_pending)
 
     def consume_api_key_seed_info(self) -> tuple[str, bool]:
         with self._lock:
@@ -1022,6 +1183,14 @@ class RuntimeConfig:
             )
         )
         return saved["parent_config"]
+
+    def set_score_config(self, score_config: dict[str, Any]) -> dict[str, Any]:
+        saved = self.update_settings(score_config=normalize_score_config(score_config))
+        return saved["score_config"]
+
+    def set_loop_config(self, loop_config: dict[str, Any]) -> dict[str, Any]:
+        saved = self.update_settings(loop_config=normalize_loop_config(loop_config))
+        return saved["loop_config"]
 
     def set_selection(self, scenario_id: Any, mode: Any = DEFAULT_MODEL_MODE) -> dict[str, Any]:
         with self._lock:

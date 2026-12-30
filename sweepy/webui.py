@@ -3,6 +3,7 @@ from __future__ import annotations
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import errno
 import hashlib
+import hmac
 import json
 import math
 import mimetypes
@@ -31,13 +32,16 @@ from sweepy.config import (
     any_parent_farmer_unlocked,
     apply_turn_delay,
     build_parent_brain_options,
+    build_terminal_skill_options,
     is_model_unlocked,
     is_scenario_supported,
     model_label,
     normalize_dailies_config,
+    normalize_loop_config,
     normalize_model_mode,
     normalize_parent_config,
     normalize_scenario_id,
+    normalize_score_config,
     scenario_capabilities,
     scenario_label,
     supported_scenario_ids,
@@ -56,6 +60,8 @@ from sweepy.umadump_export import (
     build_veterans_export,
     export_filename,
 )
+from sweepy.updater import PcUpdater, STATE_RESTARTING, _redact_for_log
+from sweepy.version import APP_VERSION
 from uma_headless import SteamTicketError
 from uma_headless.device import compute_steam_id_hash, read_device_state
 
@@ -196,6 +202,15 @@ class CareerBusyError(ValueError):
     pass
 
 
+class UpdateBusyError(ValueError):
+    pass
+
+
+_RESTART_BIND_ATTEMPTS = 20
+_RESTART_BIND_DELAY_SECONDS = 0.15
+_RESTART_FLUSH_GRACE_SECONDS = 0.15
+
+
 def _uql_cache_key(payload: dict[str, str]) -> tuple[str, str, str]:
     return (
         " ".join(payload.get("prompt", "").casefold().split()),
@@ -332,17 +347,80 @@ _MIME_OVERRIDES: dict[str, str] = {
 
 def _host_without_port(raw_host: str) -> str:
     cleaned = str(raw_host or "").strip()
-    if cleaned.startswith("[") and "]" in cleaned:
-        return cleaned[1 : cleaned.index("]")].casefold()
-    return cleaned.rsplit(":", 1)[0].casefold()
+    if not cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in cleaned):
+        return ""
+    if cleaned.startswith("["):
+        end = cleaned.find("]")
+        if end < 0:
+            return ""
+        rest = cleaned[end + 1 :]
+        if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
+            return ""
+        return cleaned[1:end].casefold()
+    if ":" in cleaned:
+        host, port_part = cleaned.rsplit(":", 1)
+        if not port_part.isdigit():
+            return ""
+        return host.casefold()
+    return cleaned.casefold()
 
 
-def _origin_is_local(origin: str) -> bool:
+def _host_matches_bound_port(raw_host: str, bound_port: int) -> bool:
+    cleaned = str(raw_host or "").strip()
+    if not cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in cleaned):
+        return False
+    lowered = cleaned.casefold()
+    allowed = {
+        f"127.0.0.1:{bound_port}",
+        f"localhost:{bound_port}",
+        f"[::1]:{bound_port}",
+    }
+    if bound_port == 80:
+        allowed.update({"127.0.0.1", "localhost", "[::1]"})
+    return lowered in allowed
+
+
+def _origin_is_local(origin: str, bound_port: int | None = None) -> bool:
     if not origin:
         return True
-    parsed = urlsplit(origin)
+    if bound_port is not None and bound_port > 0:
+        return _origin_matches_bound_port(origin, bound_port)
+    cleaned = str(origin).strip()
+    if cleaned == "null" or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in cleaned):
+        return False
+    parsed = urlsplit(cleaned)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if parsed.username or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return False
     hostname = (parsed.hostname or "").casefold()
-    return parsed.scheme in ("http", "https") and hostname in _ALLOWED_LOCAL_HOSTS
+    return hostname in _ALLOWED_LOCAL_HOSTS
+
+
+def _origin_matches_bound_port(origin: str, bound_port: int) -> bool:
+    if not origin:
+        return True
+    cleaned = str(origin).strip()
+    if cleaned == "null" or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in cleaned):
+        return False
+    parsed = urlsplit(cleaned)
+    if parsed.scheme != "http":
+        return False
+    if parsed.username or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return False
+    return _host_matches_bound_port(parsed.netloc, bound_port)
+
+
+def _etag_matches(if_none_match: str, etag: str) -> bool:
+    raw = str(if_none_match or "").strip()
+    if not raw:
+        return False
+    if raw == "*":
+        return True
+    for part in raw.split(","):
+        if part.strip() == etag:
+            return True
+    return False
 
 
 def _mask_api_key(api_key: str) -> str:
@@ -384,6 +462,7 @@ class SweepyAppState:
         bootstrap_fn: Any = None,
         brain_factory: Any = None,
         uql_url: str | None = None,
+        auto_update_check: bool = False,
     ) -> None:
         self.config = config if config is not None else RuntimeConfig()
         self.uql_url = sweepy_config.resolve_uql_url(uql_url)
@@ -399,6 +478,11 @@ class SweepyAppState:
         self._provider_factory = provider_factory
         self._bootstrap_fn = bootstrap_fn
         self._brain_factory = brain_factory if brain_factory is not None else BrainClient
+
+        self.boot_id = secrets.token_hex(16)
+        self.update_token = secrets.token_hex(16)
+        self._restarting_flag = False
+        self._veterans_transfer_active = 0
 
         self._lock = threading.RLock()
         self._auth_lock = threading.RLock()
@@ -419,6 +503,71 @@ class SweepyAppState:
         self._device_state: dict[str, Any] | None = self._take_legacy_device_state()
         self._uql_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
         self._uql_key_last_at: dict[str, float] = {}
+        self.updater = PcUpdater(
+            runtime_dir=self.config.runtime_dir,
+            boot_id=self.boot_id,
+            repo_root=Path(__file__).resolve().parent.parent,
+            public_dir=self.public_dir,
+            auth_lock=self._auth_lock,
+            runtime_block_fn=self._evaluate_update_runtime_block,
+            auto_check=auto_update_check,
+        )
+
+    def health_payload(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "boot_id": self.boot_id,
+            "version": APP_VERSION,
+            "platform": "pc",
+            "restarting": bool(self._restarting_flag or self.updater.is_restarting()),
+        }
+
+    def _evaluate_update_runtime_block(self) -> tuple[str, str] | None:
+        runner = self.runner
+        runner_running = bool(runner.running)
+        runner_thread = getattr(runner, "_thread", None)
+        runner_alive = bool(runner_thread is not None and runner_thread.is_alive())
+        runner_stop_ev = getattr(runner, "_stop_event", None)
+        runner_stopping = bool(
+            (runner_running or runner_alive)
+            and runner_stop_ev is not None
+            and runner_stop_ev.is_set()
+        )
+        if runner_stopping:
+            return ("career_stopping", "Wait for the career run to finish stopping before updating.")
+        if runner_running or runner_alive:
+            return ("career_running", "Stop the active career run before updating.")
+
+        dailies = self.dailies
+        dailies_thread = getattr(dailies, "_thread", None)
+        dailies_alive = bool(dailies_thread is not None and dailies_thread.is_alive())
+        if dailies.running or dailies_alive:
+            return ("dailies_running", "Stop Dailies before updating.")
+
+        with self._lock:
+            transfer_active = self._veterans_transfer_active > 0
+            provider = self._provider
+            client = self._client
+        if transfer_active:
+            return ("veterans_transfer_active", "Wait for the veteran transfer batch to finish before updating.")
+        if provider is not None:
+            has_pending = getattr(provider, "has_pending_auth", None)
+            if callable(has_pending) and has_pending():
+                return ("auth_in_progress", "Finish or cancel Steam sign-in before updating.")
+            has_mem = getattr(provider, "has_memory_refresh_token", None)
+            if client is None and callable(has_mem) and has_mem():
+                return ("auth_in_progress", "Finish connecting your Steam session before updating.")
+        if self.config.has_pending_api_key_seed():
+            return ("settings_sync_pending", "Syncing saved settings before updating.")
+        return None
+
+    def _assert_not_updating(self, *, settings_only: bool = False) -> None:
+        if settings_only:
+            if self.updater.is_installing_or_restarting():
+                raise UpdateBusyError("Wait for the update to finish before changing settings.")
+            return
+        if self.updater.is_applying():
+            raise UpdateBusyError("Wait for the update to finish before starting this action.")
 
     def uql_cache_get(self, payload: dict[str, str]) -> dict[str, Any] | None:
         key = _uql_cache_key(payload)
@@ -729,6 +878,8 @@ class SweepyAppState:
     def _refresh_account(self, *, force: bool = False) -> bool:
         if not force:
             return False
+        if self.updater.is_applying():
+            return False
         with self._lock:
             self._last_refresh_error = ""
             if self._client is None or self._dashboard is None or self.runner.running or self.dailies.running:
@@ -736,6 +887,8 @@ class SweepyAppState:
         if not self._auth_lock.acquire(blocking=False):
             return False
         try:
+            if self.updater.is_applying():
+                return False
             with self._lock:
                 client = self._client
                 if client is None or self.runner.running or self.dailies.running:
@@ -794,6 +947,8 @@ class SweepyAppState:
             settings.get("parent_config"),
             valid_turn_programs=self.catalog.valid_parent_turn_programs() or None,
         )
+        score_cfg = normalize_score_config(settings.get("score_config"))
+        loop_cfg = normalize_loop_config(settings.get("loop_config"))
         sel_scen = normalize_scenario_id(settings.get("selected_scenario"), DEFAULT_SCENARIO_ID)
         sel_mode = normalize_model_mode(settings.get("selected_mode"), DEFAULT_MODEL_MODE)
         if not is_model_unlocked(sel_scen, sel_mode):
@@ -801,6 +956,11 @@ class SweepyAppState:
         key_seed, key_rotated = self.config.consume_api_key_seed_info()
         base: dict[str, Any] = {
             "ok": True,
+            "boot_id": self.boot_id,
+            "version": APP_VERSION,
+            "platform": "pc",
+            "update": self.updater.snapshot(trigger_background=True),
+            "update_token": self.update_token,
             "account_refreshed": refreshed,
             "refresh_error": refresh_error,
             "retry_after_seconds": retry_after_sec,
@@ -830,6 +990,8 @@ class SweepyAppState:
             "cm_catalog": self.catalog.cm_metadata() if cm_enabled else None,
             "parent_enabled": parent_enabled,
             "parent_config": parent_cfg,
+            "score_config": score_cfg,
+            "loop_config": loop_cfg,
             "parent_catalog": self.catalog.parent_metadata() if parent_enabled else None,
             "uql_enabled": bool(sweepy_config.UQL_ENABLED),
             "veterans": self.catalog.format_veterans(raw_acc) if cm_enabled and logged_in and raw_acc is not None else [],
@@ -844,6 +1006,7 @@ class SweepyAppState:
         return base
 
     def configure_brain(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._assert_not_updating(settings_only=True)
         api_url = self.config.load_settings()["api_url"]
         api_key = str(body.get("api_key") or "").strip()
         if not api_key:
@@ -876,6 +1039,7 @@ class SweepyAppState:
 
     def qr_start(self) -> dict[str, Any]:
         with self._auth_lock:
+            self._assert_not_updating()
             if self.runner.running:
                 raise RuntimeError("Stop the run before QR login")
             with self._lock:
@@ -951,6 +1115,7 @@ class SweepyAppState:
 
     def finalize_steam_login(self) -> dict[str, Any]:
         with self._auth_lock:
+            self._assert_not_updating()
             with self._lock:
                 already_logged_in = self._client is not None and self._dashboard is not None
             if already_logged_in:
@@ -968,6 +1133,7 @@ class SweepyAppState:
 
     def credentials_start(self, body: dict[str, Any]) -> dict[str, Any]:
         with self._auth_lock:
+            self._assert_not_updating()
             if self.runner.running:
                 raise RuntimeError("Stop the run before signing in")
             with self._lock:
@@ -986,6 +1152,7 @@ class SweepyAppState:
 
     def credentials_submit_code(self, body: dict[str, Any]) -> dict[str, Any]:
         with self._auth_lock:
+            self._assert_not_updating()
             if self.runner.running:
                 raise RuntimeError("Stop the run before verifying Steam Guard")
             with self._lock:
@@ -1005,6 +1172,7 @@ class SweepyAppState:
 
     def qr_poll(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._auth_lock:
+            self._assert_not_updating()
             provider = self._get_provider()
             try:
                 res = provider.poll_qr_session()
@@ -1040,6 +1208,7 @@ class SweepyAppState:
         device = body.get("device")
         token = str(body.get("refresh_token") or "").strip()
         with self._auth_lock:
+            self._assert_not_updating()
             with self._lock:
                 already_logged_in = self._client is not None and self._dashboard is not None
                 if not already_logged_in and isinstance(device, dict):
@@ -1101,10 +1270,13 @@ class SweepyAppState:
                 self.runner.clear_account_data()
 
     def logout(self) -> dict[str, Any]:
-        self._teardown(forget_credentials=True)
+        with self._auth_lock:
+            self._assert_not_updating()
+            self._teardown(forget_credentials=True)
         return {"ok": True, "logged_in": False}
 
     def set_turn_delay(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._assert_not_updating(settings_only=True)
         current = self.config.load_settings()["turn_delay"]
         disabled = bool(body.get("disabled", False))
         min_val = float(body.get("min", current["restore_min"]))
@@ -1147,6 +1319,7 @@ class SweepyAppState:
         return snaps
 
     def set_mode_selection(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._assert_not_updating(settings_only=True)
         if not isinstance(body, dict):
             raise ValueError("Invalid mode selection payload")
         settings = self.config.load_settings()
@@ -1160,6 +1333,7 @@ class SweepyAppState:
         }
 
     def set_parent_config(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._assert_not_updating(settings_only=True)
         if not isinstance(body, dict):
             raise ValueError("Invalid parent config payload")
         if not any_parent_farmer_unlocked():
@@ -1187,7 +1361,43 @@ class SweepyAppState:
             "parent_config": normalized,
         }
 
+    def set_score_config(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._assert_not_updating(settings_only=True)
+        if not isinstance(body, dict):
+            raise ValueError("Invalid score config payload")
+        patch = body.get("score_config") if isinstance(body.get("score_config"), dict) else body
+        if not isinstance(patch, dict):
+            raise ValueError("Invalid score config payload")
+        settings = self.config.load_settings()
+        current = dict(settings.get("score_config") or {})
+        merged = {**current, **patch}
+        normalized = self.config.set_score_config(merged)
+        return {
+            "ok": True,
+            "score_config": normalized,
+        }
+
+    def set_loop_config(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._assert_not_updating(settings_only=True)
+        if not isinstance(body, dict):
+            raise ValueError("Invalid loop config payload")
+        patch = body.get("loop_config") if isinstance(body.get("loop_config"), dict) else body
+        if not isinstance(patch, dict):
+            raise ValueError("Invalid loop config payload")
+        settings = self.config.load_settings()
+        current = dict(settings.get("loop_config") or {})
+        merged = {**current, **patch}
+        normalized = self.config.set_loop_config(merged)
+        if callable(getattr(self.runner, "set_loop_config", None)):
+            self.runner.set_loop_config(normalized)
+        return {
+            "ok": True,
+            "loop_config": normalized,
+            "runner": self.runner.snapshot(),
+        }
+
     def set_cm_config(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._assert_not_updating(settings_only=True)
         patch = body.get("cm_config") if isinstance(body.get("cm_config"), dict) else body
         if not isinstance(patch, dict):
             raise ValueError("Invalid CM config payload")
@@ -1215,6 +1425,7 @@ class SweepyAppState:
         }
 
     def set_burn_clocks(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._assert_not_updating(settings_only=True)
         enabled = bool(body.get("burn_clocks", False))
         self.config.set_burn_clocks(enabled)
         self.runner.set_burn_clocks(enabled)
@@ -1238,6 +1449,7 @@ class SweepyAppState:
 
     def start_career_run(self, body: dict[str, Any]) -> dict[str, Any]:
         with self._auth_lock:
+            self._assert_not_updating()
             with self._lock:
                 client = self._client
                 raw_account = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
@@ -1334,6 +1546,7 @@ class SweepyAppState:
                             raise ValueError("Select 2 different veteran teammates for this CM role")
 
             parent_options = None
+            skill_options = None
             if req_mode == "parent_farmer" and is_model_unlocked(active_scen, "parent_farmer"):
                 raw_parent = (
                     body.get("parent_config")
@@ -1342,7 +1555,7 @@ class SweepyAppState:
                 )
                 if isinstance(body, dict):
                     merged_parent = dict(raw_parent or {})
-                    for pk in ("filter_masks", "race_schedule", "schedule_preset", "filter_preset", "target_skills", "event_locks", "purchase_mode", "skill_whitelist", "extra_skills", "running_style"):
+                    for pk in ("filter_masks", "race_schedule", "schedule_preset", "filter_preset", "target_skills", "event_locks", "purchase_mode", "skill_whitelist", "skill_priorities", "skill_blacklist", "extra_skills", "running_style", "fallback_scoremax"):
                         if pk in body:
                             merged_parent[pk] = body[pk]
                     raw_parent = merged_parent
@@ -1351,6 +1564,33 @@ class SweepyAppState:
                     raw_parent,
                     valid_turn_programs=valid_map,
                 )
+                skill_options = build_terminal_skill_options(raw_parent)
+            elif req_mode == "scoremaxxer":
+                raw_score = (
+                    body.get("score_config")
+                    if isinstance(body, dict) and isinstance(body.get("score_config"), dict)
+                    else dict(settings.get("score_config") or {})
+                )
+                if isinstance(body, dict):
+                    merged_score = dict(raw_score or {})
+                    for sk in ("filter_masks", "filter_preset", "purchase_mode", "skill_whitelist", "skill_priorities", "skill_blacklist", "fallback_scoremax"):
+                        if sk in body:
+                            merged_score[sk] = body[sk]
+                    raw_score = merged_score
+                skill_options = build_terminal_skill_options(raw_score)
+
+            raw_loop = dict(settings.get("loop_config") or {})
+            if isinstance(body, dict):
+                if isinstance(body.get("loop_config"), dict):
+                    raw_loop.update(body["loop_config"])
+                for lk in ("enabled", "rest_min_minutes", "rest_max_minutes", "tp_refill"):
+                    if lk in body:
+                        raw_loop[lk] = body[lk]
+                if "loop_enabled" in body:
+                    raw_loop["enabled"] = bool(body["loop_enabled"])
+            loop_config = normalize_loop_config(raw_loop)
+            if req_mode not in ("scoremaxxer", "parent_farmer"):
+                loop_config["enabled"] = False
 
             brain = self._brain_factory(settings["api_url"], settings["api_key"])
             brain.on_key_refresh = self._save_rotated_key
@@ -1370,6 +1610,8 @@ class SweepyAppState:
                     burn_clocks=burn_clocks,
                     cm_options=cm_options,
                     parent_options=parent_options,
+                    skill_options=skill_options,
+                    loop_config=loop_config,
                     scenario_id=active_scen,
                     mode=req_mode,
                     account_data=raw_account,
@@ -1447,8 +1689,12 @@ class SweepyAppState:
             return merged
 
     def _utility_account(self, refresh: bool) -> dict[str, Any]:
+        if refresh:
+            self._assert_not_updating()
         acquired = refresh and self._auth_lock.acquire(blocking=False)
         try:
+            if acquired:
+                self._assert_not_updating()
             with self._lock:
                 client = self._client
                 raw = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
@@ -1496,6 +1742,7 @@ class SweepyAppState:
             raw, rsession = self._cached_veterans_account()
             return self._roster_payload(raw, rsession)
         with self._auth_lock:
+            self._assert_not_updating()
             raw, rsession = self._veterans_account(True)
             return self._roster_payload(raw, rsession)
 
@@ -1561,108 +1808,118 @@ class SweepyAppState:
         if body.get("confirmed") is not True or not isinstance(requested, list) or not requested:
             raise ValueError("Select and confirm veterans first")
         with self._auth_lock:
+            self._assert_not_updating()
             with self._lock:
-                client = self._client
-                rsession = self._roster_session
-            if not client or body.get("roster_session") != rsession:
-                raise ValueError("Account changed. Refresh your roster.")
-            if self.runner.running or self.dailies.running:
-                raise CareerBusyError("Finish or stop the active run before transferring veterans")
-            raw_before, before_session = self._veterans_account(True, sync_account=True)
-            before = self._roster_payload(raw_before, before_session)
-            current = {v["trained_chara_id"]: v for v in before["veterans"]}
-            ids = []
-            for item in requested:
-                tid = item.get("trained_chara_id") if isinstance(item, dict) else None
-                if type(tid) is not int or tid <= 0 or tid in ids or tid not in current:
-                    raise ValueError("Selection changed. Refresh your roster.")
-                v = current[tid]
-                if v["protected"] or any(v.get(k) != item.get(k) for k in ("card_id", "rank_score", "create_time")):
-                    raise ValueError("A selected veteran is protected or changed. Refresh your roster.")
-                ids.append(tid)
-            expected_ids = set(current.keys())
-            transferred: list[int] = []
-            partial_error: str | None = None
-            raw_latest = raw_before
-            latest_session = before_session
-            batches = [ids[i : i + _TRANSFER_BATCH_SIZE] for i in range(0, len(ids), _TRANSFER_BATCH_SIZE)]
-            for idx, batch in enumerate(batches):
-                if idx > 0:
-                    timing = getattr(client, "timing", None)
-                    sleep_fn = getattr(client, "_sleep_interruptible", None)
-                    if timing is not None and callable(sleep_fn):
-                        delay = 1.05
-                        sample_fn = getattr(timing, "sample_retry_delay", None)
-                        if callable(sample_fn):
-                            delay = float(sample_fn(0.85, 1.45))
-                        sleep_fn(delay)
-                failure = None
-                res = None
-                try:
-                    res = client.call(
-                        "trained_chara/remove",
-                        {"trained_chara_id_array": batch},
-                        retry_208=0,
-                        retry_205=0,
-                        transport_retries=0,
-                        _ticket_refresh_budget=0,
-                        _app_version_retry_budget=0,
-                        _resource_version_retry_budget=0,
-                        _transient_rc_budget=0,
-                    )
-                except Exception as exc:
-                    failure = exc
-                    non_ambiguous = not getattr(exc, "ambiguous", False) and (
-                        getattr(exc, "code", None) in (429, 101, 201, 203, 205, 501)
-                        or getattr(exc, "recovery", None) == "abort"
-                    )
-                    if non_ambiguous:
-                        if transferred:
-                            partial_error = str(exc)
-                            break
-                        raise
-                inner = unwrap_data(res) if isinstance(res, dict) else {}
-                direct_updated = _valid_trained_chara_list(inner.get("trained_chara_array", inner.get("trained_chara")))
-                if failure is None and direct_updated is not None:
-                    returned_ids = {row["trained_chara_id"] for row in direct_updated}
-                    if expected_ids - set(batch) - returned_ids:
-                        raise ValueError("Transfer status unknown. Refresh your roster before trying again.")
-                    raw_latest, latest_session = self._apply_verified_trained_charas(client, direct_updated)
-                    batch_removed = [tid for tid in batch if tid not in returned_ids]
-                    transferred.extend(batch_removed)
-                    expected_ids = returned_ids
-                    if len(batch_removed) < len(batch):
+                self._veterans_transfer_active += 1
+            try:
+                return self._transfer_veterans_locked(body, requested)
+            finally:
+                with self._lock:
+                    self._veterans_transfer_active = max(0, self._veterans_transfer_active - 1)
+
+    def _transfer_veterans_locked(self, body: dict[str, Any], requested: list[Any]) -> dict[str, Any]:
+        with self._lock:
+            client = self._client
+            rsession = self._roster_session
+        if not client or body.get("roster_session") != rsession:
+            raise ValueError("Account changed. Refresh your roster.")
+        if self.runner.running or self.dailies.running:
+            raise CareerBusyError("Finish or stop the active run before transferring veterans")
+        raw_before, before_session = self._veterans_account(True, sync_account=True)
+        before = self._roster_payload(raw_before, before_session)
+        current = {v["trained_chara_id"]: v for v in before["veterans"]}
+        ids = []
+        for item in requested:
+            tid = item.get("trained_chara_id") if isinstance(item, dict) else None
+            if type(tid) is not int or tid <= 0 or tid in ids or tid not in current:
+                raise ValueError("Selection changed. Refresh your roster.")
+            v = current[tid]
+            if v["protected"] or any(v.get(k) != item.get(k) for k in ("card_id", "rank_score", "create_time")):
+                raise ValueError("A selected veteran is protected or changed. Refresh your roster.")
+            ids.append(tid)
+        expected_ids = set(current.keys())
+        transferred: list[int] = []
+        partial_error: str | None = None
+        raw_latest = raw_before
+        latest_session = before_session
+        batches = [ids[i : i + _TRANSFER_BATCH_SIZE] for i in range(0, len(ids), _TRANSFER_BATCH_SIZE)]
+        for idx, batch in enumerate(batches):
+            if idx > 0:
+                timing = getattr(client, "timing", None)
+                sleep_fn = getattr(client, "_sleep_interruptible", None)
+                if timing is not None and callable(sleep_fn):
+                    delay = 1.05
+                    sample_fn = getattr(timing, "sample_retry_delay", None)
+                    if callable(sample_fn):
+                        delay = float(sample_fn(0.85, 1.45))
+                    sleep_fn(delay)
+            failure = None
+            res = None
+            try:
+                res = client.call(
+                    "trained_chara/remove",
+                    {"trained_chara_id_array": batch},
+                    retry_208=0,
+                    retry_205=0,
+                    transport_retries=0,
+                    _ticket_refresh_budget=0,
+                    _app_version_retry_budget=0,
+                    _resource_version_retry_budget=0,
+                    _transient_rc_budget=0,
+                )
+            except Exception as exc:
+                failure = exc
+                non_ambiguous = not getattr(exc, "ambiguous", False) and (
+                    getattr(exc, "code", None) in (429, 101, 201, 203, 205, 501)
+                    or getattr(exc, "recovery", None) == "abort"
+                )
+                if non_ambiguous:
+                    if transferred:
+                        partial_error = str(exc)
                         break
-                    continue
-                try:
-                    raw_after, after_session = self._veterans_account(True, sync_account=False)
-                except Exception as exc:
-                    if failure is not None and not getattr(failure, "ambiguous", False):
-                        if transferred:
-                            partial_error = str(failure)
-                            break
-                        raise failure from exc
-                    raise ValueError("Transfer status unknown. Refresh your roster before trying again.") from exc
-                after_payload = self._roster_payload(raw_after, after_session)
-                remaining = {v["trained_chara_id"] for v in after_payload["veterans"]}
-                if expected_ids - set(batch) - remaining:
+                    raise
+            inner = unwrap_data(res) if isinstance(res, dict) else {}
+            direct_updated = _valid_trained_chara_list(inner.get("trained_chara_array", inner.get("trained_chara")))
+            if failure is None and direct_updated is not None:
+                returned_ids = {row["trained_chara_id"] for row in direct_updated}
+                if expected_ids - set(batch) - returned_ids:
                     raise ValueError("Transfer status unknown. Refresh your roster before trying again.")
-                raw_latest, latest_session = raw_after, after_session
-                batch_removed = [tid for tid in batch if tid not in remaining]
-                if failure is not None and not batch_removed and not transferred:
-                    raise ValueError("Transfer failed. All selected veterans are still on your roster.") from failure
+                raw_latest, latest_session = self._apply_verified_trained_charas(client, direct_updated)
+                batch_removed = [tid for tid in batch if tid not in returned_ids]
                 transferred.extend(batch_removed)
-                expected_ids = remaining
-                if failure is not None:
-                    partial_error = str(failure)
-                    break
+                expected_ids = returned_ids
                 if len(batch_removed) < len(batch):
                     break
-            after = self._roster_payload(raw_latest, latest_session)
-            after["transferred"] = transferred
-            if partial_error:
-                after["partial_error"] = partial_error
-            return after
+                continue
+            try:
+                raw_after, after_session = self._veterans_account(True, sync_account=False)
+            except Exception as exc:
+                if failure is not None and not getattr(failure, "ambiguous", False):
+                    if transferred:
+                        partial_error = str(failure)
+                        break
+                    raise failure from exc
+                raise ValueError("Transfer status unknown. Refresh your roster before trying again.") from exc
+            after_payload = self._roster_payload(raw_after, after_session)
+            remaining = {v["trained_chara_id"] for v in after_payload["veterans"]}
+            if expected_ids - set(batch) - remaining:
+                raise ValueError("Transfer status unknown. Refresh your roster before trying again.")
+            raw_latest, latest_session = raw_after, after_session
+            batch_removed = [tid for tid in batch if tid not in remaining]
+            if failure is not None and not batch_removed and not transferred:
+                raise ValueError("Transfer failed. All selected veterans are still on your roster.") from failure
+            transferred.extend(batch_removed)
+            expected_ids = remaining
+            if failure is not None:
+                partial_error = str(failure)
+                break
+            if len(batch_removed) < len(batch):
+                break
+        after = self._roster_payload(raw_latest, latest_session)
+        after["transferred"] = transferred
+        if partial_error:
+            after["partial_error"] = partial_error
+        return after
 
     def _veterans_account(self, refresh: bool, *, sync_account: bool = True) -> tuple[dict[str, Any], str]:
         with self._lock:
@@ -1704,6 +1961,7 @@ class SweepyAppState:
             payload = build_veterans_export(raw)
         else:
             with self._auth_lock:
+                self._assert_not_updating()
                 raw, _ = self._veterans_account(True)
                 payload = build_veterans_export(raw)
         return {
@@ -1730,6 +1988,7 @@ class SweepyAppState:
         return {"ok": True, "dailies": snap}
 
     def set_dailies_config(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._assert_not_updating(settings_only=True)
         patch = body.get("config") if isinstance(body.get("config"), dict) else body
         if not isinstance(patch, dict):
             raise ValueError("Invalid dailies config payload")
@@ -1738,6 +1997,7 @@ class SweepyAppState:
 
     def start_dailies(self, body: dict[str, Any]) -> dict[str, Any]:
         with self._auth_lock:
+            self._assert_not_updating()
             with self._lock:
                 client = self._client
                 raw_acc = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
@@ -1793,6 +2053,7 @@ class SweepyAppState:
             backup.unlink(missing_ok=True)
 
     def close(self) -> None:
+        self.updater.close()
         self._teardown(forget_credentials=False)
 
 
@@ -1809,16 +2070,59 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
             return False
 
         def _validate_local_request(self, *, is_post: bool = False) -> bool:
-            host_hdr = _host_without_port(self.headers.get("Host", ""))
-            if not host_hdr or host_hdr not in _ALLOWED_LOCAL_HOSTS:
+            host_vals = self.headers.get_all("Host") or []
+            bound_port = int(getattr(self.server, "server_port", 0) or 0)
+            if len(host_vals) != 1:
                 return self._reject("Forbidden Host header")
+            if bound_port > 0:
+                if not _host_matches_bound_port(host_vals[0], bound_port):
+                    return self._reject("Forbidden Host header")
+            else:
+                host_hdr = _host_without_port(host_vals[0])
+                if not host_hdr or host_hdr not in _ALLOWED_LOCAL_HOSTS:
+                    return self._reject("Forbidden Host header")
             if is_post:
-                origin = self.headers.get("Origin", "")
-                if origin and not _origin_is_local(origin):
+                origin_vals = self.headers.get_all("Origin") or []
+                if len(origin_vals) > 1:
                     return self._reject("Forbidden Origin header")
-                fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().casefold()
+                origin = origin_vals[0] if origin_vals else ""
+                if origin and not _origin_is_local(origin, bound_port=bound_port if bound_port > 0 else None):
+                    return self._reject("Forbidden Origin header")
+                fetch_vals = self.headers.get_all("Sec-Fetch-Site") or []
+                if len(fetch_vals) > 1:
+                    return self._reject("Cross-site request rejected")
+                fetch_site = (fetch_vals[0] if fetch_vals else "").strip().casefold()
                 if fetch_site and fetch_site not in _ALLOWED_FETCH_SITES:
                     return self._reject("Cross-site request rejected")
+            return True
+
+        def _validate_update_request(self, *, is_post: bool = False, require_token: bool = False) -> bool:
+            host_vals = self.headers.get_all("Host") or []
+            bound_port = int(getattr(self.server, "server_port", 0) or 0)
+            if len(host_vals) != 1 or not _host_matches_bound_port(host_vals[0], bound_port):
+                return self._reject("Forbidden Host header")
+            fetch_vals = self.headers.get_all("Sec-Fetch-Site") or []
+            if len(fetch_vals) > 1:
+                return self._reject("Cross-site request rejected")
+            fetch_site = (fetch_vals[0] if fetch_vals else "").strip().casefold()
+            if fetch_site and fetch_site not in _ALLOWED_FETCH_SITES:
+                return self._reject("Cross-site request rejected")
+            if is_post:
+                origin_vals = self.headers.get_all("Origin") or []
+                if len(origin_vals) > 1:
+                    return self._reject("Forbidden Origin header")
+                origin = origin_vals[0] if origin_vals else ""
+                if origin and not _origin_matches_bound_port(origin, bound_port):
+                    return self._reject("Forbidden Origin header")
+                media_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().casefold()
+                if media_type != "application/json":
+                    return self._reject("Content-Type must be application/json")
+                if (self.headers.get("X-Sweepy-Update") or "").strip() != "1":
+                    return self._reject("Missing update confirmation header")
+                if require_token:
+                    provided = (self.headers.get("X-Sweepy-Update-Token") or "").strip()
+                    if not provided or not hmac.compare_digest(provided, app_state.update_token):
+                        return self._reject("Invalid update token")
             return True
 
         def _send_bytes(
@@ -1829,11 +2133,17 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
             *,
             cache_control: str = "no-store",
             extra_headers: dict[str, str] | None = None,
+            close_after: bool = False,
+            flush_now: bool = False,
         ) -> None:
+            if close_after:
+                self.close_connection = True
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", cache_control)
+            if close_after:
+                self.send_header("Connection", "close")
             for name, value in _SECURITY_HEADERS.items():
                 self.send_header(name, value)
             if extra_headers:
@@ -1841,13 +2151,29 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                     self.send_header(name, value)
             self.end_headers()
             try:
-                self.wfile.write(data)
-            except (BrokenPipeError, ConnectionResetError):
+                if data:
+                    self.wfile.write(data)
+                if flush_now:
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
                 self.close_connection = True
 
-        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        def _send_json(
+            self,
+            status: int,
+            payload: dict[str, Any],
+            *,
+            close_after: bool = False,
+            flush_now: bool = False,
+        ) -> None:
             encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self._send_bytes(status, "application/json; charset=utf-8", encoded)
+            self._send_bytes(
+                status,
+                "application/json; charset=utf-8",
+                encoded,
+                close_after=close_after,
+                flush_now=flush_now,
+            )
 
         def _proxy_uql_translate(self, body: dict[str, Any]) -> None:
             payload = _build_uql_payload(body)
@@ -1903,11 +2229,15 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
             except HTTPError as exc:
                 err_body = b""
                 try:
-                    err_body = exc.read(8192)
-                except Exception:
-                    err_body = b""
-                retry_hdr = str(exc.headers.get("Retry-After") or "") if exc.headers else ""
-                status, err_payload, retry_after = _uql_upstream_error(exc.code, err_body, retry_hdr)
+                    try:
+                        err_body = exc.read(8192)
+                    except Exception:
+                        err_body = b""
+                    retry_hdr = str(exc.headers.get("Retry-After") or "") if exc.headers else ""
+                    err_code = exc.code
+                finally:
+                    exc.close()
+                status, err_payload, retry_after = _uql_upstream_error(err_code, err_body, retry_hdr)
                 if status == 429 and retry_after > 0:
                     app_state.uql_sync_key_cooldown(api_key, retry_after)
                 extra = {"Retry-After": str(retry_after)} if status == 429 and retry_after > 0 else None
@@ -2022,11 +2352,15 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
             except HTTPError as exc:
                 err_body = b""
                 try:
-                    err_body = exc.read(8192)
-                except Exception:
-                    err_body = b""
-                retry_hdr = str(exc.headers.get("Retry-After") or "") if exc.headers else ""
-                status, err_payload, retry_after = _uql_upstream_error(exc.code, err_body, retry_hdr)
+                    try:
+                        err_body = exc.read(8192)
+                    except Exception:
+                        err_body = b""
+                    retry_hdr = str(exc.headers.get("Retry-After") or "") if exc.headers else ""
+                    err_code = exc.code
+                finally:
+                    exc.close()
+                status, err_payload, retry_after = _uql_upstream_error(err_code, err_body, retry_hdr)
                 if status == 429 and retry_after > 0:
                     app_state.uql_sync_key_cooldown(api_key, retry_after)
                 extra = {"Retry-After": str(retry_after)} if status == 429 and retry_after > 0 else None
@@ -2046,6 +2380,18 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
             except Exception:
                 self._send_json(502, {"ok": False, "error": "uql_upstream", "detail": "UQL translation failed. Raw UQL still works locally."})
 
+        def _send_index_html(self, path: Path) -> None:
+            if not path.is_file():
+                self._send_json(404, {"ok": False, "error": "Not found"})
+                return
+            html = path.read_text(encoding="utf-8")
+            bid = app_state.boot_id
+            html = html.replace('href="styles.css"', f'href="styles.css?v={bid}"')
+            html = html.replace('src="uql.js"', f'src="uql.js?v={bid}" data-asset-src="uql.js"')
+            html = html.replace('src="veterans.js"', f'src="veterans.js?v={bid}" data-asset-src="veterans.js"')
+            html = html.replace('src="app.js"', f'src="app.js?v={bid}" data-asset-src="app.js"')
+            self._send_bytes(200, "text/html; charset=utf-8", html.encode("utf-8"), cache_control="no-store")
+
         def _send_file(self, path: Path | None) -> None:
             target = path if (path is not None and path.is_file()) else None
             if target is None:
@@ -2054,8 +2400,19 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
             ext = target.suffix.lower()
             ctype = _MIME_OVERRIDES.get(ext) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
             data = target.read_bytes()
-            cache = "public, max-age=300" if ext in (".png", ".webp", ".woff2") else "no-store"
-            self._send_bytes(200, ctype, data, cache_control=cache)
+            if ext in (".png", ".webp", ".woff2", ".svg", ".ico"):
+                etag = f'W/"{app_state.boot_id}-{len(data)}"'
+                if _etag_matches(self.headers.get("If-None-Match", ""), etag):
+                    self.send_response(304)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("ETag", etag)
+                    for name, value in _SECURITY_HEADERS.items():
+                        self.send_header(name, value)
+                    self.end_headers()
+                    return
+                self._send_bytes(200, ctype, data, cache_control="no-cache", extra_headers={"ETag": etag})
+                return
+            self._send_bytes(200, ctype, data, cache_control="no-store")
 
         def _send_subdir_file(self, subdir: str, fname: str, ext: str) -> None:
             if not fname or "/" in fname or "\\" in fname or ".." in fname or not fname.endswith(ext):
@@ -2091,13 +2448,30 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
             return parsed
 
         def do_GET(self) -> None:
-            if not self._validate_local_request(is_post=False):
-                return
             target = urlsplit(self.path)
             path = target.path
+            if path == "/api/health":
+                if not self._validate_update_request(is_post=False):
+                    return
+                self._send_json(200, app_state.health_payload())
+                return
+            if path == "/api/update":
+                if not self._validate_update_request(is_post=False):
+                    return
+                snap = app_state.updater.snapshot(trigger_background=False)
+                restarting = snap.get("state") == STATE_RESTARTING
+                self._send_json(
+                    200,
+                    {"ok": True, "update": snap, "update_token": app_state.update_token},
+                    close_after=restarting,
+                    flush_now=restarting,
+                )
+                return
+            if not self._validate_local_request(is_post=False):
+                return
 
             if path in ("/", "/index.html"):
-                self._send_file(app_state.public_dir / "index.html")
+                self._send_index_html(app_state.public_dir / "index.html")
                 return
             if path == "/styles.css":
                 self._send_file(app_state.public_dir / "styles.css")
@@ -2159,8 +2533,21 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                 return
             try:
                 if path == "/api/session":
+                    fetch_vals = self.headers.get_all("Sec-Fetch-Site") or []
+                    if len(fetch_vals) > 1:
+                        self._reject("Cross-site request rejected")
+                        return
+                    fetch_site = (fetch_vals[0] if fetch_vals else "").strip().casefold()
+                    if fetch_site and fetch_site not in _ALLOWED_FETCH_SITES:
+                        self._reject("Cross-site request rejected")
+                        return
                     fresh = parse_qs(target.query).get("fresh") == ["1"]
                     self._send_json(200, app_state.session_payload(refresh=fresh))
+                    return
+                if path == "/api/skills/meta":
+                    from sweepy.skill_shop import terminal_skill_meta
+
+                    self._send_json(200, {"ok": True, "meta": terminal_skill_meta()})
                     return
                 if path == "/api/career/runner":
                     self._send_json(200, app_state.runner_status())
@@ -2224,6 +2611,9 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                         return
                     self._send_json(200, export)
                     return
+            except UpdateBusyError as exc:
+                self._send_json(409, {"ok": False, "error": "update_in_progress", "detail": str(exc)})
+                return
             except CareerBusyError as exc:
                 self._send_json(409, {"ok": False, "error": "career_running", "detail": str(exc)})
                 return
@@ -2247,9 +2637,71 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
             self._send_json(status, payload)
 
         def do_POST(self) -> None:
+            path = urlsplit(self.path).path
+            if path.startswith("/api/update/"):
+                require_tok = path in ("/api/update/apply", "/api/update/cancel")
+                if not self._validate_update_request(is_post=True, require_token=require_tok):
+                    return
+                try:
+                    body = self._read_json_body()
+                    if path == "/api/update/check":
+                        status, snap = app_state.updater.request_check(
+                            force=bool(body.get("force", False)),
+                            user_initiated=True,
+                        )
+                        self._send_json(status, {"ok": True, "update": snap, "update_token": app_state.update_token})
+                        return
+                    if path == "/api/update/apply":
+                        if body.get("confirm") is not True:
+                            self._send_json(
+                                400,
+                                {
+                                    "ok": False,
+                                    "error": "confirm_required",
+                                    "detail": "Explicit update confirmation is required.",
+                                },
+                            )
+                            return
+                        expected_target = str(body.get("expected_target") or "").strip() or None
+                        status, payload = app_state.updater.request_apply(expected_target=expected_target)
+                        if status in (200, 202):
+                            payload["update_token"] = app_state.update_token
+                        self._send_json(
+                            status,
+                            payload,
+                            close_after=(status in (200, 202)),
+                            flush_now=(status in (200, 202)),
+                        )
+                        return
+                    if path == "/api/update/dismiss":
+                        snap = app_state.updater.dismiss(str(body.get("target_id") or ""))
+                        self._send_json(200, {"ok": True, "update": snap})
+                        return
+                    if path == "/api/update/cancel":
+                        status, payload = app_state.updater.cancel()
+                        self._send_json(status, payload)
+                        return
+                except ValueError as exc:
+                    redacted = _redact_for_log(str(exc), Path(__file__).resolve().parent.parent)
+                    self._send_json(400, {"ok": False, "error": redacted})
+                    return
+                except Exception as exc:
+                    redacted = _redact_for_log(str(exc), Path(__file__).resolve().parent.parent)
+                    print(f"sweepy: update route error: {redacted}", file=sys.stderr)
+                    self._send_json(
+                        500,
+                        {
+                            "ok": False,
+                            "error": "internal_error",
+                            "detail": "An unexpected error occurred.",
+                        },
+                    )
+                    return
+                self._send_json(404, {"ok": False, "error": f"Unknown route: {path}"})
+                return
+
             if not self._validate_local_request(is_post=True):
                 return
-            path = urlsplit(self.path).path
             if not sweepy_config.UQL_ENABLED and (path == "/api/uql" or path.startswith("/api/uql/")):
                 self._send_json(403, {"ok": False, "error": "uql_sealed", "detail": "UQL is not available"})
                 return
@@ -2296,6 +2748,12 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                 if path == "/api/settings/parent":
                     self._send_json(200, app_state.set_parent_config(body))
                     return
+                if path == "/api/settings/score":
+                    self._send_json(200, app_state.set_score_config(body))
+                    return
+                if path == "/api/settings/loop":
+                    self._send_json(200, app_state.set_loop_config(body))
+                    return
                 if path == "/api/career/runner/burn_clocks":
                     self._send_json(200, app_state.set_burn_clocks(body))
                     return
@@ -2328,6 +2786,9 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                 if path == "/api/uql/stream":
                     self._proxy_uql_stream(body)
                     return
+            except UpdateBusyError as exc:
+                self._send_json(409, {"ok": False, "error": "update_in_progress", "detail": str(exc)})
+                return
             except CareerBusyError as exc:
                 self._send_json(409, {"ok": False, "error": "career_running", "detail": str(exc)})
                 return
@@ -2351,8 +2812,11 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
 
 
 def _run_quiet(args: list[str]) -> str:
+    kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 5.0}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        done = subprocess.run(args, capture_output=True, text=True, timeout=5.0)
+        done = subprocess.run(args, **kwargs)
     except (OSError, subprocess.SubprocessError):
         return ""
     return done.stdout or ""
@@ -2437,7 +2901,12 @@ def _terminate(pid: int, *, force: bool) -> None:
     if os.name == "nt":
         args = ["taskkill", "/PID", str(pid)] + (["/F"] if force else [])
         try:
-            subprocess.run(args, capture_output=True, timeout=10.0)
+            subprocess.run(
+                args,
+                capture_output=True,
+                timeout=10.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
         except (OSError, subprocess.SubprocessError):
             return
         return
@@ -2456,10 +2925,13 @@ def _port_released(port: int, timeout: float) -> bool:
     return False
 
 
-def _reclaim_port(port: int) -> bool:
+def _reclaim_port(port: int, *, expected_pid: int | None = None) -> bool:
     victims = [
         pid for pid in _listener_pids(port)
-        if pid != os.getpid() and _is_sweepy_process(pid)
+        if pid != os.getpid() and (
+            (expected_pid is not None and pid == expected_pid)
+            or _is_sweepy_process(pid)
+        )
     ]
     if not victims:
         return False
@@ -2474,20 +2946,48 @@ def _reclaim_port(port: int) -> bool:
     return True
 
 
+def _is_addr_in_use(exc: OSError) -> bool:
+    wsa_in_use = getattr(errno, "WSAEADDRINUSE", 10048)
+    return exc.errno in (errno.EADDRINUSE, wsa_in_use) or getattr(exc, "winerror", None) == 10048
+
+
 class _LocalThreadingHTTPServer(ThreadingHTTPServer):
     block_on_close = False
+    daemon_threads = True
+    allow_reuse_address = os.name != "nt"
 
 
-def _bind_local(host: str, port: int, handler_cls: type[BaseHTTPRequestHandler]) -> ThreadingHTTPServer:
-    try:
-        return _LocalThreadingHTTPServer((host, port), handler_cls)
-    except OSError as exc:
-        if exc.errno != errno.EADDRINUSE:
-            raise
-        if not _reclaim_port(port):
-            holders = ", ".join(str(pid) for pid in _listener_pids(port)) or "unknown"
-            raise OSError(errno.EADDRINUSE, f"port {port} is held by another process (pid {holders})") from exc
-        return _LocalThreadingHTTPServer((host, port), handler_cls)
+def _bind_local(
+    host: str,
+    port: int,
+    handler_cls: type[BaseHTTPRequestHandler],
+    *,
+    restarted: bool = False,
+    expected_pid: int | None = None,
+) -> ThreadingHTTPServer:
+    attempts = _RESTART_BIND_ATTEMPTS if restarted else 2
+    delay = _RESTART_BIND_DELAY_SECONDS if restarted else 0.1
+    last_exc: OSError | None = None
+    for idx in range(attempts):
+        try:
+            return _LocalThreadingHTTPServer((host, port), handler_cls)
+        except OSError as exc:
+            if not _is_addr_in_use(exc):
+                raise
+            last_exc = exc
+            if idx + 1 < attempts:
+                time.sleep(delay)
+    if not _reclaim_port(port, expected_pid=expected_pid):
+        holders = ", ".join(str(pid) for pid in _listener_pids(port)) or "unknown"
+        raise OSError(errno.EADDRINUSE, f"port {port} is held by another process (pid {holders})") from last_exc
+    for idx in range(5):
+        try:
+            return _LocalThreadingHTTPServer((host, port), handler_cls)
+        except OSError as exc:
+            if not _is_addr_in_use(exc) or idx == 4:
+                raise
+            time.sleep(0.1)
+    raise OSError(errno.EADDRINUSE, f"port {port} remained busy after reclaim") from last_exc
 
 
 class SweepyWebServer:
@@ -2499,21 +2999,68 @@ class SweepyWebServer:
         app_state: SweepyAppState | None = None,
         config: RuntimeConfig | None = None,
         public_dir: Path | str | None = None,
+        restarted: bool = False,
+        expected_parent_pid: int | None = None,
+        auto_update_check: bool = False,
+        runtime_dir_arg: str | None = None,
+        api_url_arg: str | None = None,
     ) -> None:
-        self.state = app_state if app_state is not None else SweepyAppState(config=config, public_dir=public_dir)
+        self.state = (
+            app_state
+            if app_state is not None
+            else SweepyAppState(config=config, public_dir=public_dir, auto_update_check=auto_update_check)
+        )
         handler_cls = _make_handler_class(self.state)
-        self.httpd = _bind_local(host, int(port), handler_cls)
+        self.httpd = _bind_local(
+            host,
+            int(port),
+            handler_cls,
+            restarted=restarted,
+            expected_pid=expected_parent_pid,
+        )
         self.host = str(self.httpd.server_address[0])
         self.port = int(self.httpd.server_address[1])
         self._close_lock = threading.Lock()
         self._closed = False
+        self._pending_restart: dict[str, Any] | None = None
+
+        cli_args = ["--port", str(self.port), "--no-browser"]
+        if runtime_dir_arg:
+            cli_args.extend(["--runtime-dir", str(Path(runtime_dir_arg).expanduser().resolve())])
+        if api_url_arg:
+            cli_args.extend(["--api-url", str(api_url_arg)])
+        restart_cmd = [os.path.abspath(sys.executable), "-m", "sweepy.cli", *cli_args]
+        self.state.updater.configure_restart(
+            port=self.port,
+            restart_cmd=restart_cmd,
+            cli_args=cli_args,
+            restart_callback=self.request_restart,
+        )
 
     @property
     def url(self) -> str:
         return f"http://{self.host}:{self.port}"
 
+    @property
+    def pending_restart(self) -> dict[str, Any] | None:
+        with self._close_lock:
+            return dict(self._pending_restart) if isinstance(self._pending_restart, dict) else None
+
+    def request_restart(self, plan: dict[str, Any]) -> None:
+        with self._close_lock:
+            if self._closed or self._pending_restart is not None:
+                return
+            self._pending_restart = dict(plan)
+        self.state._restarting_flag = True
+
+        def _trigger() -> None:
+            time.sleep(_RESTART_FLUSH_GRACE_SECONDS)
+            self.stop_serving()
+
+        threading.Thread(target=_trigger, name="sweepy-restart-trigger", daemon=True).start()
+
     def serve_forever(self) -> None:
-        self.httpd.serve_forever()
+        self.httpd.serve_forever(poll_interval=0.1)
 
     def stop_serving(self) -> None:
         self.httpd.shutdown()

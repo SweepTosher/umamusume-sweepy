@@ -7,11 +7,14 @@ import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
@@ -33,13 +36,16 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.graphics.Insets
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import top.mayano.sweepy.core.JsonCodec
+import top.mayano.sweepy.core.buildSafeReleaseUrl
 import java.io.ByteArrayInputStream
+import java.net.URI
 import java.util.Locale
 import kotlin.math.round
 
@@ -49,8 +55,9 @@ class MainActivity : ComponentActivity() {
     private var firstPaintReady = false
     private var initialLoadComplete = false
     private var backInFlight = false
-    private var activityResumed = false
+    @Volatile private var activityResumed = false
     private var notifPromptedThisSession = false
+    @Volatile private var currentWebViewUrl: String? = null
     private var insetTopCssPx = 0f
     private var insetRightCssPx = 0f
     private var insetBottomCssPx = 0f
@@ -68,6 +75,26 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.CreateDocument("application/json")
     ) { uri: Uri? -> writePendingExport(uri) }
 
+    private val updateConfirmLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { _ ->
+        SweepyApplication.withRuntime(this) { rt ->
+            rt.updater.onConfirmActivityReturned()
+        }
+    }
+
+    internal fun launchUpdateConfirmIntent(intent: Intent): Boolean {
+        if (!activityResumed || isFinishing || isDestroyed) return false
+        return runCatching {
+            if ((intent.flags and Intent.FLAG_ACTIVITY_NEW_TASK) == 0) {
+                updateConfirmLauncher.launch(intent)
+            } else {
+                startActivity(intent)
+            }
+            true
+        }.getOrDefault(false)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
         val splashStartMs = SystemClock.uptimeMillis()
@@ -83,8 +110,9 @@ class MainActivity : ComponentActivity() {
         SweepyApplication.ensureRuntimeAsync(this)
 
         val initialBg = if (savedInstanceState == null) SPLASH_BG_COLOR else BG_COLOR
-        initialLoadComplete = savedInstanceState != null
         webView = createWebView(initialBg)
+        val upgraded = clearWebViewCacheIfUpgraded(webView)
+        initialLoadComplete = !upgraded && savedInstanceState != null
         container = FrameLayout(this).apply {
             setBackgroundColor(initialBg)
             layoutParams = FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)
@@ -96,7 +124,7 @@ class MainActivity : ComponentActivity() {
         setContentView(container)
         ViewCompat.requestApplyInsets(container)
 
-        restoreOrLoadWebView(savedInstanceState)
+        restoreOrLoadWebView(if (upgraded) null else savedInstanceState)
         registerBackNavigation()
     }
 
@@ -122,10 +150,16 @@ class MainActivity : ComponentActivity() {
         if (runtimeIfReady()?.engine?.automationRunning == true) {
             requestNotificationsIfNeeded()
         }
+        SweepyApplication.withRuntime(this) { rt ->
+            if (activityResumed && !isFinishing && !isDestroyed) {
+                rt.updater.onActivityResumed(this)
+            }
+        }
     }
 
     override fun onPause() {
         activityResumed = false
+        runtimeIfReady()?.updater?.onActivityPaused(this)
         SweepyApplication.clearAutomationStartedHandler(this, this)
         if (::webView.isInitialized) webView.onPause()
         super.onPause()
@@ -133,6 +167,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         activityResumed = false
+        currentWebViewUrl = null
+        runtimeIfReady()?.updater?.onActivityPaused(this)
         SweepyApplication.clearAutomationStartedHandler(this, this)
         if (::webView.isInitialized) {
             webView.stopLoading()
@@ -153,6 +189,44 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun runtimeIfReady(): SweepyRuntime? = SweepyApplication.runtimeIfReady(this)
+
+    private fun clearWebViewCacheIfUpgraded(view: WebView): Boolean {
+        val prefs = getSharedPreferences(WEBVIEW_META_PREFS, MODE_PRIVATE)
+        val pkgInfo = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+        }.getOrNull() ?: return false
+        val stamp = "${PackageInfoCompat.getLongVersionCode(pkgInfo)}:${pkgInfo.lastUpdateTime}"
+        val prev = prefs.getString(KEY_LAST_APK_STAMP, null)
+        if (prev == stamp) return false
+        view.clearCache(true)
+        prefs.edit().putString(KEY_LAST_APK_STAMP, stamp).apply()
+        return true
+    }
+
+    private fun isLoopbackWebUrl(url: String?, expectedPort: Int): Boolean {
+        if (url.isNullOrBlank()) return false
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase(Locale.US)
+        if (scheme != "http") return false
+        if (!uri.rawUserInfo.isNullOrEmpty()) return false
+        val host = uri.host?.lowercase(Locale.US) ?: return false
+        if (host.endsWith(".")) return false
+        return (host == "127.0.0.1" || host == "localhost") &&
+            uri.port == expectedPort
+    }
+
+    private fun isSafeBridgeCaller(requireForeground: Boolean): Boolean {
+        val rt = runtimeIfReady() ?: return false
+        if (isFinishing || isDestroyed || !::webView.isInitialized) return false
+        if (requireForeground && !activityResumed) return false
+        val url = if (Looper.myLooper() == Looper.getMainLooper()) webView.url else currentWebViewUrl
+        return isLoopbackWebUrl(url, rt.server.port)
+    }
 
     private fun configureEdgeToEdgeChrome() {
         enableEdgeToEdge(
@@ -293,9 +367,11 @@ class MainActivity : ComponentActivity() {
                 savedUrl == rt.server.url &&
                 webView.restoreState(savedBundle) != null
             if (restored) {
+                currentWebViewUrl = webView.url ?: savedUrl
                 firstPaintReady = true
                 injectAndroidInsets()
             } else {
+                currentWebViewUrl = rt.server.url
                 webView.loadUrl(rt.server.url)
             }
         }
@@ -316,6 +392,7 @@ class MainActivity : ComponentActivity() {
 
         SweepyApplication.withRuntime(this) { rt ->
             if (!isFinishing && !isDestroyed && ::webView.isInitialized && webView === fresh) {
+                currentWebViewUrl = rt.server.url
                 fresh.loadUrl(rt.server.url)
             }
         }
@@ -415,9 +492,16 @@ class MainActivity : ComponentActivity() {
             return true
         }
 
+        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+            super.onPageStarted(view, url, favicon)
+            if (view == null || !::webView.isInitialized || view !== webView) return
+            currentWebViewUrl = url
+        }
+
         override fun onPageCommitVisible(view: WebView?, url: String?) {
             super.onPageCommitVisible(view, url)
             if (view == null || !::webView.isInitialized || view !== webView) return
+            currentWebViewUrl = url
             firstPaintReady = true
             injectAndroidInsets(view)
         }
@@ -425,6 +509,7 @@ class MainActivity : ComponentActivity() {
         override fun onPageFinished(view: WebView?, url: String?) {
             super.onPageFinished(view, url)
             if (view == null || !::webView.isInitialized || view !== webView) return
+            currentWebViewUrl = url
             firstPaintReady = true
             if (!initialLoadComplete) {
                 initialLoadComplete = true
@@ -520,9 +605,10 @@ class MainActivity : ComponentActivity() {
         notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
-    private inner class AndroidJsBridge {
+    internal inner class AndroidJsBridge {
         @JavascriptInterface
         fun saveJson(filename: String?, jsonText: String?) {
+            if (!isSafeBridgeCaller(requireForeground = true)) return
             if (!jsonText.isNullOrBlank()) {
                 launchExportPicker(filenameOverride = filename, rawJsonText = jsonText)
             }
@@ -531,8 +617,47 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface
         fun requestNotifications() {
             runOnUiThread {
-                if (activityResumed && !isFinishing && !isDestroyed) {
+                if (isSafeBridgeCaller(requireForeground = true)) {
                     requestNotificationsIfNeeded()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun getBridgeToken(): String {
+            val rt = runtimeIfReady() ?: return ""
+            if (!isSafeBridgeCaller(requireForeground = false)) return ""
+            return rt.bridgeToken
+        }
+
+        @JavascriptInterface
+        fun openUnknownSourcesSettings() {
+            runOnUiThread {
+                if (!isSafeBridgeCaller(requireForeground = true)) return@runOnUiThread
+                val updater = runtimeIfReady()?.updater
+                updater?.markPendingPermissionGrant()
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName"),
+                )
+                try {
+                    startActivity(intent)
+                } catch (_: Exception) {
+                    updater?.rollbackPendingPermissionGrant()
+                    Toast.makeText(this@MainActivity, R.string.err_no_external_app, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun openLatestReleasePage() {
+            runOnUiThread {
+                if (!isSafeBridgeCaller(requireForeground = true)) return@runOnUiThread
+                val tag = runtimeIfReady()?.engine?.verifiedLatestReleaseTag()
+                val safeUrl = buildSafeReleaseUrl(tag)
+                val uri = Uri.parse(safeUrl)
+                if (uri.scheme == "https" && uri.host == "github.com") {
+                    openExternalUri(uri)
                 }
             }
         }
@@ -541,6 +666,8 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val LOG_TAG = "SweepyWebView"
         private const val STATE_SERVER_URL = "sweepyServerUrl"
+        private const val WEBVIEW_META_PREFS = "sweepy_webview_meta"
+        private const val KEY_LAST_APK_STAMP = "last_apk_stamp"
         private const val SPLASH_MAX_HOLD_MS = 1200L
         private const val BG_COLOR = 0xFF0A0709.toInt()
         private const val SPLASH_BG_COLOR = 0xFF910028.toInt()

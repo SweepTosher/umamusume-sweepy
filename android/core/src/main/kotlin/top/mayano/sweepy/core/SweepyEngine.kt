@@ -1,5 +1,7 @@
 package top.mayano.sweepy.core
 
+import com.google.gson.Gson
+import com.google.gson.GsonBuilder
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -25,6 +27,8 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.math.round
@@ -40,19 +44,40 @@ class SweepyEngine(
         .writeTimeout(30, TimeUnit.SECONDS)
         .build(),
     val uqlUrl: String = resolveUqlUrl(),
+    val updateService: UpdateService = NoOpUpdateService,
+    val bridgeToken: String = "",
+    val appVersion: String = "7.2",
     var onRunnerStateChanged: ((Boolean) -> Unit)? = null,
 ) : Closeable {
+    val bootId: String = PrivateFiles.randomHex(16)
+    val resolvedAppVersion: String
+        get() = if (updateService !== NoOpUpdateService) {
+            updateService.buildInfo.normalizedVersion
+        } else {
+            ReleaseVersion.stripPrefix(appVersion).ifEmpty { "7.2" }
+        }
     val catalog = Catalog(assets)
     @Volatile internal var dailyRaces = newDailies()
         private set
     @Volatile var runner = newRunner()
         private set
 
+    private val veteransTransferActive = AtomicInteger(0)
+    private val careerStopping = AtomicBoolean(false)
+    private val dailiesStopping = AtomicBoolean(false)
+
     val automationRunning: Boolean get() = runner.running || dailyRaces.running
 
     fun activeDailyStatus(): Map<String, Any?>? = dailyRaces.takeIf { it.running }?.snapshot()
 
-    fun stopDailyRaces() = dailyRaces.stop()
+    fun stopDailyRaces() {
+        dailiesStopping.set(true)
+        try {
+            dailyRaces.stop()
+        } finally {
+            dailiesStopping.set(false)
+        }
+    }
 
     private fun newDailies() = DailyRaces(assets) { active -> onRunnerStateChanged?.invoke(active) }
 
@@ -67,6 +92,11 @@ class SweepyEngine(
 
     private val stateLock = Any()
     private val authLock = ReentrantLock()
+    private val authSettleLock = ReentrantLock()
+    private val authSettleCond = authSettleLock.newCondition()
+    @Volatile private var loggedInFlag: Boolean = false
+    @Volatile private var authRestoreStarted: Boolean = false
+    @Volatile private var authRestoreSettled: Boolean = false
 
     private var provider: SteamTicketProvider? = null
     private var client: UmaClient? = null
@@ -83,8 +113,192 @@ class SweepyEngine(
     private var brainProbeAtMs: Long = 0L
     private var syncedFinishedMarker: Int? = null
     private var lastQrUrl: String = ""
+    private var pendingAuthActive: Boolean = false
+    private var memoryRefreshTokenPending: Boolean = false
     private val uqlCache = LinkedHashMap<String, Pair<Long, LinkedHashMap<String, Any?>>>()
     private val uqlKeyLastAtMs = LinkedHashMap<String, Long>()
+
+    fun isLoggedIn(): Boolean = loggedInFlag
+
+    fun awaitInitialAuthSettled(initialWaitMs: Long = 3000L, totalWaitMs: Long = 15000L) {
+        if (loggedInFlag || authRestoreSettled) return
+        val startNs = System.nanoTime()
+        val initialDeadlineNs = startNs + initialWaitMs * 1_000_000L
+        val totalDeadlineNs = startNs + totalWaitMs * 1_000_000L
+        authSettleLock.withLock {
+            while (!loggedInFlag && !authRestoreSettled) {
+                val nowNs = System.nanoTime()
+                val deadlineNs = if (authRestoreStarted) totalDeadlineNs else initialDeadlineNs
+                val remNs = deadlineNs - nowNs
+                if (remNs <= 0L) break
+                try {
+                    authSettleCond.awaitNanos(remNs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+        }
+    }
+
+    private fun markAuthRestoreSettled() {
+        authRestoreSettled = true
+        authSettleLock.withLock {
+            authSettleCond.signalAll()
+        }
+    }
+
+    fun hasPendingAuth(): Boolean = synchronized(stateLock) {
+        client == null && pendingAuthActive
+    }
+
+    fun hasMemoryRefreshToken(): Boolean = synchronized(stateLock) {
+        client == null && memoryRefreshTokenPending
+    }
+
+    fun isVeteransTransferActive(): Boolean = veteransTransferActive.get() > 0
+
+    private fun requireNotUpdateApplying() {
+        if (updateService.isApplyActive()) {
+            throw UpdateBusyException(
+                code = "update_in_progress",
+                message = "Wait for the update to finish before starting this action.",
+            )
+        }
+    }
+
+    fun requireNotInstallCritical() {
+        if (updateService.isInstallCritical()) {
+            throw UpdateBusyException(
+                code = "update_in_progress",
+                message = "Wait for the update to finish before changing settings.",
+            )
+        }
+    }
+
+    private fun evaluateUpdateBlocker(checkAuthLockHeld: Boolean): UpdateBlockStatus? {
+        if (careerStopping.get() || (runner.running && runner.snapshot()["stop_requested"] == true)) {
+            return UpdateBlockStatus("career_stopping", "Wait for the career run to finish stopping before updating.")
+        }
+        if (runner.running) {
+            return UpdateBlockStatus("career_running", "Stop the active career run before updating.")
+        }
+        if (dailyRaces.running || dailiesStopping.get()) {
+            return UpdateBlockStatus("dailies_running", "Stop Dailies before updating.")
+        }
+        if (veteransTransferActive.get() > 0) {
+            return UpdateBlockStatus("veterans_transfer_active", "Wait for the veteran transfer batch to finish before updating.")
+        }
+        if (hasMemoryRefreshToken()) {
+            return UpdateBlockStatus("auth_in_progress", "Finish connecting your Steam session before updating.")
+        }
+        if (hasPendingAuth()) {
+            return UpdateBlockStatus("auth_in_progress", "Finish or cancel Steam sign-in before updating.")
+        }
+        if (checkAuthLockHeld && authLock.isLocked) {
+            return UpdateBlockStatus("auth_in_progress", "Finish or cancel Steam sign-in before updating.")
+        }
+        return null
+    }
+
+    fun healthPayload(): LinkedHashMap<String, Any?> = linkedMapOf(
+        "ok" to true,
+        "boot_id" to bootId,
+        "version" to resolvedAppVersion,
+        "platform" to "android",
+        "restarting" to updateService.isRestarting(),
+    )
+
+    fun updateSnapshot(triggerBackgroundCheck: Boolean = false): LinkedHashMap<String, Any?> {
+        val snap = updateService.snapshot(
+            bootId = bootId,
+            liveBlocker = evaluateUpdateBlocker(checkAuthLockHeld = true),
+            triggerBackgroundCheck = triggerBackgroundCheck,
+        )
+        if (updateService === NoOpUpdateService) {
+            val cur = JsonCodec.asMutableMap(snap["current"])
+            if (cur != null) {
+                cur["version"] = resolvedAppVersion
+                cur["label"] = "v$resolvedAppVersion"
+                snap["current"] = cur
+            }
+        }
+        return snap
+    }
+
+    fun updateStatusPayload(triggerBackgroundCheck: Boolean = false): LinkedHashMap<String, Any?> = linkedMapOf(
+        "ok" to true,
+        "update" to updateSnapshot(triggerBackgroundCheck = triggerBackgroundCheck),
+    )
+
+    fun checkForUpdate(force: Boolean): UpdateActionResponse = updateService.check(
+        bootId = bootId,
+        force = force,
+        userInitiated = true,
+        liveBlocker = evaluateUpdateBlocker(checkAuthLockHeld = true),
+    )
+
+    fun applyUpdate(expectedTarget: String? = null): UpdateActionResponse {
+        if (!authLock.tryLock()) {
+            val blocker = UpdateBlockStatus("auth_in_progress", "Finish or cancel Steam sign-in before updating.")
+            return UpdateActionResponse(
+                409,
+                linkedMapOf(
+                    "ok" to false,
+                    "error" to blocker.reason,
+                    "detail" to blocker.detail,
+                    "update" to updateService.snapshot(bootId, blocker, false),
+                ),
+            )
+        }
+        return try {
+            val blocker = evaluateUpdateBlocker(checkAuthLockHeld = false)
+            if (blocker != null && blocker.reason != null) {
+                UpdateActionResponse(
+                    409,
+                    linkedMapOf(
+                        "ok" to false,
+                        "error" to blocker.reason,
+                        "detail" to blocker.detail,
+                        "update" to updateService.snapshot(bootId, blocker, false),
+                    ),
+                )
+            } else {
+                updateService.apply(
+                    bootId = bootId,
+                    expectedTarget = expectedTarget,
+                    acquireApplyGate = { evaluateUpdateBlocker(checkAuthLockHeld = false) },
+                    recheckApplyGate = { recheckUpdateApplyGate() },
+                )
+            }
+        } finally {
+            authLock.unlock()
+        }
+    }
+
+    fun recheckUpdateApplyGate(): UpdateBlockStatus? {
+        if (!authLock.tryLock(2L, TimeUnit.SECONDS)) {
+            return UpdateBlockStatus("auth_in_progress", "Finish or cancel Steam sign-in before updating.")
+        }
+        return try {
+            evaluateUpdateBlocker(checkAuthLockHeld = false)
+        } finally {
+            authLock.unlock()
+        }
+    }
+
+    fun dismissUpdate(targetId: String): UpdateActionResponse = updateService.dismiss(
+        bootId = bootId,
+        targetId = targetId,
+        liveBlocker = evaluateUpdateBlocker(checkAuthLockHeld = true),
+    )
+
+    fun cancelUpdate(): UpdateActionResponse = updateService.cancel(
+        bootId = bootId,
+        liveBlocker = evaluateUpdateBlocker(checkAuthLockHeld = true),
+    )
+
+    fun verifiedLatestReleaseTag(): String? = updateService.verifiedLatestReleaseTag()
 
     private fun uqlCacheKey(payload: Map<String, Any?>): String {
         val p = (payload["prompt"] ?: "").toString().trim().lowercase().replace(Regex("\\s+"), " ")
@@ -253,6 +467,9 @@ class SweepyEngine(
                 rawAccountUtcDay = utcDayNow()
                 lastRefreshError = ""
                 dashboard = dash
+                loggedInFlag = true
+                pendingAuthActive = false
+                memoryRefreshTokenPending = false
                 if (devRec != null) deviceState = devRec
             }
             if (oldClient != null && oldClient !== umaClient) {
@@ -265,6 +482,7 @@ class SweepyEngine(
             throw t
         }
         val devSnapshot = synchronized(stateLock) { deviceState?.toMap() }
+        markAuthRestoreSettled()
         sessionPayload().apply {
             put("status", "approved")
             devSnapshot?.let { put("device_state", it) }
@@ -664,6 +882,9 @@ class SweepyEngine(
     }
 
     fun transferVeterans(body: Map<String, Any?>): Map<String, Any?> = authLock.withLock {
+        requireNotUpdateApplying()
+        veteransTransferActive.incrementAndGet()
+        try {
         val (uma, currentSession) = synchronized(stateLock) { client to rosterSession }
         check(uma != null) { "Not logged in" }
         check(body["roster_session"] == currentSession) { "Account changed. Refresh your roster." }
@@ -782,6 +1003,9 @@ class SweepyEngine(
         out["transferred"] = transferred
         if (partialError != null) out["partial_error"] = partialError
         out
+        } finally {
+            veteransTransferActive.decrementAndGet()
+        }
     }
 
     fun sessionPayload(refresh: Boolean = false): LinkedHashMap<String, Any?> {
@@ -823,6 +1047,10 @@ class SweepyEngine(
 
         return linkedMapOf(
             "ok" to true,
+            "boot_id" to bootId,
+            "version" to resolvedAppVersion,
+            "platform" to "android",
+            "update" to updateSnapshot(triggerBackgroundCheck = true),
             "account_refreshed" to refreshed,
             "refresh_error" to snapState.refreshError,
             "retry_after_seconds" to snapState.retryAfterSec,
@@ -867,6 +1095,7 @@ class SweepyEngine(
     }
 
     fun configureBrain(body: Map<String, Any?>): LinkedHashMap<String, Any?> {
+        requireNotInstallCritical()
         val apiUrl = store.loadSettings().apiUrl
         val apiKey = (body["api_key"] ?: "").toString().trim()
         if (apiKey.isEmpty()) throw IllegalArgumentException("Enter an API key")
@@ -928,6 +1157,7 @@ class SweepyEngine(
     }
 
     fun qrStart(): LinkedHashMap<String, Any?> = authLock.withLock {
+        requireNotUpdateApplying()
         requireLoggedOutForAuth("QR login")
         val prov = getProvider()
         val info = try {
@@ -938,7 +1168,11 @@ class SweepyEngine(
         val url = (info["challenge_url"] ?: "").toString()
         if (url.isEmpty()) throw IllegalStateException("Steam returned no QR URL")
         val svg = QrSvg.renderQrSvg(url)
-        synchronized(stateLock) { lastQrUrl = url }
+        synchronized(stateLock) {
+            lastQrUrl = url
+            pendingAuthActive = true
+            memoryRefreshTokenPending = false
+        }
         linkedMapOf(
             "ok" to true,
             "challenge_url" to url,
@@ -953,6 +1187,10 @@ class SweepyEngine(
         body: Map<String, Any?> = emptyMap(),
     ): LinkedHashMap<String, Any?> {
         if (body["defer_login"] == true) {
+            synchronized(stateLock) {
+                pendingAuthActive = false
+                memoryRefreshTokenPending = true
+            }
             val out = linkedMapOf<String, Any?>(
                 "ok" to true,
                 "status" to "steam_approved",
@@ -964,10 +1202,12 @@ class SweepyEngine(
             }
             return out
         }
+        synchronized(stateLock) { pendingAuthActive = false }
         return finishSteamApproval(prov)
     }
 
     fun finalizeSteamLogin(): LinkedHashMap<String, Any?> = authLock.withLock {
+        requireNotUpdateApplying()
         val already = synchronized(stateLock) { client != null && dashboard != null }
         if (already) {
             return sessionPayload().apply {
@@ -985,6 +1225,7 @@ class SweepyEngine(
     }
 
     fun credentialsStart(body: Map<String, Any?>): LinkedHashMap<String, Any?> = authLock.withLock {
+        requireNotUpdateApplying()
         requireLoggedOutForAuth("signing in")
         val username = (body["username"] ?: "").toString()
         val password = (body["password"] ?: "").toString()
@@ -994,13 +1235,18 @@ class SweepyEngine(
         } catch (exc: SteamTicketException) {
             return steamErrorPayload(exc)
         }
-        if ((res["status"] ?: "").toString() == "approved") {
+        val st = (res["status"] ?: "").toString()
+        if (st == "approved") {
             return resolveSteamApproval(prov, res, body)
+        }
+        synchronized(stateLock) {
+            pendingAuthActive = st !in setOf("rejected", "expired", "error", "cancelled")
         }
         return LinkedHashMap(res).apply { put("ok", true) }
     }
 
     fun credentialsSubmitCode(body: Map<String, Any?>): LinkedHashMap<String, Any?> = authLock.withLock {
+        requireNotUpdateApplying()
         requireLoggedOutForAuth("verifying Steam Guard")
         val code = (body["code"] ?: "").toString()
         val codeType = JsonCodec.asLongOrNull(body["code_type"])?.toInt()
@@ -1010,13 +1256,18 @@ class SweepyEngine(
         } catch (exc: SteamTicketException) {
             return steamErrorPayload(exc)
         }
-        if ((res["status"] ?: "").toString() == "approved") {
+        val st = (res["status"] ?: "").toString()
+        if (st == "approved") {
             return resolveSteamApproval(prov, res, body)
+        }
+        synchronized(stateLock) {
+            pendingAuthActive = st !in setOf("rejected", "expired", "error", "cancelled")
         }
         return LinkedHashMap(res).apply { put("ok", true) }
     }
 
     fun qrPoll(body: Map<String, Any?> = emptyMap()): LinkedHashMap<String, Any?> = authLock.withLock {
+        requireNotUpdateApplying()
         val prov = getProvider()
         val res = try {
             prov.pollQrSession()
@@ -1026,6 +1277,11 @@ class SweepyEngine(
         val st = (res["status"] ?: "pending").toString()
         if (st == "approved") {
             return resolveSteamApproval(prov, res, body)
+        }
+        if (st in setOf("expired", "rejected", "error", "cancelled")) {
+            synchronized(stateLock) { pendingAuthActive = false }
+        } else {
+            synchronized(stateLock) { pendingAuthActive = true }
         }
         val challengeUrl = (res["challenge_url"] ?: "").toString()
         val out = linkedMapOf<String, Any?>(
@@ -1046,44 +1302,53 @@ class SweepyEngine(
     }
 
     fun restoreSession(body: Map<String, Any?> = emptyMap()): LinkedHashMap<String, Any?> {
+        authSettleLock.withLock {
+            authRestoreStarted = true
+            authSettleCond.signalAll()
+        }
         val bodyKey = (body["api_key"] ?: "").toString().trim()
         val rawDev = JsonCodec.asMap(body["device"])
         val bodyToken = (body["refresh_token"] ?: "").toString().trim()
-        return authLock.withLock {
-            val logged = synchronized(stateLock) { client != null && dashboard != null }
-            if (logged) return sessionPayload()
-            if (rawDev != null) {
-                runCatching { DeviceIdentity.recordFromMap(rawDev) }.getOrNull()?.let { rec ->
-                    synchronized(stateLock) {
-                        if (deviceState == null || deviceState?.steamIdHash != rec.steamIdHash) {
-                            deviceState = rec
+        try {
+            return authLock.withLock {
+                requireNotUpdateApplying()
+                val logged = synchronized(stateLock) { client != null && dashboard != null }
+                if (logged) return sessionPayload()
+                if (rawDev != null) {
+                    runCatching { DeviceIdentity.recordFromMap(rawDev) }.getOrNull()?.let { rec ->
+                        synchronized(stateLock) {
+                            if (deviceState == null || deviceState?.steamIdHash != rec.steamIdHash) {
+                                deviceState = rec
+                            }
                         }
                     }
                 }
-            }
-            if (bodyKey.isNotEmpty() && store.loadSettings().apiKey.isEmpty()) {
-                store.setApiKey(bodyKey)
-            }
-            val token = bodyToken.ifEmpty { store.readRefreshToken() ?: "" }
-            if (token.isEmpty()) {
-                return linkedMapOf("ok" to true, "restored" to false, "reason" to "no_saved_token")
-            }
-            val prov = getProvider(token)
-            try {
-                val payload = completeUmaLogin(prov)
-                payload["restored"] = true
-                payload
-            } catch (exc: Exception) {
-                var toClose: SteamTicketProvider? = null
-                synchronized(stateLock) {
-                    if (provider === prov && client == null) {
-                        provider = null
-                        toClose = prov
-                    }
+                if (bodyKey.isNotEmpty() && store.loadSettings().apiKey.isEmpty()) {
+                    store.setApiKey(bodyKey)
                 }
-                toClose?.close()
-                linkedMapOf("ok" to true, "restored" to false, "reason" to (exc.message ?: "restore failed"))
+                val token = bodyToken.ifEmpty { store.readRefreshToken() ?: "" }
+                if (token.isEmpty()) {
+                    return linkedMapOf("ok" to true, "restored" to false, "reason" to "no_saved_token")
+                }
+                val prov = getProvider(token)
+                try {
+                    val payload = completeUmaLogin(prov)
+                    payload["restored"] = true
+                    payload
+                } catch (exc: Exception) {
+                    var toClose: SteamTicketProvider? = null
+                    synchronized(stateLock) {
+                        if (provider === prov && client == null) {
+                            provider = null
+                            toClose = prov
+                        }
+                    }
+                    toClose?.close()
+                    linkedMapOf("ok" to true, "restored" to false, "reason" to (exc.message ?: "restore failed"))
+                }
             }
+        } finally {
+            markAuthRestoreSettled()
         }
     }
 
@@ -1110,12 +1375,15 @@ class SweepyEngine(
             rawAccountUtcDay = ""
             lastRefreshError = ""
             dashboard = null
+            loggedInFlag = false
             syncedFinishedMarker = null
             if (forgetCredentials) {
                 runner = newRunner()
                 dailyRaces = newDailies()
             }
             lastQrUrl = ""
+            pendingAuthActive = false
+            memoryRefreshTokenPending = false
             uqlCache.clear()
             uqlKeyLastAtMs.clear()
         }
@@ -1131,12 +1399,14 @@ class SweepyEngine(
         }
     }
 
-    fun logout(): LinkedHashMap<String, Any?> {
+    fun logout(): LinkedHashMap<String, Any?> = authLock.withLock {
+        requireNotUpdateApplying()
         teardown(forgetCredentials = true)
-        return linkedMapOf("ok" to true, "logged_in" to false)
+        linkedMapOf("ok" to true, "logged_in" to false)
     }
 
     fun setTurnDelay(body: Map<String, Any?>): LinkedHashMap<String, Any?> {
+        requireNotInstallCritical()
         val cur = store.loadSettings().turnDelay
         val disabled = JsonCodec.asBool(body["disabled"], false)
         val minV = JsonCodec.asDouble(body["min"], cur.restoreMin)
@@ -1150,6 +1420,7 @@ class SweepyEngine(
     }
 
     fun setBurnClocks(body: Map<String, Any?>): LinkedHashMap<String, Any?> {
+        requireNotInstallCritical()
         val enabled = JsonCodec.asBool(body["burn_clocks"], false)
         store.setBurnClocks(enabled)
         runner.setBurnClocks(enabled)
@@ -1157,6 +1428,7 @@ class SweepyEngine(
     }
 
     fun setModeSelection(body: Map<String, Any?>): LinkedHashMap<String, Any?> {
+        requireNotInstallCritical()
         val settings = store.loadSettings()
         val rawScen = if (body.containsKey("scenario_id")) body["scenario_id"] else settings.selectedScenario
         val rawMode = if (body.containsKey("mode")) body["mode"] else DEFAULT_MODEL_MODE
@@ -1169,6 +1441,7 @@ class SweepyEngine(
     }
 
     fun setParentConfig(body: Map<String, Any?>): LinkedHashMap<String, Any?> {
+        requireNotInstallCritical()
         if (!anyParentFarmerUnlocked()) {
             throw ModeSealedException("Parent Farmer is not available")
         }
@@ -1222,6 +1495,7 @@ class SweepyEngine(
     }
 
     fun setCmConfig(body: Map<String, Any?>): LinkedHashMap<String, Any?> {
+        requireNotInstallCritical()
         if (!anyAceFactoryUnlocked()) {
             throw ModeSealedException("Ace Factory is not available")
         }
@@ -1260,6 +1534,7 @@ class SweepyEngine(
     }
 
     fun startDailyRaces(body: Map<String, Any?>): LinkedHashMap<String, Any?> = authLock.withLock {
+        requireNotUpdateApplying()
         val (uma, account, loadedAtMs, loadedDay) = synchronized(stateLock) {
             DailiesStartState(client, rawAccountData, rawAccountLoadedAtMs, rawAccountUtcDay)
         }
@@ -1293,6 +1568,7 @@ class SweepyEngine(
     }
 
     fun startCareerRun(body: Map<String, Any?>): LinkedHashMap<String, Any?> = authLock.withLock {
+        requireNotUpdateApplying()
         check(!dailyRaces.running) { "Stop Dailies before starting a career" }
         val (umaClient, cachedAcc) = synchronized(stateLock) {
             client to rawAccountData?.let { LinkedHashMap(it) }
@@ -1421,7 +1697,12 @@ class SweepyEngine(
     }
 
     fun stopRunner(): LinkedHashMap<String, Any?> {
-        runner.stop()
+        careerStopping.set(true)
+        try {
+            runner.stop()
+        } finally {
+            careerStopping.set(false)
+        }
         return runnerStatus()
     }
 
@@ -1442,6 +1723,8 @@ class SweepyEngine(
     }
 
     override fun close() {
+        markAuthRestoreSettled()
+        runCatching { updateService.close() }
         teardown(forgetCredentials = false)
     }
 
@@ -1518,6 +1801,7 @@ class SweepyEngine(
 class LocalHttpServer(
     private val engine: SweepyEngine,
     requestedPort: Int = 0,
+    private val bridgeToken: String = engine.bridgeToken,
 ) : Closeable {
     private val serverSocket: ServerSocket = ServerSocket().also { sock ->
         try {
@@ -1633,12 +1917,21 @@ class LocalHttpServer(
         val target = first[1]
         val version = if (first.size >= 3) first[2].uppercase() else "HTTP/1.0"
         val hdrs = LinkedHashMap<String, String>()
+        var duplicateHost = false
         for (line in lines.drop(1)) {
             if (line.isEmpty()) break
             val colon = line.indexOf(':')
             if (colon > 0) {
-                hdrs[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
+                val key = line.substring(0, colon).trim().lowercase()
+                val value = line.substring(colon + 1).trim()
+                if (key == "host" && hdrs.containsKey("host")) {
+                    duplicateHost = true
+                }
+                hdrs[key] = value
             }
+        }
+        if (duplicateHost) {
+            hdrs["host"] = "__DUPLICATE_HOST__"
         }
         if (hdrs.containsKey("transfer-encoding")) {
             return HttpRequest(method, target, version, hdrs, ByteArray(0))
@@ -1685,13 +1978,72 @@ class LocalHttpServer(
         (u.scheme == "http" || u.scheme == "https") && h in ALLOWED_LOCAL_HOSTS
     }.getOrDefault(false)
 
+    private fun hostMatchesBoundPort(rawHost: String): Boolean {
+        val lower = rawHost.trim().lowercase()
+        val allowed = if (port == 80) {
+            setOf("127.0.0.1:80", "localhost:80", "[::1]:80", "127.0.0.1", "localhost", "[::1]")
+        } else {
+            setOf("127.0.0.1:$port", "localhost:$port", "[::1]:$port")
+        }
+        return lower in allowed
+    }
+
+    private fun originMatchesBoundPort(origin: String): Boolean = runCatching {
+        val u = URI(origin)
+        if (u.scheme?.lowercase() != "http") return false
+        if (!u.rawUserInfo.isNullOrEmpty() || !u.rawQuery.isNullOrEmpty() || !u.rawFragment.isNullOrEmpty()) return false
+        if (!u.rawPath.isNullOrEmpty() && u.rawPath != "/") return false
+        val rawHost = u.host?.lowercase() ?: return false
+        if (rawHost.endsWith(".")) return false
+        val cleanHost = rawHost.trim('[', ']')
+        if (cleanHost !in ALLOWED_LOCAL_HOSTS) return false
+        val effectivePort = if (u.port == -1) 80 else u.port
+        effectivePort == port
+    }.getOrDefault(false)
+
+    private fun validateStrictLocalRequest(req: HttpRequest, isPost: Boolean): String? {
+        val rawHost = req.headers["host"]?.trim().orEmpty()
+        if (rawHost.isEmpty() || !hostMatchesBoundPort(rawHost)) return "Forbidden Host header"
+        if (isPost) {
+            val origin = req.headers["origin"]?.trim().orEmpty()
+            if (origin.isNotEmpty() && !originMatchesBoundPort(origin)) return "Forbidden Origin header"
+            val fetchSite = req.headers["sec-fetch-site"]?.trim()?.lowercase().orEmpty()
+            if (fetchSite.isNotEmpty() && fetchSite !in ALLOWED_FETCH_SITES) return "Cross-site request rejected"
+        }
+        return null
+    }
+
+    private fun isUpdatePostPath(path: String): Boolean =
+        path == "/api/update/check" ||
+            path == "/api/update/apply" ||
+            path == "/api/update/dismiss" ||
+            path == "/api/update/cancel"
+
+    private fun isStrictLocalPath(path: String): Boolean =
+        path == "/api/health" || path == "/api/update" || isUpdatePostPath(path)
+
+    private fun injectBootVersionIntoIndexHtml(data: ByteArray, bootId: String): ByteArray {
+        val html = data.toString(Charsets.UTF_8)
+        val versioned = html
+            .replace("href=\"styles.css\"", "href=\"styles.css?v=$bootId\"")
+            .replace("src=\"uql.js\"", "data-src=\"uql.js\" src=\"uql.js?v=$bootId\"")
+            .replace("src=\"veterans.js\"", "src=\"veterans.js?v=$bootId\"")
+            .replace("src=\"app.js\"", "src=\"app.js?v=$bootId\"")
+        return versioned.toByteArray(Charsets.UTF_8)
+    }
+
     private fun dispatch(req: HttpRequest, keepAlive: Boolean = false): ByteArray {
         val isPost = req.method == "POST"
-        validateLocalRequest(req, isPost)?.let { reason ->
-            return jsonResponse(403, mapOf("ok" to false, "error" to reason), keepAlive = false)
-        }
         val qIdx = req.target.indexOf('?')
         val path = if (qIdx >= 0) req.target.substring(0, qIdx) else req.target
+        val localErr = if (isStrictLocalPath(path)) {
+            validateStrictLocalRequest(req, isPost)
+        } else {
+            validateLocalRequest(req, isPost)
+        }
+        localErr?.let { reason ->
+            return jsonResponse(403, mapOf("ok" to false, "error" to reason), keepAlive = false)
+        }
         val query = if (qIdx >= 0) {
             try {
                 parseQuery(req.target.substring(qIdx + 1))
@@ -1760,8 +2112,13 @@ class LocalHttpServer(
                 else -> null
             }
             if (staticFile != null) {
-                val data = engine.assets.readBytes(staticFile.first)
+                val rawData = engine.assets.readBytes(staticFile.first)
                     ?: return jsonResponse(404, mapOf("ok" to false, "error" to "Not found"))
+                val data = if (staticFile.first == "index.html") {
+                    injectBootVersionIntoIndexHtml(rawData, engine.bootId)
+                } else {
+                    rawData
+                }
                 val cache = if (
                     staticFile.first.endsWith(".png") ||
                     staticFile.first.endsWith(".webp") ||
@@ -1775,6 +2132,8 @@ class LocalHttpServer(
             }
             return try {
                 when (path) {
+                    "/api/health" -> jsonResponseWithNulls(200, engine.healthPayload(), keepAlive = keepAlive)
+                    "/api/update" -> jsonResponseWithNulls(200, engine.updateStatusPayload(), keepAlive = keepAlive)
                     "/api/account/summary" -> jsonResponse(200, engine.accountSummary(refresh = query["fresh"] == "1"), keepAlive = keepAlive)
                     "/api/utilities/veterans" -> {
                         if (!AppConstants.UQL_ENABLED && (query["uql"]?.isNotBlank() == true || query["query"]?.isNotBlank() == true)) {
@@ -1783,7 +2142,7 @@ class LocalHttpServer(
                             jsonResponse(200, engine.veteranRoster(query["fresh"] == "1"), keepAlive = keepAlive)
                         }
                     }
-                    "/api/session" -> jsonResponse(200, engine.sessionPayload(refresh = query["fresh"] == "1"), keepAlive = keepAlive)
+                    "/api/session" -> jsonResponseWithNulls(200, engine.sessionPayload(refresh = query["fresh"] == "1"), keepAlive = keepAlive)
                     "/api/utilities/dailies" -> jsonResponse(200, engine.dailiesStatus(), keepAlive = keepAlive)
                     "/api/career/runner" -> jsonResponse(200, engine.runnerStatus(), keepAlive = keepAlive)
                     "/api/career/final-turn-export" -> {
@@ -1801,6 +2160,8 @@ class LocalHttpServer(
                     }
                     else -> jsonResponse(404, mapOf("ok" to false, "error" to "Unknown route: $path"))
                 }
+            } catch (exc: UpdateBusyException) {
+                jsonResponse(409, mapOf("ok" to false, "error" to exc.code, "detail" to (exc.message ?: "Wait for the update to finish.")))
             } catch (exc: CareerBusyException) {
                 jsonResponse(409, mapOf("ok" to false, "error" to "career_running", "detail" to (exc.message ?: "Paused while a career is running")))
             } catch (exc: StateRecoveryException) {
@@ -1824,17 +2185,76 @@ class LocalHttpServer(
                 if ((req.headers["content-length"]?.toIntOrNull() ?: 0) > MAX_BODY_BYTES) {
                     throw IllegalArgumentException("Request body exceeds 2 MiB limit")
                 }
-                val body = if (req.body.isEmpty()) {
+                val body = if (isUpdatePostPath(path)) {
+                    if (req.headers["x-sweepy-update"]?.trim() != "1") {
+                        return jsonResponse(403, mapOf("ok" to false, "error" to "Missing update header"))
+                    }
+                    val ct = req.headers["content-type"]?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+                    if (ct != "application/json") {
+                        return jsonResponse(403, mapOf("ok" to false, "error" to "Content-Type must be application/json"))
+                    }
+                    if (req.body.isEmpty()) emptyMap() else JsonCodec.decodeMap(req.body.toString(Charsets.UTF_8))
+                } else if (req.body.isEmpty()) {
                     emptyMap()
                 } else {
                     val ct = req.headers["content-type"]?.substringBefore(';')?.trim()?.lowercase().orEmpty()
                     if (ct != "application/json") throw IllegalArgumentException("Content-Type is not application/json")
                     JsonCodec.decodeMap(req.body.toString(Charsets.UTF_8))
                 }
+                if (isUpdatePostPath(path)) {
+                    val needsBridgeToken = path == "/api/update/apply" || path == "/api/update/cancel"
+                    if (needsBridgeToken && bridgeToken.isNotEmpty()) {
+                        val suppliedToken = req.headers["x-sweepy-bridge-token"]?.trim().orEmpty()
+                        if (!constantTimeEquals(suppliedToken, bridgeToken)) {
+                            return jsonResponse(403, mapOf("ok" to false, "error" to "Forbidden bridge token"))
+                        }
+                    }
+                }
                 if (path.startsWith("/api/auth/") && (engine.runner.running || engine.dailyRaces.running)) {
                     throw CareerBusyException("Finish or stop the active run before changing accounts")
                 }
                 when (path) {
+                    "/api/update/check" -> {
+                        val res = engine.checkForUpdate(force = JsonCodec.asBool(body["force"], false))
+                        jsonResponseWithNulls(res.status, res.payload)
+                    }
+                    "/api/update/apply" -> {
+                        if (body["confirm"] != true) {
+                            jsonResponseWithNulls(
+                                400,
+                                mapOf(
+                                    "ok" to false,
+                                    "error" to "confirm_required",
+                                    "detail" to "Explicit update confirmation is required.",
+                                ),
+                            )
+                        } else {
+                            val expectedTarget = (body["expected_target"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                            val res = engine.applyUpdate(expectedTarget = expectedTarget)
+                            jsonResponseWithNulls(res.status, res.payload)
+                        }
+                    }
+                    "/api/update/dismiss" -> {
+                        val targetId = (body["target_id"] as? String)?.trim().orEmpty()
+                        val badChars = targetId.any { it.code < 0x20 || it.code == 0x7F }
+                        if (targetId.isEmpty() || targetId.length > 64 || badChars) {
+                            jsonResponseWithNulls(
+                                400,
+                                mapOf(
+                                    "ok" to false,
+                                    "error" to "invalid_target_id",
+                                    "detail" to "Invalid update target identifier.",
+                                ),
+                            )
+                        } else {
+                            val res = engine.dismissUpdate(targetId)
+                            jsonResponseWithNulls(res.status, res.payload)
+                        }
+                    }
+                    "/api/update/cancel" -> {
+                        val res = engine.cancelUpdate()
+                        jsonResponseWithNulls(res.status, res.payload)
+                    }
                     "/api/config/brain" -> jsonResponse(200, engine.configureBrain(body))
                     "/api/auth/qr/start" -> authPayloadResponse(engine.qrStart())
                     "/api/auth/qr/poll" -> authPayloadResponse(engine.qrPoll(body))
@@ -1857,7 +2277,10 @@ class LocalHttpServer(
                             jsonResponse(200, engine.transferVeterans(body))
                         }
                     }
-                    "/api/utilities/dailies/config" -> jsonResponse(200, mapOf("ok" to true, "dailies_config" to engine.store.setDailyConfig(body)))
+                    "/api/utilities/dailies/config" -> {
+                        engine.requireNotInstallCritical()
+                        jsonResponse(200, mapOf("ok" to true, "dailies_config" to engine.store.setDailyConfig(body)))
+                    }
                     "/api/utilities/dailies/run" -> jsonResponse(200, engine.startDailyRaces(body))
                     "/api/utilities/dailies/stop" -> {
                         engine.stopDailyRaces()
@@ -1868,12 +2291,12 @@ class LocalHttpServer(
                     "/api/uql/translate" -> proxyUqlTranslate(body)
                     else -> jsonResponse(404, mapOf("ok" to false, "error" to "Unknown route: $path"))
                 }
+            } catch (exc: UpdateBusyException) {
+                jsonResponse(409, mapOf("ok" to false, "error" to exc.code, "detail" to (exc.message ?: "Wait for the update to finish.")))
             } catch (exc: CareerBusyException) {
                 jsonResponse(409, mapOf("ok" to false, "error" to "career_running", "detail" to (exc.message ?: "Paused while a career is running")))
             } catch (exc: ModeSealedException) {
                 jsonResponse(403, mapOf("ok" to false, "error" to "mode_sealed", "detail" to (exc.message ?: "Mode is not available")))
-            } catch (exc: CareerBusyException) {
-                jsonResponse(409, mapOf("ok" to false, "error" to "career_running", "detail" to (exc.message ?: "Paused while a career is running")))
             } catch (exc: StateRecoveryException) {
                 val status = if (exc.code == 429) 429 else 400
                 jsonResponse(status, mapOf("ok" to false, "error" to (exc.message ?: "Request failed")))
@@ -2180,29 +2603,42 @@ class LocalHttpServer(
             payload["ok"] == false -> 400
             else -> 200
         }
-        return jsonResponse(status, payload)
+        return jsonResponseWithNulls(status, payload)
+    }
+
+    private fun jsonResponseWithNulls(status: Int, payload: Any?, keepAlive: Boolean = false): ByteArray {
+        val reason = httpReason(status)
+        return buildHttpResponse(
+            status, reason, "application/json; charset=utf-8",
+            UPDATE_GSON.toJson(payload).toByteArray(Charsets.UTF_8),
+            keepAlive = keepAlive,
+        )
     }
 
     private fun jsonResponse(status: Int, payload: Any?, keepAlive: Boolean = false): ByteArray {
-        val reason = when (status) {
-            200 -> "OK"
-            400 -> "Bad Request"
-            401 -> "Unauthorized"
-            403 -> "Forbidden"
-            404 -> "Not Found"
-            409 -> "Conflict"
-            429 -> "Too Many Requests"
-            431 -> "Request Header Fields Too Large"
-            502 -> "Bad Gateway"
-            503 -> "Service Unavailable"
-            504 -> "Gateway Timeout"
-            else -> "Error"
-        }
+        val reason = httpReason(status)
         return buildHttpResponse(
             status, reason, "application/json; charset=utf-8",
             JsonCodec.encode(payload).toByteArray(Charsets.UTF_8),
             keepAlive = keepAlive,
         )
+    }
+
+    private fun httpReason(status: Int): String = when (status) {
+        200 -> "OK"
+        202 -> "Accepted"
+        400 -> "Bad Request"
+        401 -> "Unauthorized"
+        403 -> "Forbidden"
+        404 -> "Not Found"
+        409 -> "Conflict"
+        429 -> "Too Many Requests"
+        431 -> "Request Header Fields Too Large"
+        502 -> "Bad Gateway"
+        503 -> "Service Unavailable"
+        504 -> "Gateway Timeout"
+        507 -> "Insufficient Storage"
+        else -> "Error"
     }
 
     private fun buildHttpResponse(
@@ -2239,6 +2675,10 @@ class LocalHttpServer(
     }
 
     companion object {
+        private val UPDATE_GSON: Gson = GsonBuilder()
+            .serializeNulls()
+            .disableHtmlEscaping()
+            .create()
         private const val MAX_KEEPALIVE_REQUESTS = 64
         private const val MAX_BODY_BYTES = 2 * 1024 * 1024
         private const val UQL_MAX_PROMPT_CHARS = 512

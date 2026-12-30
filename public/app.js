@@ -113,6 +113,20 @@ const state = {
     parentEvSearch: "",
     parentEvLimit: 24,
     parentEvRenderSig: "",
+    scoreConfig: null,
+    scoreConfirmedConfig: null,
+    scoreSeq: 0,
+    scorePendingSaves: 0,
+    scoreSaveError: "",
+    loopConfig: null,
+    loopSeq: 0,
+    loopInvalid: false,
+    whitelistFiltersOpen: false,
+    advConditionsOpen: false,
+    skillMeta: null,
+    pqDragId: 0,
+    blSearch: "",
+    blActiveIdx: -1,
     scenarios: [],
     selectedScenario: 5,
     selectedMode: "scoremaxxer",
@@ -145,6 +159,7 @@ const state = {
     elapsedTimer: null,
     sessionEpoch: 0,
     sessionReqSeq: 0,
+    sessionApplySeq: 0,
     sessionInFlight: null,
     lastFreshRefreshAt: 0,
     retryNotBeforeAt: 0,
@@ -152,6 +167,48 @@ const state = {
     reconnectTimer: null,
     lastCompactDock: null,
     lastPhoneDock: null,
+    bootId: "",
+    updateToken: "",
+    update: null,
+    updating: false,
+    updateRestarting: false,
+    updateReloading: false,
+    updatePopoverOpen: false,
+    updateApplyInFlight: false,
+    updateCheckingInFlight: false,
+    updateDismissInFlight: false,
+    updateCancelInFlight: false,
+    updatePollTimer: null,
+    updatePollInFlight: false,
+    updatePollPromise: null,
+    updatePollFailCount: 0,
+    updateReqSeq: 0,
+    updatePollAbort: null,
+    updateChannel: null,
+    updateRestartStartedAt: 0,
+    updateRestartRecoveryTimer: null,
+    updateRestartHintTimer: null,
+    updateRestartFallbackTimer: null,
+    updateRestartTimedOut: false,
+    updateRestartProbeWake: null,
+    updateRestartOldBootId: "",
+    updateRestartDepsPending: false,
+    updateRestartUseSessionFallback: false,
+    updateRestartSawDown: false,
+    updateLocalError: "",
+    dismissedUpdateTarget: "",
+    updateDismissedErrorKey: "",
+    updateLastResultAcked: false,
+    updateLastResultKey: "",
+    updateAwaitingPermission: false,
+    updateResumePollUntil: 0,
+    updateConfirmedDelta: "",
+    updateLastLiveLocked: false,
+    updateRuntimeBlockApplySeq: 0,
+    updateLastBlockResyncAt: 0,
+    updateStartupTimer: null,
+    updateStartupCheckScheduled: false,
+    updateStartupFollowupScheduled: false,
 };
 
 const TOTAL_TURNS = 78;
@@ -210,6 +267,30 @@ const BRAIN_KEY_KEY = "sweepy_brain_key";
 const DEVICE_STATE_KEY = "sweepy_device_state";
 const PARENT_MIN_APT_KEY = "sweepy_parent_min_apt";
 const DAILY_TASKS_STORAGE_KEY = "sweepy_daily_tasks";
+const UPDATE_DISMISSED_KEY = "sweepy_update_dismissed";
+const UPDATE_DISMISSED_ERROR_KEY = "sweepy_update_dismissed_error";
+const UPDATE_ACKED_RESULT_KEY = "sweepy_update_acked_result";
+const UPDATE_SYNC_STORAGE_KEY = "sweepy_update_sync";
+const UPDATE_SAFE_URL_RE = /^https:\/\/github\.com\/SweepTosher\/umamusume-sweepy\/(?:releases(?:\/latest|\/tag\/[A-Za-z0-9._-]+)?|compare\/[0-9a-fA-F]{7,40}\.\.\.[0-9a-fA-F]{7,40})$/;
+const UPDATE_RELEASES_FALLBACK_URL = "https://github.com/SweepTosher/umamusume-sweepy/releases/latest";
+const UPDATE_ACTIVE_STATES = new Set(["downloading", "verifying", "installing", "restarting"]);
+const UPDATE_POLL_STATES = new Set(["checking", "downloading", "verifying", "installing"]);
+const UPDATE_RUNTIME_BLOCK_REASONS = new Set([
+    "career_running",
+    "career_stopping",
+    "dailies_running",
+    "veterans_transfer_active",
+    "auth_in_progress",
+    "update_in_progress",
+    "settings_sync_pending",
+]);
+const UPDATE_CLIENT_OBSERVABLE_BLOCKS = new Set([
+    "career_running",
+    "career_stopping",
+    "dailies_running",
+    "veterans_transfer_active",
+    "auth_in_progress",
+]);
 
 function readParentMinApt() {
     try {
@@ -705,7 +786,7 @@ function make(tag, className, text) {
 }
 
 async function api(path, method = "GET", body = null, timeoutMs = 40000, externalSignal = null) {
-    const options = { method, headers: { Accept: "application/json" }, credentials: "same-origin" };
+    const options = { method, headers: { Accept: "application/json" }, credentials: "same-origin", cache: "no-store" };
     if (body !== null) {
         options.headers["Content-Type"] = "application/json";
         options.body = JSON.stringify(body);
@@ -940,6 +1021,10 @@ function setFeedback(id, message, tone) {
 }
 
 function updateDocumentTitle() {
+    if (state.updating || state.updateRestarting) {
+        if (document.title !== "Updating · SWEEPY") document.title = "Updating · SWEEPY";
+        return;
+    }
     if (!state.session || !state.session.logged_in) {
         if (document.title !== "SWEEPY 改三") document.title = "SWEEPY 改三";
         return;
@@ -979,6 +1064,9 @@ function updateDocumentTitle() {
 }
 
 function needsLocalReconnect() {
+    if (state.updating || state.updateRestarting) {
+        return false;
+    }
     if (document.hidden || state.authConnecting || !state.session || !state.session.logged_in) {
         return false;
     }
@@ -1033,6 +1121,9 @@ function syncRetryCooldownTimer() {
 }
 
 function markDisconnected() {
+    if (state.updating || state.updateRestarting) {
+        return;
+    }
     if (state.disconnected) {
         return;
     }
@@ -1071,7 +1162,7 @@ function markConnected() {
 function hideLoading() {
     const appShell = $("app");
     const releaseShell = () => {
-        if (appShell) appShell.inert = false;
+        if (appShell && !state.updateRestarting) appShell.inert = false;
         if (state.keyFocusPending) {
             state.keyFocusPending = false;
             const editor = $("keybar-editor") || $("key-popover");
@@ -1427,6 +1518,50 @@ function parentFullTurnLabel(turn) {
     return `${yName} ${parentTurnLabel(t)}`;
 }
 
+const SKILL_TIER_LABELS = { 1: "Must", 2: "High", 3: "Norm" };
+const SKILL_TIER_FULL = { 1: "Must-buy", 2: "High", 3: "Normal" };
+const DEFAULT_SKILL_PRIORITY = 2;
+
+function normalizeSkillPriorities(raw, whitelist) {
+    const out = {};
+    if (!raw || typeof raw !== "object" || !Array.isArray(whitelist) || !whitelist.length) return out;
+    for (const id of whitelist) {
+        const v = Number(raw[String(id)]);
+        if (v === 1 || v === 2 || v === 3) {
+            out[String(id)] = v;
+        }
+    }
+    return out;
+}
+
+function normalizeSkillBlacklist(raw, whitelist) {
+    if (!Array.isArray(raw)) return [];
+    const wlSet = new Set(whitelist || []);
+    const out = [];
+    const seen = new Set();
+    for (const item of raw) {
+        const sid = Number(item);
+        if (!Number.isInteger(sid) || sid <= 0 || wlSet.has(sid) || seen.has(sid)) continue;
+        seen.add(sid);
+        out.push(sid);
+    }
+    return out;
+}
+
+function getSkillPriority(prios, sid) {
+    if (!prios || typeof prios !== "object") return DEFAULT_SKILL_PRIORITY;
+    const v = Number(prios[String(sid)]);
+    return (v === 1 || v === 2 || v === 3) ? v : DEFAULT_SKILL_PRIORITY;
+}
+
+function orderWhitelistByPriority(whitelist, prios) {
+    if (!Array.isArray(whitelist) || !whitelist.length) return [];
+    return whitelist
+        .map((id, idx) => ({ id, idx, tier: getSkillPriority(prios, id) }))
+        .sort((a, b) => a.tier - b.tier || a.idx - b.idx)
+        .map((x) => x.id);
+}
+
 function defaultParentConfig() {
     return {
         filter_masks: [...PARENT_FULL_MASKS],
@@ -1435,11 +1570,125 @@ function defaultParentConfig() {
         filter_preset: "all",
         purchase_mode: "auto",
         skill_whitelist: [],
+        skill_priorities: {},
+        skill_blacklist: [],
         extra_skills: 0,
         running_style: 0,
         target_skills: [],
         event_locks: {},
+        fallback_scoremax: true,
     };
+}
+
+function defaultScoreConfig() {
+    return {
+        filter_masks: [...PARENT_FULL_MASKS],
+        filter_preset: "all",
+        purchase_mode: "auto",
+        skill_whitelist: [],
+        skill_priorities: {},
+        skill_blacklist: [],
+        fallback_scoremax: true,
+    };
+}
+
+function defaultLoopConfig() {
+    return {
+        enabled: false,
+        rest_min_minutes: 1.0,
+        rest_max_minutes: 3.0,
+        tp_refill: "stop",
+    };
+}
+
+function getScoreConfig(session) {
+    const raw = (state.scoreConfig || (session && session.score_config)) || {};
+    const masks = [...PARENT_FULL_MASKS];
+    if (Array.isArray(raw.filter_masks)) {
+        for (let i = 0; i < PARENT_ROW_WIDTHS.length; i += 1) {
+            const full = PARENT_FULL_MASKS[i];
+            const val = Number(raw.filter_masks[i]);
+            if (Number.isFinite(val)) {
+                const masked = (val | 0) & full;
+                masks[i] = masked > 0 ? masked : full;
+            }
+        }
+    }
+    const rawWhitelist = Array.isArray(raw.skill_whitelist)
+        ? [...new Set(raw.skill_whitelist.filter((id) => Number.isInteger(id) && id > 0))]
+        : [];
+    const cleanWhitelist = state.parentShop && state.parentShop.size > 0
+        ? canonicalizeParentWhitelist(rawWhitelist)
+        : rawWhitelist;
+    const cleanPrios = normalizeSkillPriorities(raw.skill_priorities, cleanWhitelist);
+    const orderedWhitelist = orderWhitelistByPriority(cleanWhitelist, cleanPrios);
+    const cleanBlacklist = normalizeSkillBlacklist(raw.skill_blacklist, orderedWhitelist);
+    return {
+        filter_masks: masks,
+        filter_preset: masks.every((m, idx) => Number(m) === PARENT_FULL_MASKS[idx]) ? "all" : "custom",
+        purchase_mode: ["whitelist", "manual"].includes(raw.purchase_mode) ? raw.purchase_mode : "auto",
+        skill_whitelist: orderedWhitelist,
+        skill_priorities: cleanPrios,
+        skill_blacklist: cleanBlacklist,
+        fallback_scoremax: raw.fallback_scoremax !== false,
+    };
+}
+
+function cloneScoreConfig(cfg) {
+    const src = cfg || defaultScoreConfig();
+    return {
+        ...src,
+        filter_masks: Array.isArray(src.filter_masks) ? [...src.filter_masks] : [...PARENT_FULL_MASKS],
+        skill_whitelist: Array.isArray(src.skill_whitelist) ? [...src.skill_whitelist] : [],
+        skill_priorities: src.skill_priorities && typeof src.skill_priorities === "object" ? { ...src.skill_priorities } : {},
+        skill_blacklist: Array.isArray(src.skill_blacklist) ? [...src.skill_blacklist] : [],
+        fallback_scoremax: src.fallback_scoremax !== false,
+    };
+}
+
+function getLoopConfig(session) {
+    const raw = (state.loopConfig || (session && session.loop_config)) || {};
+    const loRaw = Number(raw.rest_min_minutes);
+    const hiRaw = Number(raw.rest_max_minutes);
+    const lo = Number.isFinite(loRaw) ? Math.max(0, Math.min(120, loRaw)) : 1.0;
+    const hi = Number.isFinite(hiRaw) ? Math.max(lo, Math.min(120, hiRaw)) : Math.max(lo, 3.0);
+    const tp = ["stop", "wait", "bottles", "bottles_carats", "carats"].includes(raw.tp_refill) ? raw.tp_refill : "stop";
+    return {
+        enabled: Boolean(raw.enabled),
+        rest_min_minutes: Math.round(lo * 100) / 100,
+        rest_max_minutes: Math.round(hi * 100) / 100,
+        tp_refill: tp,
+    };
+}
+
+function isScoreSkillMode() {
+    return state.selectedMode === "scoremaxxer";
+}
+
+function getActiveSkillConfig(session) {
+    return isScoreSkillMode() ? getScoreConfig(session) : getParentConfig(session);
+}
+
+function countNarrowedFilterRows(cfg) {
+    let n = 0;
+    const masks = (cfg && cfg.filter_masks) || PARENT_FULL_MASKS;
+    for (let i = 0; i < PARENT_ROW_WIDTHS.length; i += 1) {
+        const mask = Number(masks[i] || PARENT_FULL_MASKS[i]);
+        if (mask !== PARENT_FULL_MASKS[i]) n += 1;
+    }
+    return n;
+}
+
+function summarizeScoreSkillConfig(cfg, narrowedRows) {
+    const n = narrowedRows != null ? narrowedRows : countNarrowedFilterRows(cfg);
+    if (cfg.purchase_mode === "manual") return "Manual";
+    if (cfg.purchase_mode === "whitelist") {
+        const k = (cfg.skill_whitelist || []).length;
+        const base = k > 0 ? `Whitelist (${k})` : "Whitelist";
+        if (!cfg.fallback_scoremax) return `${base} · Whitelist only`;
+        return n === 0 ? `${base} · Then scoremax (all Any)` : `${base} · Filtered scoremax (${n})`;
+    }
+    return n === 0 ? "Auto · True scoremax (all Any)" : `Auto · Filtered (${n} narrowed)`;
 }
 
 function getParentConfig(session) {
@@ -1496,17 +1745,23 @@ function getParentConfig(session) {
     const cleanWhitelist = state.parentShop && state.parentShop.size > 0
         ? canonicalizeParentWhitelist(rawWhitelist)
         : rawWhitelist;
+    const cleanPrios = normalizeSkillPriorities(raw.skill_priorities, cleanWhitelist);
+    const orderedWhitelist = orderWhitelistByPriority(cleanWhitelist, cleanPrios);
+    const cleanBlacklist = normalizeSkillBlacklist(raw.skill_blacklist, orderedWhitelist);
     return {
         filter_masks: masks,
         race_schedule: sched,
         schedule_preset: Object.keys(sched).length ? "custom" : "none",
         filter_preset: masks.every((m, idx) => Number(m) === PARENT_FULL_MASKS[idx]) ? "all" : "custom",
         purchase_mode: ["whitelist", "manual"].includes(raw.purchase_mode) ? raw.purchase_mode : "auto",
-        skill_whitelist: cleanWhitelist,
+        skill_whitelist: orderedWhitelist,
+        skill_priorities: cleanPrios,
+        skill_blacklist: cleanBlacklist,
         extra_skills: Number.isInteger(raw.extra_skills) && raw.extra_skills >= 0 && raw.extra_skills <= 99 ? raw.extra_skills : 0,
         running_style: [1, 2, 3, 4].includes(raw.running_style) ? raw.running_style : 0,
         target_skills: targetSkills,
         event_locks: eventLocks,
+        fallback_scoremax: raw.fallback_scoremax !== false,
     };
 }
 
@@ -2013,6 +2268,8 @@ function cloneParentConfig(cfg) {
         filter_masks: Array.isArray(src.filter_masks) ? [...src.filter_masks] : [...PARENT_FULL_MASKS],
         race_schedule: { ...(src.race_schedule || {}) },
         skill_whitelist: Array.isArray(src.skill_whitelist) ? [...src.skill_whitelist] : [],
+        skill_priorities: src.skill_priorities && typeof src.skill_priorities === "object" ? { ...src.skill_priorities } : {},
+        skill_blacklist: Array.isArray(src.skill_blacklist) ? [...src.skill_blacklist] : [],
         target_skills: Array.isArray(src.target_skills) ? [...src.target_skills] : [],
         event_locks: sortedLocks,
     };
@@ -2031,12 +2288,19 @@ async function saveParentConfig(patch) {
     for (const k of Object.keys(rawLocks).sort()) {
         sortedLocks[k] = rawLocks[k];
     }
+    const nextWlRaw = patch.skill_whitelist ? [...patch.skill_whitelist] : [...(prev.skill_whitelist || [])];
+    const nextPriosRaw = patch.skill_priorities ? { ...patch.skill_priorities } : { ...(prev.skill_priorities || {}) };
+    const nextPrios = normalizeSkillPriorities(nextPriosRaw, nextWlRaw);
+    const nextWl = orderWhitelistByPriority(nextWlRaw, nextPrios);
+    const nextBl = normalizeSkillBlacklist(patch.skill_blacklist !== undefined ? patch.skill_blacklist : prev.skill_blacklist, nextWl);
     const next = {
         ...prev,
         ...patch,
         filter_masks: patch.filter_masks ? [...patch.filter_masks] : [...prev.filter_masks],
         race_schedule: patch.race_schedule ? { ...patch.race_schedule } : { ...prev.race_schedule },
-        skill_whitelist: patch.skill_whitelist ? [...patch.skill_whitelist] : [...(prev.skill_whitelist || [])],
+        skill_whitelist: nextWl,
+        skill_priorities: nextPrios,
+        skill_blacklist: nextBl,
         target_skills: patch.target_skills ? [...patch.target_skills] : [...(prev.target_skills || [])],
         event_locks: sortedLocks,
     };
@@ -2129,16 +2393,89 @@ async function saveParentConfig(patch) {
     }
 }
 
+async function saveScoreConfig(patch) {
+    if (state.careerStarting || (state.session && state.session.runner && state.session.runner.running === true)) {
+        return;
+    }
+    const prev = getScoreConfig(state.session);
+    if (!state.scoreConfirmedConfig) {
+        state.scoreConfirmedConfig = cloneScoreConfig(prev);
+    }
+    const nextWlRaw = patch.skill_whitelist ? [...patch.skill_whitelist] : [...(prev.skill_whitelist || [])];
+    const nextPriosRaw = patch.skill_priorities ? { ...patch.skill_priorities } : { ...(prev.skill_priorities || {}) };
+    const nextPrios = normalizeSkillPriorities(nextPriosRaw, nextWlRaw);
+    const nextWl = orderWhitelistByPriority(nextWlRaw, nextPrios);
+    const nextBl = normalizeSkillBlacklist(patch.skill_blacklist !== undefined ? patch.skill_blacklist : prev.skill_blacklist, nextWl);
+    const next = {
+        ...prev,
+        ...patch,
+        filter_masks: patch.filter_masks ? [...patch.filter_masks] : [...prev.filter_masks],
+        skill_whitelist: nextWl,
+        skill_priorities: nextPrios,
+        skill_blacklist: nextBl,
+        fallback_scoremax: patch.fallback_scoremax !== undefined ? Boolean(patch.fallback_scoremax) : prev.fallback_scoremax !== false,
+    };
+    next.filter_preset = next.filter_masks.every((m, idx) => Number(m) === PARENT_FULL_MASKS[idx]) ? "all" : "custom";
+    state.scoreSaveError = "";
+    state.scoreConfig = next;
+    if (state.session) {
+        state.session.score_config = next;
+    }
+    renderParentPanel(state.session);
+    renderRunner((state.session || {}).runner);
+    updatePlannerShortcut();
+    const seq = ++state.scoreSeq;
+    state.scorePendingSaves += 1;
+    try {
+        const res = await saveSetting("/api/settings/score", next);
+        if (seq !== state.scoreSeq) return;
+        state.scoreSaveError = "";
+        if (res && res.score_config) {
+            const confirmed = cloneScoreConfig(getScoreConfig({ score_config: res.score_config }));
+            state.scoreConfig = confirmed;
+            state.scoreConfirmedConfig = cloneScoreConfig(confirmed);
+            if (state.session) {
+                state.session.score_config = confirmed;
+            }
+            renderParentPanel(state.session);
+            renderRunner((state.session || {}).runner);
+            updatePlannerShortcut();
+        } else {
+            state.scoreConfirmedConfig = cloneScoreConfig(next);
+        }
+    } catch (error) {
+        if (seq === state.scoreSeq) {
+            const rollback = cloneScoreConfig(state.scoreConfirmedConfig || prev);
+            state.scoreConfig = rollback;
+            if (state.session) {
+                state.session.score_config = rollback;
+            }
+            state.scoreSaveError = `Save failed: ${error.message}`;
+            renderParentPanel(state.session);
+            renderRunner((state.session || {}).runner);
+            updatePlannerShortcut();
+        }
+    } finally {
+        state.scorePendingSaves = Math.max(0, state.scorePendingSaves - 1);
+    }
+}
+
+function saveActiveSkillConfig(patch) {
+    return isScoreSkillMode() ? saveScoreConfig(patch) : saveParentConfig(patch);
+}
+
 function setParentModalBackgroundInert(active) {
     const lock = Boolean(active || state.parentModalTurn);
     const topbar = document.querySelector(".topbar");
     const keybar = $("keybar-editor") || $("key-popover");
+    const updatePop = $("update-popover");
     const cover = document.querySelector("#dashboard-view > .book-cover");
     const parentPanel = $("parent-panel");
     const cmPanel = $("cm-panel");
     const utilPanel = $("utilities-panel");
     if (topbar) topbar.inert = lock;
     if (keybar) keybar.inert = lock;
+    if (updatePop) updatePop.inert = lock;
     if (lock) {
         if (cover) cover.inert = true;
         if (parentPanel) parentPanel.inert = true;
@@ -2187,6 +2524,7 @@ function openParentTurnModal(turn) {
         return;
     }
     if (state.keyEditorOpen) closeKeyPopover(false);
+    if (state.updatePopoverOpen) closeUpdatePopover(false);
     closeUtilitiesPicker();
     state.parentModalTurn = tNum;
     state.parentModalGrade = 0;
@@ -2838,15 +3176,40 @@ function parentSkillEffectWords(effects, rarity) {
     return words.join(" ");
 }
 
+function computeSkillChainSp(skill) {
+    if (!skill) return 0;
+    let total = Number(skill.baseCost || 0);
+    if (!state.parentShop) return total;
+    for (let prev = state.parentShop.get(skill.lower); prev; prev = state.parentShop.get(prev.lower)) {
+        total += Number(prev.baseCost || 0);
+    }
+    return total;
+}
+
 async function loadParentShop() {
     if (state.parentShopLoading || state.parentShop) return;
     state.parentShopLoading = true;
     state.parentShopError = "";
     try {
-        const res = await fetch("/data/parent_skills.json");
-        if (!res.ok) throw new Error("Skill catalog unavailable");
-        const data = await res.json();
+        const [shopRes, metaRes] = await Promise.all([
+            fetch("/data/parent_skills.json", { cache: "no-store" }),
+            fetch("/api/skills/meta", { cache: "no-store" }).catch(() => null),
+        ]);
+        if (!shopRes.ok) throw new Error("Skill catalog unavailable");
+        const data = await shopRes.json();
         if (!Array.isArray(data) || !data.length) throw new Error("Empty skill catalog");
+        let metaMap = {};
+        if (metaRes && metaRes.ok) {
+            try {
+                const metaJson = await metaRes.json();
+                if (metaJson && metaJson.meta && typeof metaJson.meta === "object") {
+                    metaMap = metaJson.meta;
+                }
+            } catch (_err) {
+                metaMap = {};
+            }
+        }
+        state.skillMeta = metaMap;
         const skills = new Map(data.map(([id, rawName, rarity, icon, lower, effects, rawCond, rawFit]) => {
             const rawClean = sanitizeText(rawName);
             const name = rawClean.replace(/ ([○◎])$/, "\u00a0$1");
@@ -2857,7 +3220,10 @@ async function loadParentShop() {
             const metaWords = parentSkillEffectWords(effects, rarity);
             const ownNorm = [norm, condNorm, metaWords].filter(Boolean).join(" ");
             const fitMask = Number(rawFit || 0);
-            return [id, { id, name, rarity, icon, lower, effects, cond, condNorm, ownNorm, fitMask, key, norm, familyNorm: ownNorm }];
+            const pair = Array.isArray(metaMap[String(id)]) ? metaMap[String(id)] : null;
+            const baseCost = pair ? Number(pair[0] || 0) : 0;
+            const gradeValue = pair ? Number(pair[1] || 0) : 0;
+            return [id, { id, name, rarity, icon, lower, effects, cond, condNorm, ownNorm, fitMask, key, norm, familyNorm: ownNorm, baseCost, gradeValue }];
         }));
         for (const skill of skills.values()) {
             const base = skills.get(skill.lower);
@@ -2910,7 +3276,7 @@ async function loadParentShop() {
                 ? purchasesBar.getBoundingClientRect().top
                 : null);
         renderParentPanel(state.session);
-        const curCfg = getParentConfig(state.session);
+        const curCfg = getActiveSkillConfig(state.session);
         if (filtersPanel && curCfg && curCfg.purchase_mode === "whitelist" && state.parentShop && state.parentShop.size > 0) {
             filtersPanel.style.minHeight = "";
         }
@@ -2939,7 +3305,7 @@ function parentSkillRow(skill, picked, query, showIncludes) {
     const row = make("button", skill.rarity === 2 ? "is-gold" : "");
     row.type = "button";
     row.dataset.skill = String(skill.id);
-    const text = make("span");
+    const text = make("span", "skill-row-copy");
     if (query) {
         const at = skill.key ? skill.key.indexOf(query) : -1;
         if (at !== -1) {
@@ -2954,18 +3320,91 @@ function parentSkillRow(skill, picked, query, showIncludes) {
     if (picked) row.setAttribute("aria-label", "Remove " + skill.name);
     const subParts = [];
     if (skill.cond) subParts.push(skill.cond);
+    const spCost = computeSkillChainSp(skill);
+    if (spCost > 0) subParts.push(spCost + " SP");
     if (picked || query || showIncludes) {
         const required = [];
         for (let prev = state.parentShop && state.parentShop.get(skill.lower); prev; prev = state.parentShop.get(prev.lower)) {
             required.unshift(prev.name);
         }
-        if (required.length) subParts.push("Includes " + required.join(", "));
+        if (required.length) subParts.push("incl. " + required.join(", "));
     }
     if (subParts.length) {
         text.append(make("small", "", subParts.join(" · ")));
     }
     if (skill.icon) row.append(parentSkillIcon(skill.icon));
     row.append(text);
+    return row;
+}
+
+function buildPriorityQueueRow(skill, rankIdx, totalCount, tier, running) {
+    const row = make("div", "pq-row" + (skill.rarity === 2 ? " is-gold" : "") + (running ? " is-locked" : ""));
+    row.setAttribute("role", "listitem");
+    row.dataset.pqSkill = String(skill.id);
+    row.dataset.tier = String(tier);
+    row.draggable = !running;
+
+    const grip = make("span", "pq-grip", "⋮⋮");
+    grip.setAttribute("aria-hidden", "true");
+    grip.title = running ? "" : "Drag to reorder";
+
+    const rank = make("span", "pq-rank", "#" + (rankIdx + 1));
+
+    const icon = skill.icon ? parentSkillIcon(skill.icon) : make("span", "pq-icon-ph");
+
+    const copy = make("div", "pq-copy");
+    copy.append(make("span", "pq-name", skill.name));
+    const metaParts = [];
+    if (skill.cond) metaParts.push(skill.cond);
+    const spCost = computeSkillChainSp(skill);
+    if (spCost > 0) metaParts.push(spCost + " SP");
+    const required = [];
+    for (let prev = state.parentShop && state.parentShop.get(skill.lower); prev; prev = state.parentShop.get(prev.lower)) {
+        required.unshift(prev.name);
+    }
+    if (required.length) metaParts.push("incl. " + required.join(", "));
+    if (metaParts.length) {
+        copy.append(make("span", "pq-meta", metaParts.join(" · ")));
+    }
+
+    const tierBtn = make("button", "pq-tier-btn", SKILL_TIER_LABELS[tier] || "High");
+    tierBtn.type = "button";
+    tierBtn.dataset.pqAct = "tier";
+    tierBtn.dataset.pqId = String(skill.id);
+    tierBtn.dataset.tier = String(tier);
+    tierBtn.disabled = running;
+    tierBtn.title = running
+        ? (SKILL_TIER_FULL[tier] || "High") + " priority"
+        : "Priority: " + (SKILL_TIER_FULL[tier] || "High") + " · Click to cycle (Must / High / Normal)";
+    tierBtn.setAttribute("aria-label", skill.name + " priority " + (SKILL_TIER_FULL[tier] || "High") + ", click to change");
+
+    const acts = make("div", "pq-acts");
+    const upBtn = make("button", "pq-act-btn", "↑");
+    upBtn.type = "button";
+    upBtn.dataset.pqAct = "up";
+    upBtn.dataset.pqId = String(skill.id);
+    upBtn.disabled = running || rankIdx === 0;
+    upBtn.title = "Move up";
+    upBtn.setAttribute("aria-label", "Move " + skill.name + " up");
+
+    const downBtn = make("button", "pq-act-btn", "↓");
+    downBtn.type = "button";
+    downBtn.dataset.pqAct = "down";
+    downBtn.dataset.pqId = String(skill.id);
+    downBtn.disabled = running || rankIdx >= totalCount - 1;
+    downBtn.title = "Move down";
+    downBtn.setAttribute("aria-label", "Move " + skill.name + " down");
+
+    const rmBtn = make("button", "pq-act-btn is-rm", "×");
+    rmBtn.type = "button";
+    rmBtn.dataset.pqAct = "remove";
+    rmBtn.dataset.pqId = String(skill.id);
+    rmBtn.disabled = running;
+    rmBtn.title = "Remove " + skill.name;
+    rmBtn.setAttribute("aria-label", "Remove " + skill.name);
+
+    acts.append(upBtn, downBtn, rmBtn);
+    row.append(grip, rank, icon, copy, tierBtn, acts);
     return row;
 }
 
@@ -3055,7 +3494,7 @@ function parentCatalogRows(query, fitInfo) {
             state.parentRarity = 0;
             state.parentEffect = 0;
             state.parentFitsOnly = false;
-            renderParentShop(getParentConfig(state.session), Boolean(state.session?.runner?.running || state.careerStarting));
+            renderParentShop(getActiveSkillConfig(state.session), Boolean(state.session?.runner?.running || state.careerStarting));
             if (search) search.focus({ preventScroll: true });
         });
         emptyWrap.append(" ", resetBtn);
@@ -3078,7 +3517,11 @@ function flushParentExtraInput() {
 }
 
 function renderParentShop(cfg, running) {
-    const selected = new Set(cfg.skill_whitelist);
+    const orderedIds = orderWhitelistByPriority(cfg.skill_whitelist || [], cfg.skill_priorities || {});
+    const prios = cfg.skill_priorities || {};
+    const selected = new Set(orderedIds);
+    const rankMap = new Map();
+    orderedIds.forEach((id, idx) => rankMap.set(id, idx + 1));
     const list = $("parent-shop-list");
     const picks = $("parent-picked-list");
     const view = $("parent-show-selected");
@@ -3087,7 +3530,7 @@ function renderParentShop(cfg, running) {
     input.disabled = running;
     const extraHint = $("parent-extra-hint");
     if (extraHint) {
-        extraHint.textContent = cfg.extra_skills > 0 ? "After whitelist" : "Whitelist only";
+        extraHint.textContent = cfg.extra_skills > 0 ? "After queue" : "Queue only";
     }
     for (const button of $("parent-extra-line").querySelectorAll("[data-step]")) {
         button.disabled = running || (button.dataset.step === "-1" ? cfg.extra_skills === 0 : cfg.extra_skills === 99);
@@ -3108,22 +3551,53 @@ function renderParentShop(cfg, running) {
     for (const button of $("parent-types").querySelectorAll("button[data-effect]")) {
         button.setAttribute("aria-pressed", String(state.parentEffect === Number(button.dataset.effect)));
     }
-    $("parent-selected-count").textContent = selected.size;
-    const zeroBuyWarn = selected.size === 0 && cfg.extra_skills === 0;
+    const isScore = isScoreSkillMode();
+    $("parent-selected-count").textContent = orderedIds.length;
+    let totalSp = 0;
+    let nMust = 0;
+    let nHigh = 0;
+    let nNorm = 0;
+    for (const id of orderedIds) {
+        const t = getSkillPriority(prios, id);
+        if (t === 1) nMust += 1;
+        else if (t === 2) nHigh += 1;
+        else nNorm += 1;
+        const sk = state.parentShop && state.parentShop.get(id);
+        totalSp += computeSkillChainSp(sk);
+    }
+    const spEstEl = $("parent-selected-sp");
+    if (spEstEl) {
+        spEstEl.hidden = !orderedIds.length || totalSp <= 0;
+        spEstEl.textContent = totalSp > 0 ? ("~" + totalSp.toLocaleString() + " SP") : "";
+        spEstEl.title = "Estimated base SP before hint discounts";
+    }
+    const hintLine = $("pq-hint-line");
+    if (hintLine) {
+        hintLine.hidden = !orderedIds.length;
+    }
+    const zeroBuyWarn = orderedIds.length === 0 && !cfg.fallback_scoremax && (isScore || cfg.extra_skills === 0);
     const selLabel = $("parent-selected-label");
     if (selLabel) {
-        selLabel.textContent = selected.size
-            ? (selected.size + " selected")
-            : (zeroBuyWarn ? "No skills (0 extra · bot buys none)" : "No skills selected");
+        if (orderedIds.length) {
+            const tierBits = [];
+            if (nMust) tierBits.push(nMust + " Must");
+            if (nHigh) tierBits.push(nHigh + " High");
+            if (nNorm) tierBits.push(nNorm + " Norm");
+            selLabel.textContent = `Queue · ${orderedIds.length} (${tierBits.join(", ")})`;
+        } else {
+            selLabel.textContent = zeroBuyWarn
+                ? "Queue empty (bot buys none)"
+                : (cfg.fallback_scoremax ? "Queue empty · fallback will scoremax" : "Queue empty");
+        }
         selLabel.classList.toggle("is-warn", zeroBuyWarn);
     }
     const syncEvBtn = $("parent-sync-events-btn");
     if (syncEvBtn) {
-        const missingEv = getMissingEventTargetSkills(cfg);
-        syncEvBtn.hidden = running || !missingEv.length;
+        const missingEv = isScore ? [] : getMissingEventTargetSkills(cfg);
+        syncEvBtn.hidden = isScore || running || !missingEv.length;
         if (missingEv.length) {
             syncEvBtn.textContent = "+ " + missingEv.length + " from events";
-            syncEvBtn.title = "Add " + missingEv.length + " Event Choices target skill" + (missingEv.length === 1 ? "" : "s") + " to whitelist";
+            syncEvBtn.title = "Add " + missingEv.length + " Event Choices target skill" + (missingEv.length === 1 ? "" : "s") + " to priority queue";
         }
         const picksHead = syncEvBtn.closest(".parent-picks-head");
         if (picksHead) {
@@ -3131,51 +3605,41 @@ function renderParentShop(cfg, running) {
         }
     }
     const clearShopBtn = $("parent-shop-clear");
-    clearShopBtn.hidden = !selected.size || running;
+    clearShopBtn.hidden = !orderedIds.length || running;
     if (clearShopBtn.hidden) disarmInlineConfirm(clearShopBtn);
-    if (!selected.size) view.setAttribute("aria-expanded", "false");
-    view.disabled = !selected.size;
+    if (!orderedIds.length) view.setAttribute("aria-expanded", "false");
+    view.disabled = !orderedIds.length;
 
     const shopLoaded = Boolean(state.parentShop && state.parentShop.size > 0);
-    const selection = JSON.stringify([cfg.skill_whitelist, cfg.extra_skills, running, shopLoaded ? 1 : 0]);
+    const selection = JSON.stringify([state.selectedMode, orderedIds, prios, cfg.extra_skills || 0, cfg.fallback_scoremax !== false, running, shopLoaded ? 1 : 0]);
     if (picks.dataset.selection !== selection) {
         const preview = $("parent-preview");
-        const focused = picks.contains(document.activeElement) ? Array.from(picks.children).indexOf(document.activeElement) : -1;
         const top = picks.scrollTop;
         preview.replaceChildren();
         let previewCount = 0;
         const rows = document.createDocumentFragment();
-        for (const id of selected) {
+        orderedIds.forEach((id, idx) => {
             const skill = (state.parentShop && state.parentShop.get(id)) || { id, name: "Skill " + id };
-            const row = parentSkillRow(skill, true, "", false);
-            row.disabled = running;
+            const tier = getSkillPriority(prios, id);
+            const row = buildPriorityQueueRow(skill, idx, orderedIds.length, tier, running);
             rows.append(row);
             if (skill.icon && previewCount < 3) {
                 preview.append(parentSkillIcon(skill.icon));
                 previewCount += 1;
             }
+        });
+        if (orderedIds.length > previewCount) {
+            preview.append(make("span", "parent-preview-more", "+" + (orderedIds.length - previewCount)));
         }
-        if (selected.size > previewCount) {
-            preview.append(make("span", "parent-preview-more", "+" + (selected.size - previewCount)));
-        }
-        if (!selected.size) {
+        if (!orderedIds.length) {
             const emptyTxt = zeroBuyWarn
-                ? "No skills selected (0 extra: bot buys none)"
-                : "No skills selected";
+                ? "No skills queued (bot buys none)"
+                : (cfg.fallback_scoremax ? "Click skills on the left to queue them by priority. Leftover SP will scoremax." : "Click skills on the left to build your priority queue.");
             rows.append(make("span", zeroBuyWarn ? "empty is-warn" : "empty", emptyTxt));
         }
         picks.replaceChildren(rows);
         picks.scrollTop = top;
         picks.dataset.selection = selection;
-        if (focused !== -1) {
-            const nextPicked = picks.children[Math.min(focused, selected.size - 1)];
-            if (nextPicked && nextPicked.matches && nextPicked.matches("[data-skill]")) {
-                nextPicked.focus({ preventScroll: true });
-            } else if (!isCoarsePointer()) {
-                const searchInput = $("parent-shop-search");
-                if (searchInput) searchInput.focus({ preventScroll: true });
-            }
-        }
     }
 
     const shopCountEl = $("parent-shop-count");
@@ -3222,7 +3686,7 @@ function renderParentShop(cfg, running) {
         shopCountEl.textContent = cnt > 0 ? `${cnt} skill${cnt === 1 ? "" : "s"}` : "";
     }
     const coveredByMap = new Map();
-    for (const id of selected) {
+    for (const id of orderedIds) {
         const sk = state.parentShop.get(id);
         for (let prev = sk && state.parentShop.get(sk.lower); prev; prev = state.parentShop.get(prev.lower)) {
             if (!coveredByMap.has(prev.id)) {
@@ -3257,12 +3721,229 @@ function renderParentShop(cfg, running) {
                 }
             }
             if (row.classList.contains("parent-double")) {
-                row.textContent = isCovered ? "◎ incl." : (isPicked ? "◎ ✓" : "◎ +");
+                const rankN = rankMap.get(id);
+                row.textContent = isCovered ? "◎ incl." : (isPicked ? ("◎ #" + rankN) : "◎ +");
+            } else {
+                const existingPill = row.querySelector(".skill-rank-pill");
+                if (isPicked) {
+                    const rankN = rankMap.get(id);
+                    const tier = getSkillPriority(prios, id);
+                    const badgeTxt = (SKILL_TIER_LABELS[tier] || "High") + " #" + rankN;
+                    if (existingPill) {
+                        if (existingPill.textContent !== badgeTxt) existingPill.textContent = badgeTxt;
+                        existingPill.dataset.tier = String(tier);
+                    } else {
+                        const pill = make("span", "skill-rank-pill", badgeTxt);
+                        pill.dataset.tier = String(tier);
+                        row.append(pill);
+                    }
+                } else if (existingPill) {
+                    existingPill.remove();
+                }
             }
             if (row.disabled !== running) row.disabled = running;
         }
         list.dataset.selection = selection;
     }
+}
+
+function summarizeNarrowedConditionsBrief(cfg, filterRows) {
+    if (!cfg || !Array.isArray(cfg.filter_masks) || !Array.isArray(filterRows)) return "";
+    const parts = [];
+    const byIdx = new Map(filterRows.map((r) => [Number(r.row), r]));
+    for (const rIdx of [4, 1, 3, 5, 6, 7, 8, 2, 0]) {
+        const row = byIdx.get(rIdx);
+        if (!row) continue;
+        const full = PARENT_FULL_MASKS[rIdx];
+        const mask = Number(cfg.filter_masks[rIdx] || full);
+        if (mask === full) continue;
+        const labels = (row.options || [])
+            .filter((o) => (mask & (1 << Number(o.bit))) !== 0)
+            .map((o) => sanitizeText(o.label || ""));
+        if (labels.length > 0 && labels.length <= 3) {
+            parts.push(labels.join("/"));
+        } else if (labels.length > 3) {
+            parts.push(`${labels.length} ${row.label || "items"}`);
+        }
+    }
+    return parts.slice(0, 4).join(" · ") + (parts.length > 4 ? ` (+${parts.length - 4})` : "");
+}
+
+function renderSkillPipeline(cfg, narrowedRows, isScore, filterRows) {
+    const bar = $("skill-pipeline-bar");
+    if (!bar) return;
+    const mode = cfg.purchase_mode || "auto";
+    const fallbackOn = cfg.fallback_scoremax !== false;
+    const prios = cfg.skill_priorities || {};
+    const orderedIds = orderWhitelistByPriority(cfg.skill_whitelist || [], prios);
+    const blCount = (cfg.skill_blacklist || []).length;
+    const frag = document.createDocumentFragment();
+    const addStep = (cls, text) => {
+        if (frag.childNodes.length > 1) {
+            frag.append(make("span", "pipe-arrow", "→"));
+        }
+        frag.append(make("span", "pipe-step " + cls, text));
+    };
+    frag.append(make("span", "pipe-kicker", "Turn 78 plan"));
+    if (mode === "manual") {
+        addStep("is-stop", "Pause at Turn 78 · buy skills in-game");
+    } else if (mode === "auto") {
+        if (!isScore && !fallbackOn) {
+            addStep("is-stop", "End scoremax off · keep leftover SP");
+        } else if (narrowedRows === 0) {
+            addStep("is-scoremax", "1. Scoremax all hinted skills (all Any)");
+        } else {
+            const brief = summarizeNarrowedConditionsBrief(cfg, filterRows);
+            addStep("is-filtered", brief ? ("1. Scoremax matching " + brief) : (`1. Scoremax (${narrowedRows} filters)`));
+        }
+        if (blCount > 0 && (isScore || fallbackOn)) {
+            frag.append(make("span", "pipe-step is-excl", `${blCount} excluded`));
+        }
+    } else {
+        let stepNum = 1;
+        let nMust = 0;
+        let nHigh = 0;
+        let nNorm = 0;
+        for (const id of orderedIds) {
+            const t = getSkillPriority(prios, id);
+            if (t === 1) nMust += 1;
+            else if (t === 2) nHigh += 1;
+            else nNorm += 1;
+        }
+        if (nMust > 0) addStep("is-must", `${stepNum++}. Must (${nMust})`);
+        if (nHigh > 0) addStep("is-high", `${stepNum++}. High (${nHigh})`);
+        if (nNorm > 0) addStep("is-norm", `${stepNum++}. Norm (${nNorm})`);
+        if (orderedIds.length === 0) {
+            addStep("is-stop", "Queue empty");
+        }
+        if (fallbackOn) {
+            if (narrowedRows === 0) {
+                addStep("is-scoremax", `${stepNum}. Scoremax leftover (all Any)`);
+            } else {
+                const brief = summarizeNarrowedConditionsBrief(cfg, filterRows);
+                addStep("is-filtered", brief ? (`${stepNum}. Scoremax (${brief})`) : (`${stepNum}. Scoremax (${narrowedRows} filters)`));
+            }
+            if (blCount > 0) {
+                frag.append(make("span", "pipe-step is-excl", `${blCount} excluded`));
+            }
+        } else {
+            addStep("is-stop", "Stop (keep leftover SP)");
+        }
+    }
+    bar.replaceChildren(frag);
+}
+
+function renderSkillBlacklist(cfg, running, isScore) {
+    const sec = $("skill-blacklist-section");
+    if (!sec) return;
+    const fallbackOn = cfg.fallback_scoremax !== false;
+    const visible = (cfg.purchase_mode === "auto" && (isScore || fallbackOn))
+        || (cfg.purchase_mode === "whitelist" && fallbackOn);
+    sec.hidden = !visible;
+    if (!visible) return;
+    const blIds = Array.isArray(cfg.skill_blacklist) ? cfg.skill_blacklist : [];
+    const cntEl = $("skill-bl-count");
+    if (cntEl) {
+        cntEl.hidden = !blIds.length;
+        cntEl.textContent = String(blIds.length);
+    }
+    const clearBtn = $("skill-bl-clear-btn");
+    if (clearBtn) {
+        clearBtn.hidden = !blIds.length || running;
+    }
+    const inp = $("skill-bl-search");
+    if (inp) {
+        inp.disabled = running;
+    }
+    const chipsEl = $("skill-bl-chips");
+    if (chipsEl) {
+        chipsEl.hidden = !blIds.length;
+        const sig = JSON.stringify([blIds, running, Boolean(state.parentShop && state.parentShop.size)]);
+        if (chipsEl.dataset.sig !== sig) {
+            chipsEl.dataset.sig = sig;
+            const frag = document.createDocumentFragment();
+            for (const sid of blIds) {
+                const sk = (state.parentShop && state.parentShop.get(sid)) || { id: sid, name: "Skill " + sid };
+                const chip = make("span", "skill-bl-chip");
+                if (sk.icon) chip.append(parentSkillIcon(sk.icon));
+                chip.append(make("span", "", sk.name));
+                const rm = make("button", "", "×");
+                rm.type = "button";
+                rm.disabled = running;
+                rm.setAttribute("aria-label", "Un-exclude " + sk.name);
+                rm.addEventListener("click", () => {
+                    const liveCfg = getActiveSkillConfig(state.session);
+                    const nextBl = (liveCfg.skill_blacklist || []).filter((x) => x !== sid);
+                    saveActiveSkillConfig({ skill_blacklist: nextBl });
+                });
+                chip.append(rm);
+                frag.append(chip);
+            }
+            chipsEl.replaceChildren(frag);
+        }
+    }
+}
+
+function renderSkillBlacklistSuggest() {
+    const inp = $("skill-bl-search");
+    const box = $("skill-bl-suggest");
+    const reset = $("skill-bl-search-reset");
+    if (!inp || !box) return;
+    const rawQ = String(inp.value || "");
+    if (reset) reset.hidden = !rawQ;
+    const normQ = normalizeSkillSearch(rawQ);
+    if (!normQ || !state.parentShop || !state.parentShop.size) {
+        box.hidden = true;
+        box.replaceChildren();
+        inp.setAttribute("aria-expanded", "false");
+        return;
+    }
+    const cfg = getActiveSkillConfig(state.session);
+    const wlSet = new Set(cfg.skill_whitelist || []);
+    const blSet = new Set(cfg.skill_blacklist || []);
+    const tokens = normQ.split(" ").filter(Boolean);
+    const hits = [];
+    for (const sk of state.parentShop.values()) {
+        if (wlSet.has(sk.id) || blSet.has(sk.id)) continue;
+        if (!tokens.every((t) => sk.ownNorm.includes(t) || sk.key.includes(t))) continue;
+        const score = sk.norm === normQ ? 0 : (sk.norm.startsWith(normQ) ? 1 : 2);
+        hits.push({ sk, score });
+    }
+    hits.sort((a, b) => a.score - b.score || a.sk.key.localeCompare(b.sk.key));
+    const top = hits.slice(0, 12);
+    if (!top.length) {
+        box.hidden = true;
+        box.replaceChildren();
+        inp.setAttribute("aria-expanded", "false");
+        return;
+    }
+    const frag = document.createDocumentFragment();
+    top.forEach(({ sk }, idx) => {
+        const btn = make("button", "parent-ev-skill-btn" + (sk.rarity === 2 ? " is-gold" : "") + (idx === state.blActiveIdx ? " is-kbd-active" : ""));
+        btn.type = "button";
+        btn.setAttribute("role", "option");
+        btn.dataset.blSid = String(sk.id);
+        if (sk.icon) btn.append(parentSkillIcon(sk.icon));
+        const copy = make("span", "parent-ev-skill-copy");
+        copy.append(make("span", "parent-ev-skill-main", sk.name));
+        if (sk.cond) copy.append(make("span", "parent-ev-skill-alias", sk.cond));
+        btn.append(copy);
+        btn.addEventListener("mousedown", (ev) => ev.preventDefault());
+        btn.addEventListener("click", () => {
+            const liveCfg = getActiveSkillConfig(state.session);
+            const nextBl = [...(liveCfg.skill_blacklist || []), sk.id];
+            inp.value = "";
+            state.blActiveIdx = -1;
+            box.hidden = true;
+            if (reset) reset.hidden = true;
+            inp.setAttribute("aria-expanded", "false");
+            saveActiveSkillConfig({ skill_blacklist: nextBl });
+        });
+        frag.append(btn);
+    });
+    box.replaceChildren(frag);
+    box.hidden = false;
+    inp.setAttribute("aria-expanded", "true");
 }
 
 function renderParentPreferences(session, cfg, running, narrowedRows) {
@@ -3284,7 +3965,8 @@ function renderParentPreferences(session, cfg, running, narrowedRows) {
                 }
                 button.addEventListener("click", () => {
                     if (!button.disabled && button.getAttribute("aria-checked") !== "true") {
-                        saveParentConfig({ [key]: value });
+                        if (key === "purchase_mode") saveActiveSkillConfig({ [key]: value });
+                        else saveParentConfig({ [key]: value });
                     }
                 });
                 host.append(button);
@@ -3307,7 +3989,8 @@ function renderParentPreferences(session, cfg, running, narrowedRows) {
                         target.focus();
                         if (!target.disabled && target.getAttribute("aria-checked") !== "true") {
                             const val = values ? values[nextIdx] : nextIdx;
-                            saveParentConfig({ [key]: val });
+                            if (key === "purchase_mode") saveActiveSkillConfig({ [key]: val });
+                            else saveParentConfig({ [key]: val });
                         }
                     }
                 });
@@ -3365,11 +4048,74 @@ function renderParentPreferences(session, cfg, running, narrowedRows) {
             prefHost.classList.toggle("has-style-warn", isLow);
         }
     }
+    const isScore = isScoreSkillMode();
+    const fallbackOn = cfg.fallback_scoremax !== false;
     choices("parent-purchases", "purchase_mode", ["Auto", "Whitelist", "Manual"], ["auto", "whitelist", "manual"]);
     $("parent-folio-filters").dataset.purchase = cfg.purchase_mode;
-    $("parent-conditions-head").hidden = $("parent-filter-rows").hidden = cfg.purchase_mode !== "auto";
-    $("parent-whitelist").hidden = $("parent-extra-line").hidden = cfg.purchase_mode !== "whitelist";
+    const showFiltersForWhitelist = Boolean(cfg.purchase_mode === "whitelist" && fallbackOn && state.whitelistFiltersOpen);
+    $("parent-conditions-head").hidden = $("parent-filter-rows").hidden = !(cfg.purchase_mode === "auto" || showFiltersForWhitelist);
+    $("parent-whitelist").hidden = cfg.purchase_mode !== "whitelist";
+    $("parent-extra-line").hidden = isScore || cfg.purchase_mode !== "whitelist";
     $("parent-manual-note").hidden = cfg.purchase_mode !== "manual";
+    const fbLine = $("skill-fallback-line");
+    const fbBtn = $("skill-fallback-btn");
+    const fbLbl = $("skill-fallback-label");
+    const scopePill = $("skill-scope-pill");
+    const editFiltersBtn = $("skill-edit-filters-btn");
+    if (fbLine) {
+        fbLine.hidden = cfg.purchase_mode === "manual";
+    }
+    if (fbBtn && fbLbl) {
+        const hideToggle = isScore && cfg.purchase_mode === "auto";
+        fbBtn.hidden = hideToggle;
+        fbBtn.disabled = running;
+        fbBtn.setAttribute("aria-checked", String(fallbackOn));
+        const stNode = fbBtn.querySelector(".toggle-state");
+        if (stNode) stNode.textContent = fallbackOn ? "On" : "Off";
+        fbLbl.textContent = cfg.purchase_mode === "whitelist" ? "Then scoremax" : "End scoremax";
+        fbBtn.title = cfg.purchase_mode === "whitelist"
+            ? "Buy all whitelist skills first, then scoremax leftover SP within Auto conditions"
+            : "Spend leftover SP at career end maximizing rating within Auto conditions";
+    }
+    const canEditWhitelistFilters = Boolean(cfg.purchase_mode === "whitelist" && fallbackOn);
+    if (scopePill) {
+        let scopeTxt = "";
+        let scopeCls = "skill-scope-pill";
+        if (cfg.purchase_mode === "auto") {
+            if (!isScore && !fallbackOn) {
+                scopeTxt = "No end scoremax";
+                scopeCls += " is-off";
+            } else if (narrowedRows === 0) {
+                scopeTxt = "True scoremax · all Any";
+                scopeCls += " is-true-scoremax";
+            } else {
+                scopeTxt = `Filtered scoremax · ${narrowedRows} narrowed`;
+                scopeCls += " is-filtered";
+            }
+        } else if (cfg.purchase_mode === "whitelist" && !fallbackOn) {
+            scopeTxt = "Queue only";
+            scopeCls += " is-off";
+        }
+        scopePill.textContent = scopeTxt;
+        scopePill.className = scopeCls;
+        scopePill.hidden = !scopeTxt || canEditWhitelistFilters;
+    }
+    if (editFiltersBtn) {
+        editFiltersBtn.hidden = !canEditWhitelistFilters;
+        if (canEditWhitelistFilters) {
+            const caret = state.whitelistFiltersOpen ? "▴" : "▾";
+            const scopePrefix = narrowedRows === 0
+                ? "Fallback: all Any"
+                : `Fallback: ${narrowedRows} ${narrowedRows === 1 ? "filter" : "filters"}`;
+            editFiltersBtn.textContent = `${scopePrefix} · ${state.whitelistFiltersOpen ? "Hide" : "Conditions"} ${caret}`;
+            editFiltersBtn.classList.toggle("is-true-scoremax", narrowedRows === 0 && !state.whitelistFiltersOpen);
+        }
+        editFiltersBtn.setAttribute("aria-expanded", String(Boolean(canEditWhitelistFilters && state.whitelistFiltersOpen)));
+    }
+    const catalog = state.parentCatalog || (session && session.parent_catalog) || {};
+    const filterRows = Array.isArray(catalog.filter_rows) ? catalog.filter_rows : [];
+    renderSkillPipeline(cfg, narrowedRows, isScore, filterRows);
+    renderSkillBlacklist(cfg, running, isScore);
     const manualSaved = $("parent-manual-saved");
     if (manualSaved) {
         if (cfg.purchase_mode === "manual") {
@@ -3396,7 +4142,7 @@ function renderParentPreferences(session, cfg, running, narrowedRows) {
                     btn.disabled = running;
                     btn.addEventListener("click", () => {
                         if (!btn.disabled) {
-                            saveParentConfig({ purchase_mode: lk.mode });
+                            saveActiveSkillConfig({ purchase_mode: lk.mode });
                         }
                     });
                     manualSaved.append(btn);
@@ -3410,11 +4156,11 @@ function renderParentPreferences(session, cfg, running, narrowedRows) {
             manualSaved.hidden = true;
         }
     }
-    if (cfg.purchase_mode === "whitelist" && state.parentFolio === "filters") renderParentShop(cfg, running);
+    if (cfg.purchase_mode === "whitelist" && (isScore || state.parentFolio === "filters")) renderParentShop(cfg, running);
 }
 
 function bindParentShop() {
-    const refresh = () => renderParentShop(getParentConfig(state.session), Boolean(state.session?.runner?.running || state.careerStarting));
+    const refresh = () => renderParentShop(getActiveSkillConfig(state.session), Boolean(state.session?.runner?.running || state.careerStarting));
     const search = $("parent-shop-search");
     let shopSearchTimer = null;
     search.addEventListener("input", () => {
@@ -3485,36 +4231,242 @@ function bindParentShop() {
         view.setAttribute("aria-expanded", String(view.getAttribute("aria-expanded") !== "true"));
     });
     $("parent-whitelist").addEventListener("click", (event) => {
+        const pqBtn = event.target.closest("[data-pq-act]");
+        if (pqBtn) {
+            if (pqBtn.disabled || state.session?.runner?.running || state.careerStarting) return;
+            const act = pqBtn.dataset.pqAct;
+            const sid = Number(pqBtn.dataset.pqId);
+            const curCfg = getActiveSkillConfig(state.session);
+            const ordered = orderWhitelistByPriority(curCfg.skill_whitelist || [], curCfg.skill_priorities || {});
+            const prios = { ...(curCfg.skill_priorities || {}) };
+            const idx = ordered.indexOf(sid);
+            if (idx === -1) return;
+            if (act === "remove") {
+                const nextWl = ordered.filter((x) => x !== sid);
+                delete prios[String(sid)];
+                saveActiveSkillConfig({ skill_whitelist: nextWl, skill_priorities: prios });
+                return;
+            }
+            if (act === "tier") {
+                const curTier = getSkillPriority(prios, sid);
+                const nextTier = curTier === 1 ? 2 : (curTier === 2 ? 3 : 1);
+                prios[String(sid)] = nextTier;
+                saveActiveSkillConfig({ skill_whitelist: ordered, skill_priorities: prios });
+                return;
+            }
+            if (act === "up" && idx > 0) {
+                const targetTier = getSkillPriority(prios, ordered[idx - 1]);
+                const nextWl = [...ordered];
+                nextWl[idx] = nextWl[idx - 1];
+                nextWl[idx - 1] = sid;
+                prios[String(sid)] = targetTier;
+                saveActiveSkillConfig({ skill_whitelist: nextWl, skill_priorities: prios });
+                return;
+            }
+            if (act === "down" && idx < ordered.length - 1) {
+                const targetTier = getSkillPriority(prios, ordered[idx + 1]);
+                const nextWl = [...ordered];
+                nextWl[idx] = nextWl[idx + 1];
+                nextWl[idx + 1] = sid;
+                prios[String(sid)] = targetTier;
+                saveActiveSkillConfig({ skill_whitelist: nextWl, skill_priorities: prios });
+                return;
+            }
+            return;
+        }
         const row = event.target.closest("[data-skill]");
         if (!row || row.disabled || state.session?.runner?.running || state.careerStarting) return;
-        const selected = new Set(getParentConfig(state.session).skill_whitelist);
+        const curCfg = getActiveSkillConfig(state.session);
+        const selected = new Set(curCfg.skill_whitelist || []);
+        const prios = { ...(curCfg.skill_priorities || {}) };
         const id = Number(row.dataset.skill);
         if (row.dataset.covered === "true") {
             const coverId = Number(row.dataset.coveredBy || 0);
-            if (coverId) selected.delete(coverId);
+            const coverTier = coverId ? getSkillPriority(prios, coverId) : DEFAULT_SKILL_PRIORITY;
+            if (coverId) {
+                selected.delete(coverId);
+                delete prios[String(coverId)];
+            }
             const sk = state.parentShop && state.parentShop.get(id);
             for (let up = sk && sk.upgrade; up; up = up.upgrade) {
                 selected.delete(up.id);
+                delete prios[String(up.id)];
             }
             selected.add(id);
+            prios[String(id)] = coverTier;
             for (let prev = sk && state.parentShop.get(sk.lower); prev; prev = state.parentShop.get(prev.lower)) {
                 selected.delete(prev.id);
+                delete prios[String(prev.id)];
             }
-            saveParentConfig({ skill_whitelist: [...selected] });
+            saveActiveSkillConfig({ skill_whitelist: [...selected], skill_priorities: prios });
             return;
         }
         if (!selected.delete(id)) {
             selected.add(id);
+            let inheritedTier = DEFAULT_SKILL_PRIORITY;
             const sk = state.parentShop && state.parentShop.get(id);
             for (let prev = sk && state.parentShop.get(sk.lower); prev; prev = state.parentShop.get(prev.lower)) {
+                if (selected.has(prev.id)) {
+                    inheritedTier = Math.min(inheritedTier, getSkillPriority(prios, prev.id));
+                }
                 selected.delete(prev.id);
+                delete prios[String(prev.id)];
             }
+            prios[String(id)] = inheritedTier;
+        } else {
+            delete prios[String(id)];
         }
-        saveParentConfig({ skill_whitelist: [...selected] });
+        saveActiveSkillConfig({ skill_whitelist: [...selected], skill_priorities: prios });
     });
+    const picksHost = $("parent-picked-list");
+    if (picksHost) {
+        const clearDropClasses = () => {
+            for (const el of picksHost.querySelectorAll(".is-drop-before, .is-drop-after, .is-dragging")) {
+                el.classList.remove("is-drop-before", "is-drop-after", "is-dragging");
+            }
+        };
+        picksHost.addEventListener("dragstart", (ev) => {
+            const row = ev.target.closest(".pq-row");
+            if (!row || row.classList.contains("is-locked")) return;
+            state.pqDragId = Number(row.dataset.pqSkill || 0);
+            row.classList.add("is-dragging");
+            if (ev.dataTransfer) {
+                ev.dataTransfer.effectAllowed = "move";
+                ev.dataTransfer.setData("text/plain", String(state.pqDragId));
+            }
+        });
+        picksHost.addEventListener("dragover", (ev) => {
+            if (!state.pqDragId) return;
+            const row = ev.target.closest(".pq-row");
+            if (!row) return;
+            ev.preventDefault();
+            if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+            const rect = row.getBoundingClientRect();
+            const after = (ev.clientY - rect.top) > (rect.height / 2);
+            for (const el of picksHost.querySelectorAll(".is-drop-before, .is-drop-after")) {
+                if (el !== row) el.classList.remove("is-drop-before", "is-drop-after");
+            }
+            row.classList.toggle("is-drop-after", after);
+            row.classList.toggle("is-drop-before", !after);
+        });
+        picksHost.addEventListener("dragleave", (ev) => {
+            const row = ev.target.closest(".pq-row");
+            if (row && !row.contains(ev.relatedTarget)) {
+                row.classList.remove("is-drop-before", "is-drop-after");
+            }
+        });
+        picksHost.addEventListener("drop", (ev) => {
+            ev.preventDefault();
+            const dragId = state.pqDragId;
+            state.pqDragId = 0;
+            const row = ev.target.closest(".pq-row");
+            clearDropClasses();
+            if (!dragId || !row || state.session?.runner?.running || state.careerStarting) return;
+            const targetId = Number(row.dataset.pqSkill || 0);
+            if (!targetId || targetId === dragId) return;
+            const rect = row.getBoundingClientRect();
+            const after = (ev.clientY - rect.top) > (rect.height / 2);
+            const curCfg = getActiveSkillConfig(state.session);
+            const ordered = orderWhitelistByPriority(curCfg.skill_whitelist || [], curCfg.skill_priorities || {});
+            const prios = { ...(curCfg.skill_priorities || {}) };
+            const fromIdx = ordered.indexOf(dragId);
+            if (fromIdx === -1) return;
+            const targetTier = getSkillPriority(prios, targetId);
+            const without = ordered.filter((x) => x !== dragId);
+            let insertAt = without.indexOf(targetId);
+            if (insertAt === -1) return;
+            if (after) insertAt += 1;
+            without.splice(insertAt, 0, dragId);
+            prios[String(dragId)] = targetTier;
+            saveActiveSkillConfig({ skill_whitelist: without, skill_priorities: prios });
+        });
+        picksHost.addEventListener("dragend", () => {
+            state.pqDragId = 0;
+            clearDropClasses();
+        });
+    }
     bindInlineConfirm($("parent-shop-clear"), "Clear all", "Confirm clear?", 3500, () => {
-        saveParentConfig({ skill_whitelist: [] });
+        saveActiveSkillConfig({ skill_whitelist: [], skill_priorities: {} });
     });
+    const blInput = $("skill-bl-search");
+    if (blInput) {
+        blInput.addEventListener("input", () => {
+            state.blActiveIdx = -1;
+            renderSkillBlacklistSuggest();
+        });
+        blInput.addEventListener("focus", () => {
+            if (!state.parentShop && !state.parentShopLoading) loadParentShop();
+            if (blInput.value.trim()) renderSkillBlacklistSuggest();
+        });
+        blInput.addEventListener("blur", () => {
+            setTimeout(() => {
+                const box = $("skill-bl-suggest");
+                if (box) box.hidden = true;
+                blInput.setAttribute("aria-expanded", "false");
+            }, 120);
+        });
+        blInput.addEventListener("keydown", (ev) => {
+            const box = $("skill-bl-suggest");
+            const opts = box && !box.hidden ? Array.from(box.querySelectorAll('[role="option"]')) : [];
+            if (ev.key === "ArrowDown" && opts.length) {
+                ev.preventDefault();
+                state.blActiveIdx = (state.blActiveIdx + 1) % opts.length;
+                renderSkillBlacklistSuggest();
+                return;
+            }
+            if (ev.key === "ArrowUp" && opts.length) {
+                ev.preventDefault();
+                state.blActiveIdx = (state.blActiveIdx - 1 + opts.length) % opts.length;
+                renderSkillBlacklistSuggest();
+                return;
+            }
+            if (ev.key === "Enter" && opts.length) {
+                ev.preventDefault();
+                const pick = opts[Math.max(0, state.blActiveIdx)] || opts[0];
+                if (pick) pick.click();
+                return;
+            }
+            if (ev.key === "Escape") {
+                if (box) box.hidden = true;
+                blInput.value = "";
+                const rst = $("skill-bl-search-reset");
+                if (rst) rst.hidden = true;
+                blInput.setAttribute("aria-expanded", "false");
+            }
+        });
+    }
+    const blReset = $("skill-bl-search-reset");
+    if (blReset && blInput) {
+        blReset.addEventListener("click", () => {
+            blInput.value = "";
+            blReset.hidden = true;
+            state.blActiveIdx = -1;
+            const box = $("skill-bl-suggest");
+            if (box) box.hidden = true;
+            blInput.focus();
+        });
+    }
+    const blClear = $("skill-bl-clear-btn");
+    if (blClear) {
+        bindInlineConfirm(blClear, "Clear", "Clear?", 3000, () => {
+            saveActiveSkillConfig({ skill_blacklist: [] });
+        });
+    }
+    const fbBtn = $("skill-fallback-btn");
+    if (fbBtn) {
+        fbBtn.addEventListener("click", () => {
+            if (fbBtn.disabled || state.session?.runner?.running || state.careerStarting) return;
+            const cur = getActiveSkillConfig(state.session);
+            saveActiveSkillConfig({ fallback_scoremax: cur.fallback_scoremax === false });
+        });
+    }
+    const editFiltersBtn = $("skill-edit-filters-btn");
+    if (editFiltersBtn) {
+        editFiltersBtn.addEventListener("click", () => {
+            state.whitelistFiltersOpen = !state.whitelistFiltersOpen;
+            renderParentPanel(state.session);
+        });
+    }
     const input = $("parent-extra");
     const update = (n) => {
         const extra = Math.max(0, Math.min(99, Math.trunc(n || 0)));
@@ -3535,12 +4487,13 @@ function bindParentShop() {
 
 function renderParentPanel(session) {
     const panel = $("parent-panel");
+    const isScore = state.selectedMode === "scoremaxxer";
+    const isParent = state.selectedMode === "parent_farmer";
     const parentActive = Boolean(
         state.selectedTab !== "utilities" &&
         session &&
-        session.parent_enabled &&
-        state.selectedMode === "parent_farmer" &&
-        isSelectionUnlocked()
+        isSelectionUnlocked() &&
+        ((isParent && session.parent_enabled) || isScore)
     );
     if (!parentActive) {
         if (panel) {
@@ -3556,8 +4509,15 @@ function renderParentPanel(session) {
     }
     panel.inert = Boolean(state.parentModalTurn);
     panel.style.display = "";
+    panel.dataset.skillMode = isScore ? "scoremaxxer" : "parent_farmer";
+
+    const parentTitle = $("parent-title");
+    if (parentTitle) {
+        parentTitle.textContent = isScore ? "Scoremaxxer · Skills" : "Parent Farmer";
+    }
 
     const cfg = getParentConfig(session);
+    const skillCfg = isScore ? getScoreConfig(session) : cfg;
     const catalog = state.parentCatalog || (session && session.parent_catalog) || {};
     const filterRows = Array.isArray(catalog.filter_rows) ? catalog.filter_rows : [];
     const bannerSet = new Set(Array.isArray(catalog.banner_race_ids) ? catalog.banner_race_ids : []);
@@ -3586,7 +4546,14 @@ function renderParentPanel(session) {
 
     const summaryPill = $("parent-summary-pill");
     if (summaryPill) {
-        summaryPill.textContent = summarizeParentConfig(cfg, session);
+        if (isScore) {
+            summaryPill.textContent = summarizeScoreSkillConfig(skillCfg);
+            summaryPill.hidden = false;
+        } else {
+            const pSum = summarizeParentConfig(cfg, session);
+            summaryPill.textContent = pSum;
+            summaryPill.hidden = !pSum;
+        }
     }
 
     const brain = (session && session.brain) || {};
@@ -3596,7 +4563,7 @@ function renderParentPanel(session) {
         const warnParts = [];
         let warnAction = null;
         if (!brain.has_api_key) {
-            warnParts.push("Add an API key to run Parent Farmer.");
+            warnParts.push(isScore ? "Add an API key to run Scoremaxxer." : "Add an API key to run Parent Farmer.");
             warnAction = {
                 label: "Set key",
                 onClick: (event) => {
@@ -3607,11 +4574,12 @@ function renderParentPanel(session) {
         } else if (!brain.online) {
             warnParts.push("Brain server unreachable.");
             warnAction = { label: "Recheck", onClick: () => recheckKeyStatus() };
-        } else if (!hasParentModel) {
+        } else if (!isScore && !hasParentModel) {
             warnParts.push("Parent Farmer is unavailable on this server.");
         }
-        if (state.parentSaveError) {
-            warnParts.push(state.parentSaveError);
+        const saveErr = isScore ? state.scoreSaveError : state.parentSaveError;
+        if (saveErr) {
+            warnParts.push(saveErr);
         }
         const warnText = warnParts.join(" · ");
         const warnSig = warnText + "|" + (warnAction ? warnAction.label : "");
@@ -4451,7 +5419,7 @@ function renderParentPanel(session) {
     }
     let narrowedRows = 0;
     for (let i = 0; i < PARENT_ROW_WIDTHS.length; i += 1) {
-        const mask = Number(cfg.filter_masks[i] || PARENT_FULL_MASKS[i]);
+        const mask = Number(skillCfg.filter_masks[i] || PARENT_FULL_MASKS[i]);
         if (mask !== PARENT_FULL_MASKS[i]) {
             narrowedRows += 1;
         }
@@ -4472,7 +5440,7 @@ function renderParentPanel(session) {
         let alreadyMatched = false;
         const matchParts = [];
         if (apts.source !== "manual") {
-            const targetMasks = [...cfg.filter_masks];
+            const targetMasks = [...skillCfg.filter_masks];
             const gNames = [];
             const dNames = [];
             const sNames = [];
@@ -4508,7 +5476,7 @@ function renderParentPanel(session) {
             if (gNames.length) matchParts.push(gNames.join("/"));
             if (dNames.length) matchParts.push(dNames.join("/"));
             if (sNames.length) matchParts.push(sNames.join("/"));
-            alreadyMatched = targetMasks.every((m, idx) => Number(m) === Number(cfg.filter_masks[idx]));
+            alreadyMatched = targetMasks.every((m, idx) => Number(m) === Number(skillCfg.filter_masks[idx]));
         }
         const actionsWrap = matchUmaBtn.parentElement;
         if (actionsWrap) {
@@ -4537,7 +5505,9 @@ function renderParentPanel(session) {
 
     const rowsHost = $("parent-filter-rows");
     if (rowsHost) {
-        const orderedIndices = [4, 1, 3, 5, 6, 7, 8, 2, 0];
+        const primaryIndices = [4, 1, 3];
+        const advIndices = [5, 6, 7, 8, 2, 0];
+        const orderedIndices = [...primaryIndices, ...advIndices];
         if (!filterRows.length) {
             if (rowsHost.dataset.catalogSig !== "__empty__") {
                 rowsHost.dataset.catalogSig = "__empty__";
@@ -4553,6 +5523,81 @@ function renderParentPanel(session) {
                 rowsHost.append(emptyBox);
             }
         } else {
+            const buildConditionRow = (rIdx) => {
+                const row = rowByIdx.get(rIdx);
+                if (!row) return null;
+                const width = Number(row.width || PARENT_ROW_WIDTHS[rIdx] || 1);
+                const full = (1 << width) - 1;
+                const opts = Array.isArray(row.options) ? row.options : [];
+
+                const rowEl = make("div", `parent-filter-row${rIdx === 0 ? " is-wide" : ""}`);
+                rowEl.dataset.row = String(rIdx);
+                const lbl = make("span", "label", row.label || row.key);
+                lbl.id = `parent-filter-lbl-${rIdx}`;
+                rowEl.append(lbl);
+
+                const optsEl = make("div", "parent-filter-opts");
+                optsEl.setAttribute("role", "group");
+                optsEl.setAttribute("aria-labelledby", lbl.id);
+
+                const anyBtn = make("button", "ink-opt is-any", "Any");
+                anyBtn.type = "button";
+                anyBtn.dataset.bit = "any";
+                anyBtn.addEventListener("click", () => {
+                    const liveLocked = Boolean((state.session && state.session.runner && state.session.runner.running === true) || state.careerStarting);
+                    const liveCfg = getActiveSkillConfig(state.session);
+                    const liveMask = Number(liveCfg.filter_masks[rIdx] || full);
+                    if (liveLocked || liveMask === full) {
+                        return;
+                    }
+                    const nextMasks = [...liveCfg.filter_masks];
+                    nextMasks[rIdx] = full;
+                    saveActiveSkillConfig({ filter_masks: nextMasks });
+                });
+                optsEl.append(anyBtn);
+
+                for (const opt of opts) {
+                    const bitNum = Number(opt.bit);
+                    const bit = 1 << bitNum;
+                    const rawLabel = sanitizeText(opt.label || "");
+                    const optLabel = (rIdx === 0 || row.key === "track") ? normalizeTrackLabel(rawLabel) : rawLabel;
+                    const isAnyOpt = opt.value === "" || optLabel === "Any";
+                    const btn = make("button", `ink-opt${isAnyOpt ? " is-any" : ""}`, optLabel);
+                    btn.type = "button";
+                    btn.dataset.bit = String(bitNum);
+                    btn.addEventListener("click", () => {
+                        const liveLocked = Boolean((state.session && state.session.runner && state.session.runner.running === true) || state.careerStarting);
+                        if (liveLocked) {
+                            return;
+                        }
+                        const liveCfg = getActiveSkillConfig(state.session);
+                        const liveMask = Number(liveCfg.filter_masks[rIdx] || full);
+                        const liveAll = liveMask === full;
+                        const liveOn = !liveAll && (liveMask & bit) !== 0;
+                        const nextMasks = [...liveCfg.filter_masks];
+                        let nm;
+                        if (liveAll) {
+                            nm = bit;
+                        } else if (liveOn) {
+                            nm = liveMask & ~bit;
+                            if (nm === 0) {
+                                nm = full;
+                            }
+                        } else {
+                            nm = liveMask | bit;
+                            if (nm === full) {
+                                nm = full;
+                            }
+                        }
+                        nextMasks[rIdx] = nm;
+                        saveActiveSkillConfig({ filter_masks: nextMasks });
+                    });
+                    optsEl.append(btn);
+                }
+
+                rowEl.append(optsEl);
+                return rowEl;
+            };
             const catSig = orderedIndices.map((rIdx) => {
                 const r = rowByIdx.get(rIdx);
                 if (!r) return "";
@@ -4561,92 +5606,46 @@ function renderParentPanel(session) {
             if (rowsHost.dataset.catalogSig !== catSig) {
                 rowsHost.dataset.catalogSig = catSig;
                 rowsHost.innerHTML = "";
-                for (const rIdx of orderedIndices) {
-                    const row = rowByIdx.get(rIdx);
-                    if (!row) {
-                        continue;
-                    }
-                    const width = Number(row.width || PARENT_ROW_WIDTHS[rIdx] || 1);
-                    const full = (1 << width) - 1;
-                    const opts = Array.isArray(row.options) ? row.options : [];
-
-                    const rowEl = make("div", `parent-filter-row${rIdx === 0 ? " is-wide" : ""}`);
-                    rowEl.dataset.row = String(rIdx);
-                    const lbl = make("span", "label", row.label || row.key);
-                    lbl.id = `parent-filter-lbl-${rIdx}`;
-                    rowEl.append(lbl);
-
-                    const optsEl = make("div", "parent-filter-opts");
-                    optsEl.setAttribute("role", "group");
-                    optsEl.setAttribute("aria-labelledby", lbl.id);
-
-                    const anyBtn = make("button", "ink-opt is-any", "Any");
-                    anyBtn.type = "button";
-                    anyBtn.dataset.bit = "any";
-                    anyBtn.addEventListener("click", () => {
-                        const liveLocked = Boolean((state.session && state.session.runner && state.session.runner.running === true) || state.careerStarting);
-                        const liveCfg = getParentConfig(state.session);
-                        const liveMask = Number(liveCfg.filter_masks[rIdx] || full);
-                        if (liveLocked || liveMask === full) {
-                            return;
-                        }
-                        const nextMasks = [...liveCfg.filter_masks];
-                        nextMasks[rIdx] = full;
-                        saveParentConfig({ filter_masks: nextMasks });
-                    });
-                    optsEl.append(anyBtn);
-
-                    for (const opt of opts) {
-                        const bitNum = Number(opt.bit);
-                        const bit = 1 << bitNum;
-                        const rawLabel = sanitizeText(opt.label || "");
-                        const optLabel = (rIdx === 0 || row.key === "track") ? normalizeTrackLabel(rawLabel) : rawLabel;
-                        const isAnyOpt = opt.value === "" || optLabel === "Any";
-                        const btn = make("button", `ink-opt${isAnyOpt ? " is-any" : ""}`, optLabel);
-                        btn.type = "button";
-                        btn.dataset.bit = String(bitNum);
-                        btn.addEventListener("click", () => {
-                            const liveLocked = Boolean((state.session && state.session.runner && state.session.runner.running === true) || state.careerStarting);
-                            if (liveLocked) {
-                                return;
-                            }
-                            const liveCfg = getParentConfig(state.session);
-                            const liveMask = Number(liveCfg.filter_masks[rIdx] || full);
-                            const liveAll = liveMask === full;
-                            const liveOn = !liveAll && (liveMask & bit) !== 0;
-                            const nextMasks = [...liveCfg.filter_masks];
-                            let nm;
-                            if (liveAll) {
-                                nm = bit;
-                            } else if (liveOn) {
-                                nm = liveMask & ~bit;
-                                if (nm === 0) {
-                                    nm = full;
-                                }
-                            } else {
-                                nm = liveMask | bit;
-                                if (nm === full) {
-                                    nm = full;
-                                }
-                            }
-                            nextMasks[rIdx] = nm;
-                            saveParentConfig({ filter_masks: nextMasks });
-                        });
-                        optsEl.append(btn);
-                    }
-
-                    rowEl.append(optsEl);
-                    rowsHost.append(rowEl);
+                const primaryWrap = make("div", "parent-filter-primary");
+                for (const rIdx of primaryIndices) {
+                    const el = buildConditionRow(rIdx);
+                    if (el) primaryWrap.append(el);
                 }
+                const advBar = make("div", "parent-filter-adv-bar");
+                const advBtn = make("button", "skill-adv-toggle-btn");
+                advBtn.type = "button";
+                advBtn.id = "skill-adv-filters-btn";
+                advBtn.setAttribute("aria-expanded", "false");
+                advBtn.setAttribute("aria-controls", "parent-filter-adv-grid");
+                advBtn.append(
+                    make("span", "skill-adv-lbl", "Track, Season & Weather"),
+                    make("span", "skill-adv-meta", "All Any ▾")
+                );
+                advBtn.addEventListener("click", () => {
+                    state.advConditionsOpen = !state.advConditionsOpen;
+                    renderParentPanel(state.session);
+                });
+                advBar.append(advBtn);
+
+                const advGrid = make("div", "parent-filter-adv-grid");
+                advGrid.id = "parent-filter-adv-grid";
+                advGrid.hidden = true;
+                for (const rIdx of advIndices) {
+                    const el = buildConditionRow(rIdx);
+                    if (el) advGrid.append(el);
+                }
+                rowsHost.append(primaryWrap, advBar, advGrid);
             }
+            let advNarrowed = 0;
             for (const rIdx of orderedIndices) {
                 const row = rowByIdx.get(rIdx);
                 const rowEl = rowsHost.querySelector(`[data-row="${rIdx}"]`);
                 if (!row || !rowEl) continue;
                 const width = Number(row.width || PARENT_ROW_WIDTHS[rIdx] || 1);
                 const full = (1 << width) - 1;
-                const curMask = Number(cfg.filter_masks[rIdx] || full);
+                const curMask = Number(skillCfg.filter_masks[rIdx] || full);
                 const isAll = curMask === full;
+                if (!isAll && advIndices.includes(rIdx)) advNarrowed += 1;
                 rowEl.classList.toggle("is-narrowed", !isAll);
                 for (const btn of rowEl.querySelectorAll(".ink-opt")) {
                     const bitAttr = btn.dataset.bit;
@@ -4663,13 +5662,29 @@ function renderParentPanel(session) {
                     }
                 }
             }
+            const advOpen = Boolean(state.advConditionsOpen || advNarrowed > 0);
+            const advGrid = $("parent-filter-adv-grid");
+            const advBtn = $("skill-adv-filters-btn");
+            if (advGrid) advGrid.hidden = !advOpen;
+            if (advBtn) {
+                advBtn.setAttribute("aria-expanded", String(advOpen));
+                advBtn.classList.toggle("has-narrowed", advNarrowed > 0);
+                const metaEl = advBtn.querySelector(".skill-adv-meta");
+                if (metaEl) {
+                    const caret = advOpen ? "▴" : "▾";
+                    metaEl.textContent = advNarrowed > 0
+                        ? `${advNarrowed} narrowed ${caret}`
+                        : `All Any ${caret}`;
+                }
+            }
         }
     }
 
-    renderParentPreferences(session, cfg, locked, narrowedRows);
+    renderParentPreferences(session, skillCfg, locked, narrowedRows);
     const folioTabsHost = $("parent-folio-tabs");
     const nEvActive = (cfg.target_skills || []).length + Object.keys(cfg.event_locks || {}).length;
     if (folioTabsHost) {
+        folioTabsHost.hidden = isScore;
         const skillsMeta = cfg.purchase_mode === "auto"
             ? (narrowedRows ? String(narrowedRows) : "")
             : cfg.purchase_mode === "whitelist"
@@ -4751,26 +5766,27 @@ function renderParentPanel(session) {
     const fSched = $("parent-folio-schedule");
     const fFilt = $("parent-folio-filters");
     const fEv = $("parent-events-block");
-    if (fSched) fSched.hidden = state.parentFolio !== "schedule";
+    const activeFolio = isScore ? "filters" : state.parentFolio;
+    if (fSched) fSched.hidden = activeFolio !== "schedule";
     if (fFilt) {
-        fFilt.hidden = state.parentFolio !== "filters";
-        if (state.parentFolio !== "filters") {
+        fFilt.hidden = activeFolio !== "filters";
+        if (activeFolio !== "filters") {
             fFilt.style.minHeight = "";
             state.parentModeScrollAnchor = null;
         }
     }
-    if (fEv) fEv.hidden = state.parentFolio !== "events";
+    if (fEv) fEv.hidden = activeFolio !== "events";
 
-    if (state.parentModalTurn) {
+    if (state.parentModalTurn && !isScore) {
         renderParentTurnModal(session);
     }
 
-    if (state.parentFolio === "filters" && !state.parentShop && !state.parentShopLoading && !state.parentShopError) {
+    if (activeFolio === "filters" && !state.parentShop && !state.parentShopLoading && !state.parentShopError) {
         loadParentShop();
     }
-    if (state.parentFolio === "events") {
+    if (!isScore && activeFolio === "events") {
         renderParentEventsBlock(session, cfg, locked);
-    } else if (nEvActive > 0 && !state.parentEventsCatalog && !state.parentEventsError) {
+    } else if (!isScore && nEvActive > 0 && !state.parentEventsCatalog && !state.parentEventsError) {
         ensureParentEventsCatalog();
     }
     syncPlannerScrollState();
@@ -6916,7 +7932,7 @@ function syncScenarioArt(scenarioId) {
     name.classList.toggle("is-placeholder", !careerInView && !finishedInView && !unsupported);
     name.classList.toggle("long-name", /\S{13}/.test(name.textContent));
     const planner = $("open-planner");
-    const planning = state.selectedMode === "parent_farmer" && session.parent_enabled;
+    const planning = (state.selectedMode === "parent_farmer" && session.parent_enabled) || state.selectedMode === "scoremaxxer";
     const cm = state.selectedMode === "ace_factory" && session.cm_enabled;
     planner.hidden = !(planning || cm) || !isSelectionUnlocked();
     updatePlannerShortcut();
@@ -7304,6 +8320,7 @@ function selectModel(modeId, event) {
     if (typeof closeUtilitiesPicker === "function") closeUtilitiesPicker();
     if (state.keyEditorOpen) closeKeyPopover(false);
     closeParentSkillSuggest(false);
+    state.whitelistFiltersOpen = false;
     const prevMode = state.selectedMode;
     state.userPickedScenario = true;
     state.selectedMode = mod.id;
@@ -7405,6 +8422,7 @@ function isSelectedModeBrainUnavailable(session) {
 }
 
 function openKeyPopover(viaPointer) {
+    if (state.updatePopoverOpen) closeUpdatePopover(false);
     const editor = $("keybar-editor") || $("key-popover");
     state.keyEditorOpen = true;
     if (editor) {
@@ -7814,7 +8832,7 @@ function renderKeyStatus(session) {
     const isOpen = editor ? !editor.hidden : showEditor;
     const badge = $("key-status-badge");
     if (badge) {
-        const compactPhone = Boolean(window.innerWidth <= 420);
+        const compactPhone = Boolean(window.innerWidth <= 520);
         state.keyLastCompactPhone = compactPhone;
         badge.textContent = !hasKey
             ? "NO KEY"
@@ -7855,6 +8873,1948 @@ function renderKeyStatus(session) {
         maskMeta.hidden = !(hasKey && state.keyMask);
     }
     syncKeySaveBtn();
+}
+
+function readDismissedUpdateTarget() {
+    try {
+        return String(localStorage.getItem(UPDATE_DISMISSED_KEY) || "").trim();
+    } catch (_e) {
+        return "";
+    }
+}
+
+function saveDismissedUpdateTarget(targetId) {
+    try {
+        if (targetId) {
+            localStorage.setItem(UPDATE_DISMISSED_KEY, String(targetId));
+        } else {
+            localStorage.removeItem(UPDATE_DISMISSED_KEY);
+        }
+    } catch (_e) {
+    }
+}
+
+function readDismissedUpdateErrorKey() {
+    try {
+        return String(localStorage.getItem(UPDATE_DISMISSED_ERROR_KEY) || "").trim();
+    } catch (_e) {
+        return "";
+    }
+}
+
+function saveDismissedUpdateErrorKey(errorKey) {
+    try {
+        if (errorKey) {
+            localStorage.setItem(UPDATE_DISMISSED_ERROR_KEY, String(errorKey));
+        } else {
+            localStorage.removeItem(UPDATE_DISMISSED_ERROR_KEY);
+        }
+    } catch (_e) {
+    }
+}
+
+function readAckedUpdateRollbackKey() {
+    try {
+        return String(localStorage.getItem(UPDATE_ACKED_RESULT_KEY) || "").trim();
+    } catch (_e) {
+        return "";
+    }
+}
+
+function saveAckedUpdateRollbackKey(key) {
+    try {
+        if (key) {
+            localStorage.setItem(UPDATE_ACKED_RESULT_KEY, String(key));
+        } else {
+            localStorage.removeItem(UPDATE_ACKED_RESULT_KEY);
+        }
+    } catch (_e) {
+    }
+}
+
+function getUpdateErrorKey(snap) {
+    const u = snap || state.update;
+    if (!u || u.state !== "error") return "";
+    const targetId = getUpdateTargetId(u) || "error";
+    const boot = String(u.boot_id || state.bootId || "").trim();
+    const code = String(u.error_code || "").trim();
+    const detail = String(u.error_detail || "").trim();
+    return [boot, targetId, code, detail].join("|");
+}
+
+function getUpdateRollbackStorageKey(snap) {
+    const u = snap || state.update;
+    const lr = u && u.last_result && typeof u.last_result === "object" ? u.last_result : null;
+    if (!lr || lr.ok !== false) return "";
+    const boot = String((u && u.boot_id) || state.bootId || "").trim();
+    const lrKey = [lr.error_code || "", lr.from_sha || "", lr.to_sha || "", lr.detail || ""].join("|");
+    return boot + "|" + lrKey;
+}
+
+function isAndroidNativeApp() {
+    return Boolean(typeof window !== "undefined" && window.SweepyAndroid);
+}
+
+function getSafeReleaseUrl(rawUrl, allowFallback) {
+    const candidate = String(rawUrl || "").trim();
+    if (candidate && UPDATE_SAFE_URL_RE.test(candidate)) {
+        return candidate;
+    }
+    return allowFallback === false ? "" : UPDATE_RELEASES_FALLBACK_URL;
+}
+
+function sleepMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(ms) || 0)));
+}
+
+function formatUpdateBytesMb(bytes) {
+    const n = Number(bytes || 0);
+    if (!Number.isFinite(n) || n <= 0) return "0 MB";
+    return (n / (1024 * 1024)).toFixed(1) + " MB";
+}
+
+function isUpdateBusy(snap) {
+    const u = snap || state.update;
+    return Boolean(
+        state.updateApplyInFlight ||
+        state.updateRestarting ||
+        (u && UPDATE_ACTIVE_STATES.has(String(u.state || "")))
+    );
+}
+
+function getUpdateTargetId(snap) {
+    const u = snap || state.update;
+    const latest = u && u.latest && typeof u.latest === "object" ? u.latest : null;
+    if (!latest) return "";
+    return String(latest.target_id || latest.sha || latest.version || latest.label || "").trim();
+}
+
+function isCommitOnlyUpdate(snap) {
+    const u = snap || state.update;
+    const latest = u && u.latest && typeof u.latest === "object" ? u.latest : null;
+    if (!u || !latest || u.mode !== "pc_git") return false;
+    const cur = u.current && typeof u.current === "object" ? u.current : {};
+    const curVer = String(cur.version || "").trim();
+    const latVer = String(latest.version || "").trim();
+    const latLabel = String(latest.label || "").trim();
+    const behind = Number(latest.commits_behind || 0);
+    if (!latVer || !latLabel) return true;
+    return Boolean(curVer && curVer === latVer && behind > 0);
+}
+
+function formatUpdateDelta(snap) {
+    const u = snap || state.update;
+    if (!u) return "";
+    const cur = u.current && typeof u.current === "object" ? u.current : {};
+    const latest = u.latest && typeof u.latest === "object" ? u.latest : null;
+    if (!latest) return "";
+    if (isCommitOnlyUpdate(u)) {
+        const curSha = String(cur.short_sha || "").trim();
+        const latSha = String(latest.short_sha || "").trim();
+        const behind = Number(latest.commits_behind || 0);
+        if (curSha && latSha && curSha !== latSha) {
+            return behind > 0 ? (curSha + " -> " + latSha + " (" + behind + " behind)") : (curSha + " -> " + latSha);
+        }
+        if (behind > 0) {
+            return behind + (behind === 1 ? " commit behind" : " commits behind");
+        }
+        return "";
+    }
+    const curLabel = String(cur.label || (cur.version ? "v" + cur.version : "") || "").trim();
+    const latLabel = String(latest.label || (latest.version ? "v" + latest.version : "") || "").trim();
+    if (curLabel && latLabel && curLabel !== latLabel) {
+        return curLabel + " -> " + latLabel;
+    }
+    return latLabel;
+}
+
+function defaultUpdateStageLabel(st, stage, progress) {
+    if (st === "downloading") {
+        return stage === "awaiting_permission" ? "Allow installs from Sweepy in Settings" : "Downloading update";
+    }
+    if (st === "verifying") {
+        return "Verifying update";
+    }
+    if (st === "installing") {
+        if (stage === "syncing_deps") return "Installing updated packages";
+        if (stage === "awaiting_user_action") return "Confirm update in Android dialog";
+        if (stage === "awaiting_foreground") return "Return to Sweepy to confirm update";
+        if (stage === "preflight") return "Verifying new build";
+        return "Applying update";
+    }
+    if (st === "restarting") {
+        return progress && progress.deps_pending_on_restart ? "Installing packages and restarting" : "Restarting Sweepy";
+    }
+    if (st === "checking") {
+        return "Checking for updates";
+    }
+    return "";
+}
+
+function cleanUpdateNoteLine(raw) {
+    let text = String(raw || "")
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+        .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+        .replace(/<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^<>]*)?\/?>/g, "");
+    text = text.replace(/!\[([^\]]*)\]\((?:[^()]+|\([^()]*\))*\)/g, "$1");
+    text = text.replace(/\[([^\]]+)\]\((?:[^()]+|\([^()]*\))*\)/g, "$1");
+    const parts = text.split(/(`[^`]+`)/g);
+    for (let i = 0; i < parts.length; i += 1) {
+        const seg = parts[i];
+        if (seg.length >= 2 && seg.startsWith("`") && seg.endsWith("`")) {
+            parts[i] = seg.slice(1, -1);
+        } else {
+            parts[i] = seg
+                .replace(/\*\*([^*]+)\*\*/g, "$1")
+                .replace(/~~([^~]+)~~/g, "$1")
+                .replace(/(^|[^\w])__([^_\s](?:[^_]*[^_\s])?)__(?=[^\w.]|$)/g, "$1$2")
+                .replace(/(^|[^\w])\*([^*\s](?:[^*]*[^*\s])?)\*(?=[^\w]|$)/g, "$1$2")
+                .replace(/(^|[^\w])_([^_\s](?:[^_]*[^_\s])?)_(?=[^\w]|$)/g, "$1$2");
+        }
+    }
+    return sanitizeText(parts.join(""));
+}
+
+function clampUpdateNoteLine(text, maxLineChars) {
+    const limit = Number(maxLineChars || 280);
+    if (!text || text.length <= limit) return { text, cut: false };
+    let slice = text.slice(0, limit);
+    const lastSpace = slice.lastIndexOf(" ");
+    if (lastSpace > Math.floor(limit * 0.6)) {
+        slice = slice.slice(0, lastSpace);
+    }
+    return { text: slice.trim() + "...", cut: true };
+}
+
+function renderUpdateNotes(container, rawText) {
+    if (!container) return false;
+    const raw = String(rawText || "").replace(/\r\n?/g, "\n").trim();
+    if (container.dataset.notesSig === raw) {
+        return container.childNodes.length > 0;
+    }
+    container.dataset.notesSig = raw;
+    container.replaceChildren();
+    if (!raw) {
+        return false;
+    }
+    const strippedRaw = raw
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "\n")
+        .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "\n");
+    const lines = strippedRaw.split("\n");
+    const frag = document.createDocumentFragment();
+    let listEl = null;
+    let itemCount = 0;
+    let charCount = 0;
+    let truncated = false;
+    const maxItems = 16;
+    const maxChars = 900;
+    for (let i = 0; i < lines.length; i += 1) {
+        const trimmed = lines[i].trim();
+        if (!trimmed) {
+            listEl = null;
+            continue;
+        }
+        if (itemCount >= maxItems || charCount >= maxChars) {
+            truncated = true;
+            break;
+        }
+        const headingMatch = trimmed.match(/^#{1,6}\s+(.+)$/);
+        if (headingMatch) {
+            const hClean = clampUpdateNoteLine(cleanUpdateNoteLine(headingMatch[1]), 160);
+            if (!hClean.text) continue;
+            if (hClean.cut) truncated = true;
+            listEl = null;
+            const h4 = document.createElement("h4");
+            h4.appendChild(document.createTextNode(hClean.text));
+            frag.appendChild(h4);
+            itemCount += 1;
+            charCount += hClean.text.length;
+            continue;
+        }
+        const bulletMatch = trimmed.match(/^[-*+]\s+(.+)$/);
+        if (bulletMatch) {
+            const bClean = clampUpdateNoteLine(cleanUpdateNoteLine(bulletMatch[1]), 280);
+            if (!bClean.text) continue;
+            if (bClean.cut) truncated = true;
+            if (!listEl) {
+                listEl = document.createElement("ul");
+                frag.appendChild(listEl);
+            }
+            const li = document.createElement("li");
+            li.appendChild(document.createTextNode(bClean.text));
+            listEl.appendChild(li);
+            itemCount += 1;
+            charCount += bClean.text.length;
+            continue;
+        }
+        const pClean = clampUpdateNoteLine(cleanUpdateNoteLine(trimmed), 280);
+        if (!pClean.text) continue;
+        if (pClean.cut) truncated = true;
+        listEl = null;
+        const p = document.createElement("p");
+        p.appendChild(document.createTextNode(pClean.text));
+        frag.appendChild(p);
+        itemCount += 1;
+        charCount += pClean.text.length;
+    }
+    if (truncated && itemCount > 0) {
+        const moreEl = document.createElement("p");
+        moreEl.className = "update-notes-truncated";
+        moreEl.appendChild(document.createTextNode("More in Changelog..."));
+        frag.appendChild(moreEl);
+    }
+    container.appendChild(frag);
+    return container.childNodes.length > 0;
+}
+
+function syncUpdateNotesScrollState() {
+    const notesWrap = $("update-notes-wrap");
+    const notesEl = $("update-notes");
+    if (!notesWrap || !notesEl || notesWrap.hidden) {
+        if (notesEl) notesEl.removeAttribute("tabindex");
+        if (notesWrap) notesWrap.classList.remove("has-more-above", "has-more-below", "is-scrollable");
+        return;
+    }
+    const canScroll = notesEl.scrollHeight > notesEl.clientHeight + 2;
+    if (canScroll) {
+        notesEl.setAttribute("tabindex", "0");
+    } else {
+        notesEl.removeAttribute("tabindex");
+    }
+    const hasMoreAbove = canScroll && notesEl.scrollTop > 2;
+    const hasMoreBelow = canScroll && (notesEl.scrollHeight - notesEl.scrollTop - notesEl.clientHeight > 2);
+    notesWrap.classList.toggle("is-scrollable", canScroll);
+    notesWrap.classList.toggle("has-more-above", hasMoreAbove);
+    notesWrap.classList.toggle("has-more-below", hasMoreBelow);
+}
+
+function getLiveUpdateRunLock() {
+    const sess = state.session;
+    const runner = sess && sess.runner;
+    if (runner && runner.running === true) {
+        if (runner.stop_requested === true || state.careerStopping || state.careerStopRequested) {
+            return { locked: true, reason: "career_stopping", text: "Stop active run to update" };
+        }
+        return { locked: true, reason: "career_running", text: "Stop active run to update" };
+    }
+    if (state.careerStarting || state.careerStopping) {
+        return { locked: true, reason: "career_running", text: "Stop active run to update" };
+    }
+    const dailies = state.dailies || (sess && sess.dailies);
+    if ((dailies && dailies.running === true) || state.dailiesPending || state.dailiesStarting || state.dailiesStopping) {
+        return { locked: true, reason: "dailies_running", text: "Stop active run to update" };
+    }
+    const desk = (typeof window !== "undefined" && window.veteranDesk) || (typeof veteranDesk !== "undefined" ? veteranDesk : null);
+    if (desk && typeof desk.isSending === "function" && desk.isSending()) {
+        return { locked: true, reason: "veterans_transfer_active", text: "Stop active run to update" };
+    }
+    if (state.authConnecting || state.loggingOut) {
+        return { locked: true, reason: "auth_in_progress", text: "Finish sign-in before updating" };
+    }
+    return { locked: false, reason: "", text: "" };
+}
+
+function getUpdateRequestHeaders(isPost, requireToken) {
+    const headers = { Accept: "application/json" };
+    if (isPost) {
+        headers["Content-Type"] = "application/json";
+        headers["X-Sweepy-Update"] = "1";
+    }
+    if (requireToken) {
+        if (isAndroidNativeApp() && typeof window.SweepyAndroid.getBridgeToken === "function") {
+            let bridgeTok = "";
+            try {
+                bridgeTok = String(window.SweepyAndroid.getBridgeToken() || "").trim();
+            } catch (_e) {
+                bridgeTok = "";
+            }
+            if (bridgeTok) {
+                headers["X-Sweepy-Bridge-Token"] = bridgeTok;
+            }
+        } else if (state.updateToken) {
+            headers["X-Sweepy-Update-Token"] = state.updateToken;
+        }
+    }
+    return headers;
+}
+
+async function updateApi(path, method, body, opts) {
+    const options = opts || {};
+    const isPost = method === "POST";
+    const timeoutMs = Number(options.timeoutMs || 15000);
+    const fetchOpts = {
+        method,
+        headers: getUpdateRequestHeaders(isPost, Boolean(options.requireToken)),
+        credentials: "same-origin",
+        cache: "no-store",
+    };
+    if (isPost) {
+        fetchOpts.body = JSON.stringify(body !== undefined && body !== null ? body : {});
+    }
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let timer = null;
+    let timedOut = false;
+    if (controller) {
+        timer = setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+        }, timeoutMs);
+        fetchOpts.signal = controller.signal;
+    }
+    let response;
+    try {
+        response = await fetch(path, fetchOpts);
+    } catch (error) {
+        if (timedOut || (error && error.name === "AbortError")) {
+            const tErr = new Error("Request timed out.");
+            tErr.timeout = true;
+            throw tErr;
+        }
+        const nErr = new Error("Could not reach server.");
+        nErr.network = true;
+        throw nErr;
+    } finally {
+        if (timer !== null) clearTimeout(timer);
+    }
+    const raw = await response.text();
+    let payload = null;
+    if (raw) {
+        try {
+            payload = JSON.parse(raw);
+        } catch (_e) {
+            throw new Error("Invalid server response.");
+        }
+    }
+    if (!response.ok) {
+        const detail = payload && (payload.detail || payload.error);
+        const err = new Error(detail ? sanitizeText(detail) : ("Request failed (HTTP " + response.status + ")."));
+        err.status = response.status;
+        err.payload = payload;
+        throw err;
+    }
+    return payload || {};
+}
+
+function positionUpdatePopover(fromScroll) {
+    const popover = $("update-popover");
+    if (!popover || popover.hidden) {
+        return;
+    }
+    const topbar = document.querySelector(".topbar");
+    const badge = $("update-badge");
+    const tbRect = topbar ? topbar.getBoundingClientRect() : null;
+    const badgeRect = badge && !badge.hidden ? badge.getBoundingClientRect() : null;
+    const vv = window.visualViewport;
+    const vvHeight = vv ? vv.height : window.innerHeight;
+    const insets = readSafeAreaInsets();
+    const safeTop = Math.ceil(insets.top);
+    if (fromScroll && topbar && tbRect && !isUpdateBusy()) {
+        const tbPos = window.getComputedStyle(topbar).position;
+        if (tbPos !== "fixed" && tbPos !== "sticky" && tbRect.bottom <= safeTop) {
+            closeUpdatePopover(false);
+            return;
+        }
+    }
+    const viewportW = (document.documentElement && document.documentElement.clientWidth) || window.innerWidth;
+    const top = Math.max(safeTop + 6, Math.round(tbRect && tbRect.bottom > safeTop ? tbRect.bottom + 6 : safeTop + 6));
+    if (window.innerWidth > 767) {
+        const padR = Math.max(12, Math.ceil(insets.right));
+        const padL = Math.max(12, Math.ceil(insets.left));
+        const rawRight = badgeRect && badgeRect.width > 0 ? Math.round(viewportW - badgeRect.right) : padR;
+        const popWidth = popover.offsetWidth || 384;
+        const maxRight = Math.max(padR, viewportW - padL - popWidth);
+        const clampedRight = Math.max(padR, Math.min(rawRight, maxRight));
+        popover.style.top = top + "px";
+        popover.style.right = clampedRight + "px";
+        popover.style.left = "auto";
+        popover.style.width = "";
+    } else {
+        popover.style.top = top + "px";
+        popover.style.left = "";
+        popover.style.right = "";
+        popover.style.width = "";
+    }
+    if (vvHeight <= 520) {
+        const avail = Math.max(120, Math.floor(vvHeight - top - Math.max(12, Math.ceil(insets.bottom))));
+        popover.style.maxHeight = avail + "px";
+        popover.style.overflowY = "auto";
+    } else {
+        popover.style.maxHeight = "";
+        popover.style.overflowY = "";
+    }
+    syncUpdateNotesScrollState();
+}
+
+function focusUpdatePopoverControl() {
+    const popover = $("update-popover");
+    if (!popover || popover.hidden) {
+        return;
+    }
+    if (popover.dataset.openVia === "pointer") {
+        popover.focus({ preventScroll: true });
+        return;
+    }
+    const primaryBtn = $("update-primary-btn");
+    if (primaryBtn && !primaryBtn.hidden && !primaryBtn.disabled) {
+        primaryBtn.focus({ preventScroll: true });
+        return;
+    }
+    const closeBtn = $("update-close-btn");
+    if (closeBtn && !closeBtn.hidden && !closeBtn.disabled) {
+        closeBtn.focus({ preventScroll: true });
+        return;
+    }
+    popover.focus({ preventScroll: true });
+}
+
+function openUpdatePopover(viaPointer) {
+    if (state.updateRestarting) return;
+    if (state.keyEditorOpen) closeKeyPopover(false);
+    closeUtilitiesPicker();
+    closeParentSkillSuggest(false);
+    const popover = $("update-popover");
+    state.updatePopoverOpen = true;
+    if (popover) {
+        if (viaPointer) {
+            popover.dataset.openVia = "pointer";
+        } else {
+            delete popover.dataset.openVia;
+        }
+    }
+    renderUpdateUi();
+    focusUpdatePopoverControl();
+    if (!isUpdateBusy() && !state.updatePollInFlight) {
+        fetchUpdateStatus();
+    }
+}
+
+function closeUpdatePopover(restoreFocus) {
+    const popover = $("update-popover");
+    const wasOpen = Boolean(state.updatePopoverOpen || (popover && !popover.hidden));
+    state.updatePopoverOpen = false;
+    if (popover) {
+        delete popover.dataset.openVia;
+    }
+    renderUpdateUi();
+    if (restoreFocus && wasOpen) {
+        const badge = $("update-badge");
+        if (badge && !badge.hidden) {
+            badge.focus({ preventScroll: true });
+        } else {
+            const fallback = $("key-status-badge") || $("logout-btn");
+            if (fallback && !fallback.hidden) fallback.focus({ preventScroll: true });
+        }
+    }
+    return wasOpen;
+}
+
+function hasUnackedUpdateRollback(snap) {
+    const u = snap || state.update;
+    const lr = u && u.last_result && typeof u.last_result === "object" ? u.last_result : null;
+    if (!lr || lr.ok !== false || state.updateLastResultAcked) return false;
+    const storageKey = getUpdateRollbackStorageKey(u);
+    if (storageKey && readAckedUpdateRollbackKey() === storageKey) {
+        state.updateLastResultAcked = true;
+        return false;
+    }
+    return true;
+}
+
+function syncUpdateLockState() {
+    const popover = $("update-popover");
+    if (!popover) return;
+    let u = state.update;
+    const busy = isUpdateBusy(u);
+    const liveLock = getLiveUpdateRunLock();
+    const wasLiveLocked = Boolean(state.updateLastLiveLocked);
+    state.updateLastLiveLocked = liveLock.locked;
+
+    if (
+        !busy &&
+        !liveLock.locked &&
+        u &&
+        u.blocked_reason &&
+        UPDATE_CLIENT_OBSERVABLE_BLOCKS.has(u.blocked_reason) &&
+        (wasLiveLocked || (state.updateRuntimeBlockApplySeq > 0 && state.sessionApplySeq > state.updateRuntimeBlockApplySeq))
+    ) {
+        u = { ...u, blocked_reason: null, blocked_detail: "" };
+        state.update = u;
+        state.updateRuntimeBlockApplySeq = 0;
+        const now = Date.now();
+        if (!state.updatePollInFlight && !state.updateApplyInFlight && !state.updateRestarting && now - state.updateLastBlockResyncAt > 1500) {
+            state.updateLastBlockResyncAt = now;
+            fetchUpdateStatus();
+        }
+    }
+
+    const lockNote = $("update-lock-note");
+    const exportNote = $("update-export-note");
+    const primaryBtn = $("update-primary-btn");
+    const errBanner = $("update-error-banner");
+    const bannerVisible = Boolean(errBanner && !errBanner.hidden && errBanner.textContent.trim());
+    const bannerText = bannerVisible ? errBanner.textContent.trim() : "";
+    const effAction = primaryBtn ? String(primaryBtn.dataset.action || (u && u.action) || "none") : String((u && u.action) || "none");
+    const isApplyAction = effAction === "auto_update" || (effAction === "retry" && Boolean(getUpdateTargetId(u)) && (!u || u.error_code !== "target_changed"));
+
+    let lockText = "";
+    let runtimeBlocked = false;
+    if (!busy && u) {
+        if (liveLock.locked) {
+            lockText = liveLock.text;
+            runtimeBlocked = true;
+        } else if (u.blocked_reason && UPDATE_RUNTIME_BLOCK_REASONS.has(u.blocked_reason) && u.blocked_reason !== "update_in_progress") {
+            lockText = sanitizeText(u.blocked_detail || "Stop active run to update");
+            runtimeBlocked = true;
+        } else if (u.blocked_reason && u.blocked_detail) {
+            const cleanBlockDetail = sanitizeText(u.blocked_detail);
+            const sameAsBanner = Boolean(
+                bannerVisible &&
+                (
+                    (u.state === "error" && u.error_code && u.blocked_reason === u.error_code) ||
+                    (cleanBlockDetail && bannerText.indexOf(cleanBlockDetail) !== -1)
+                )
+            );
+            if (!sameAsBanner) {
+                let detail = cleanBlockDetail;
+                if (u.blocked_reason === "dirty_tree" && Array.isArray(u.dirty_files) && u.dirty_files.length && detail.indexOf(u.dirty_files[0]) === -1) {
+                    detail += " (" + u.dirty_files.slice(0, 5).join(", ") + ")";
+                }
+                lockText = detail;
+            } else if (u.notice) {
+                const cleanNotice = sanitizeText(u.notice);
+                if (cleanNotice && bannerText.indexOf(cleanNotice) === -1) {
+                    lockText = cleanNotice;
+                }
+            }
+        } else if (u.notice) {
+            const cleanNotice = sanitizeText(u.notice);
+            if (cleanNotice && (!bannerVisible || bannerText.indexOf(cleanNotice) === -1)) {
+                lockText = cleanNotice;
+            }
+        }
+    }
+    if (lockNote) {
+        lockNote.textContent = lockText;
+        lockNote.hidden = !lockText;
+    }
+    if (exportNote) {
+        const exportReady = Boolean(state.session && state.session.runner && state.session.runner.final_turn_export_ready === true);
+        exportNote.hidden = !(exportReady && !busy);
+    }
+    if (primaryBtn && !primaryBtn.hidden && !busy) {
+        primaryBtn.disabled = Boolean(
+            (isApplyAction && runtimeBlocked) ||
+            state.updateApplyInFlight ||
+            state.updateDismissInFlight
+        );
+    }
+}
+
+function renderUpdateUi() {
+    const logged = Boolean(state.session && state.session.logged_in);
+    const badge = $("update-badge");
+    const popover = $("update-popover");
+    const u = state.update;
+    if (!logged || !u) {
+        if (badge) {
+            badge.hidden = true;
+            badge.setAttribute("aria-expanded", "false");
+        }
+        if (popover) {
+            popover.hidden = true;
+        }
+        return;
+    }
+
+    const latest = u.latest && typeof u.latest === "object" ? u.latest : null;
+    const targetId = getUpdateTargetId(u);
+    const storedDismissed = readDismissedUpdateTarget();
+    const localDismissed = Boolean(
+        targetId && (state.dismissedUpdateTarget === targetId || storedDismissed === targetId)
+    );
+    const isDismissed = Boolean(u.dismissed || localDismissed);
+    const currentErrorKey = getUpdateErrorKey(u);
+    const storedDismissedErr = readDismissedUpdateErrorKey();
+    const errorDismissed = Boolean(
+        isDismissed ||
+        (currentErrorKey && (state.updateDismissedErrorKey === currentErrorKey || storedDismissedErr === currentErrorKey)) ||
+        (!targetId && u.state === "error" && (state.dismissedUpdateTarget === "error" || u.dismissed === true))
+    );
+    const busy = isUpdateBusy(u);
+    const hasRollback = hasUnackedUpdateRollback(u);
+    const backendError = Boolean(u.state === "error" && !errorDismissed && (u.user_initiated || u.update_available));
+    const showError = Boolean(!busy && (hasRollback || state.updateLocalError || backendError));
+    const showAvailable = Boolean(u.update_available && !isDismissed);
+    const showBadge = Boolean(busy || showAvailable || showError);
+
+    if (!showBadge && state.updatePopoverOpen) {
+        state.updatePopoverOpen = false;
+    }
+
+    const commitOnly = isCommitOnlyUpdate(u);
+    const commitsBehind = Number((latest && latest.commits_behind) || 0);
+    const latestLabel = String((latest && (latest.label || (latest.version ? "v" + latest.version : ""))) || "").trim();
+    const prog = u.progress && typeof u.progress === "object" ? u.progress : {};
+    const pctVal = (typeof prog.percent === "number" && Number.isFinite(prog.percent))
+        ? Math.max(0, Math.min(100, Math.round(prog.percent)))
+        : null;
+
+    let shortText = "";
+    let fullText = "";
+    let ariaLabel = "Update available";
+    if (busy) {
+        shortText = pctVal !== null ? (pctVal + "%") : "UPDATING";
+        fullText = pctVal !== null ? ("UPDATING " + pctVal + "%") : "UPDATING";
+        ariaLabel = pctVal !== null ? ("Updating Sweepy: " + pctVal + "%") : "Updating Sweepy";
+    } else if (showError) {
+        shortText = "FAILED";
+        fullText = "UPDATE FAILED";
+        ariaLabel = "Update failed";
+    } else if (commitOnly) {
+        const behindLbl = commitsBehind > 0 ? (commitsBehind + " BEHIND") : "UPDATE";
+        shortText = behindLbl;
+        fullText = behindLbl;
+        ariaLabel = commitsBehind > 0
+            ? ("Update available: " + commitsBehind + (commitsBehind === 1 ? " commit behind" : " commits behind"))
+            : "Update available";
+    } else {
+        shortText = latestLabel || "NEW";
+        fullText = latestLabel ? ("UPDATE " + latestLabel) : "UPDATE";
+        ariaLabel = latestLabel ? ("Update available: " + latestLabel) : "Update available";
+    }
+
+    const showPopover = Boolean(showBadge && state.updatePopoverOpen && !state.updateRestarting);
+    const badgeStatus = busy ? "busy" : (showError ? "error" : "ready");
+
+    if (badge) {
+        badge.hidden = !showBadge;
+        badge.classList.toggle("is-busy", busy);
+        badge.classList.toggle("is-error", showError);
+        badge.dataset.updateState = String(u.state || "idle");
+        badge.dataset.updateStatus = badgeStatus;
+        badge.dataset.updateKind = commitOnly ? "commits" : "release";
+        if (busy && pctVal !== null) {
+            badge.style.setProperty("--update-pct", pctVal + "%");
+        } else {
+            badge.style.removeProperty("--update-pct");
+        }
+        badge.setAttribute("aria-label", ariaLabel);
+        badge.title = ariaLabel;
+        badge.setAttribute("aria-expanded", String(showPopover));
+        const icoUp = badge.querySelector(".update-ico-up");
+        const icoBusy = badge.querySelector(".update-ico-busy");
+        const icoErr = badge.querySelector(".update-ico-err");
+        if (icoUp) {
+            const showUp = badgeStatus === "ready";
+            icoUp.toggleAttribute("hidden", !showUp);
+            icoUp.style.display = showUp ? "" : "none";
+        }
+        if (icoBusy) {
+            const showBusyIco = badgeStatus === "busy";
+            icoBusy.toggleAttribute("hidden", !showBusyIco);
+            icoBusy.style.display = showBusyIco ? "" : "none";
+        }
+        if (icoErr) {
+            const showErrIco = badgeStatus === "error";
+            icoErr.toggleAttribute("hidden", !showErrIco);
+            icoErr.style.display = showErrIco ? "" : "none";
+        }
+        const shortEl = badge.querySelector(".update-badge-short");
+        const fullEl = badge.querySelector(".update-badge-full");
+        if (shortEl && shortEl.textContent !== shortText) shortEl.textContent = shortText;
+        if (fullEl && fullEl.textContent !== fullText) fullEl.textContent = fullText;
+    }
+
+    if (!popover) return;
+    popover.hidden = !showPopover;
+    if (!showPopover) {
+        return;
+    }
+
+    const titleEl = $("update-popover-title");
+    if (titleEl) {
+        titleEl.textContent = u.state === "restarting"
+            ? "Restarting Sweepy"
+            : (busy
+                ? (state.updateCheckingInFlight ? "Checking for updates" : "Updating Sweepy")
+                : (showError ? "Update failed" : "Update available"));
+    }
+
+    const deltaEl = $("update-delta");
+    if (deltaEl) {
+        const deltaText = formatUpdateDelta(u);
+        deltaEl.textContent = deltaText;
+        deltaEl.hidden = !deltaText;
+    }
+
+    const notesWrap = $("update-notes-wrap");
+    const notesEl = $("update-notes");
+    if (notesWrap && notesEl) {
+        const hasNotes = renderUpdateNotes(notesEl, latest && latest.release_notes ? latest.release_notes : "");
+        notesWrap.hidden = !hasNotes;
+    }
+
+    const progWrap = $("update-progress-wrap");
+    const stageEl = $("update-stage-label");
+    const pctEl = $("update-progress-pct");
+    const fillEl = $("update-progress-fill");
+    const barEl = progWrap ? progWrap.querySelector(".update-bar") : null;
+    if (progWrap) {
+        progWrap.hidden = !busy;
+        if (busy) {
+            const inActiveBackendState = UPDATE_ACTIVE_STATES.has(String(u.state || ""));
+            const stageText = state.updateCheckingInFlight && !inActiveBackendState
+                ? "Checking for updates"
+                : (state.updateApplyInFlight && !inActiveBackendState
+                    ? "Preparing update"
+                    : sanitizeText(u.stage_label || defaultUpdateStageLabel(u.state, u.stage, prog)));
+            if (stageEl) stageEl.textContent = stageText || "Updating Sweepy";
+            const bytesDone = Number(prog.bytes_downloaded || 0);
+            const bytesTotal = Number(prog.bytes_total || 0);
+            let pctMeta = "";
+            if (inActiveBackendState && pctVal !== null && bytesTotal > 0) {
+                pctMeta = pctVal + "% · " + formatUpdateBytesMb(bytesDone) + " / " + formatUpdateBytesMb(bytesTotal);
+            } else if (inActiveBackendState && pctVal !== null) {
+                pctMeta = pctVal + "%";
+            }
+            if (pctEl) pctEl.textContent = pctMeta;
+            if (barEl && fillEl) {
+                if (inActiveBackendState && pctVal !== null) {
+                    delete barEl.dataset.indeterminate;
+                    barEl.setAttribute("aria-valuenow", String(pctVal));
+                    fillEl.style.width = pctVal + "%";
+                } else {
+                    barEl.dataset.indeterminate = "1";
+                    barEl.removeAttribute("aria-valuenow");
+                    fillEl.style.width = "34%";
+                }
+            }
+        }
+    }
+
+    const errBanner = $("update-error-banner");
+    if (errBanner) {
+        let errText = "";
+        if (state.updateLocalError) {
+            errText = state.updateLocalError;
+        } else if (backendError) {
+            errText = u.error_detail || "Update failed. Try again or open Releases.";
+            if (u.error_code === "dirty_tree" && Array.isArray(u.dirty_files) && u.dirty_files.length && errText.indexOf(u.dirty_files[0]) === -1) {
+                errText += " Files: " + u.dirty_files.slice(0, 5).join(", ") + ".";
+            }
+        } else if (hasRollback) {
+            const lr = u.last_result || {};
+            errText = lr.detail || "The previous update failed and was rolled back automatically.";
+        }
+        const cleanErr = errText ? sanitizeText(errText) : "";
+        errBanner.textContent = cleanErr;
+        errBanner.hidden = !cleanErr;
+    }
+
+    const primaryBtn = $("update-primary-btn");
+    if (primaryBtn) {
+        if (busy) {
+            const inActiveBackendState = UPDATE_ACTIVE_STATES.has(String(u.state || ""));
+            primaryBtn.hidden = false;
+            primaryBtn.disabled = true;
+            primaryBtn.className = "btn-crimson btn-sm";
+            primaryBtn.dataset.action = "busy";
+            primaryBtn.textContent = state.updateCheckingInFlight && !inActiveBackendState
+                ? "Checking..."
+                : (state.updateApplyInFlight && !inActiveBackendState
+                    ? "Starting..."
+                    : (u.state === "restarting"
+                        ? "Restarting..."
+                        : (u.state === "installing"
+                            ? "Installing..."
+                            : (u.state === "verifying" ? "Verifying..." : "Downloading..."))));
+        } else {
+            let effAction = String(u.action || "none");
+            if (effAction === "none" && hasRollback) {
+                effAction = "open_releases";
+            }
+            if (effAction === "none") {
+                primaryBtn.hidden = true;
+                primaryBtn.disabled = true;
+                primaryBtn.dataset.action = "none";
+            } else {
+                const isAmber = effAction === "open_settings" || effAction === "open_releases" || effAction === "manual_git";
+                const defaultLabel = effAction === "open_settings"
+                    ? "Open Settings"
+                    : ((effAction === "open_releases" || effAction === "manual_git")
+                        ? "Open Releases"
+                        : (effAction === "retry"
+                            ? "Retry"
+                            : (u.mode === "android_apk" ? "Download & Install" : "Update & Restart")));
+                primaryBtn.hidden = false;
+                primaryBtn.className = isAmber ? "btn-amber btn-sm" : "btn-crimson btn-sm";
+                primaryBtn.textContent = sanitizeText(u.action_label || defaultLabel);
+                primaryBtn.dataset.action = effAction;
+                primaryBtn.disabled = Boolean(state.updateApplyInFlight || state.updateDismissInFlight);
+            }
+        }
+    }
+
+    const cancelBtn = $("update-cancel-btn");
+    if (cancelBtn) {
+        const showCancel = Boolean(u.can_cancel && (u.state === "downloading" || u.state === "verifying"));
+        cancelBtn.hidden = !showCancel;
+        cancelBtn.disabled = Boolean(state.updateCancelInFlight);
+        cancelBtn.textContent = state.updateCancelInFlight ? "Canceling..." : "Cancel";
+    }
+
+    const changelogLink = $("update-changelog-link");
+    if (changelogLink) {
+        const safeUrl = getSafeReleaseUrl(latest && latest.release_url, false);
+        const isCompareUrl = Boolean(safeUrl && safeUrl.indexOf("/compare/") !== -1);
+        const redundantWithPrimary = Boolean(
+            !busy &&
+            primaryBtn &&
+            !primaryBtn.hidden &&
+            (primaryBtn.dataset.action === "open_releases" || primaryBtn.dataset.action === "manual_git") &&
+            !isCompareUrl
+        );
+        const showChangelog = Boolean(safeUrl && !redundantWithPrimary);
+        changelogLink.hidden = !showChangelog;
+        if (showChangelog) {
+            changelogLink.href = safeUrl;
+        } else {
+            changelogLink.removeAttribute("href");
+        }
+    }
+
+    const dismissBtn = $("update-dismiss-btn");
+    if (dismissBtn) {
+        const canDismiss = Boolean(!busy && (targetId || showError || hasRollback));
+        dismissBtn.hidden = !canDismiss;
+        dismissBtn.disabled = Boolean(state.updateDismissInFlight || state.updateApplyInFlight);
+    }
+
+    const closeBtn = $("update-close-btn");
+    if (closeBtn) {
+        closeBtn.disabled = false;
+    }
+
+    syncUpdateLockState();
+    positionUpdatePopover(false);
+    requestAnimationFrame(syncUpdateNotesScrollState);
+}
+
+function clearUpdatePollTimer() {
+    if (state.updatePollTimer !== null) {
+        clearTimeout(state.updatePollTimer);
+        state.updatePollTimer = null;
+    }
+}
+
+function scheduleUpdatePoll(delayMs) {
+    clearUpdatePollTimer();
+    if (state.updateRestarting) return;
+    state.updatePollTimer = setTimeout(() => {
+        state.updatePollTimer = null;
+        fetchUpdateStatus();
+    }, Math.max(150, Number(delayMs) || 400));
+}
+
+function startUpdatePermissionResumePolling(windowMs) {
+    const duration = Math.max(2000, Number(windowMs) || 5000);
+    const nextUntil = Date.now() + duration;
+    if (nextUntil > state.updateResumePollUntil) {
+        state.updateResumePollUntil = nextUntil;
+    }
+    if (state.updatePollInFlight) {
+        if (state.updatePollTimer === null) {
+            scheduleUpdatePoll(400);
+        }
+        return;
+    }
+    fetchUpdateStatus();
+}
+
+async function fetchUpdateStatus() {
+    if (state.updateRestarting || state.updateReloading) {
+        return state.update;
+    }
+    if (state.updatePollInFlight && state.updatePollPromise) {
+        return state.updatePollPromise;
+    }
+    const reqSeq = ++state.updateReqSeq;
+    state.updatePollInFlight = true;
+    const run = (async () => {
+        try {
+            const payload = await updateApi("/api/update", "GET", null, { timeoutMs: 6000 });
+            if (state.updateRestarting || state.updateReloading) {
+                return state.update;
+            }
+            if (payload && typeof payload.update_token === "string" && payload.update_token.trim()) {
+                state.updateToken = payload.update_token.trim();
+            }
+            if (reqSeq !== state.updateReqSeq) {
+                return state.update;
+            }
+            state.updatePollFailCount = 0;
+            if (payload && payload.update && typeof payload.update === "object") {
+                applyUpdateSnapshot(payload.update);
+            }
+            return state.update;
+        } catch (_err) {
+            if (reqSeq !== state.updateReqSeq || state.updateRestarting || state.updateReloading) {
+                return state.update;
+            }
+            const cur = state.update;
+            if (cur && cur.platform === "pc" && cur.state === "installing") {
+                enterPcRestartOverlay(cur, {
+                    depsPendingOnRestart: cur.stage === "syncing_deps",
+                    depsChanged: cur.stage === "syncing_deps" || Boolean(cur.progress && cur.progress.deps_changed),
+                });
+                return cur;
+            }
+            if (state.updateResumePollUntil > Date.now()) {
+                scheduleUpdatePoll(400);
+                return state.update;
+            }
+            if (cur && UPDATE_POLL_STATES.has(cur.state)) {
+                state.updatePollFailCount += 1;
+                if (state.updatePollFailCount <= 3) {
+                    scheduleUpdatePoll(600);
+                } else {
+                    state.updateLocalError = "Lost connection while checking update progress.";
+                    renderUpdateUi();
+                }
+            }
+            return state.update;
+        } finally {
+            state.updatePollInFlight = false;
+            if (state.updatePollPromise === run) {
+                state.updatePollPromise = null;
+            }
+        }
+    })();
+    state.updatePollPromise = run;
+    return run;
+}
+
+async function refreshUpdateTokenFromServer(forceFresh) {
+    if (isAndroidNativeApp() || state.updateRestarting || state.updateReloading) {
+        return state.updateToken;
+    }
+    const prevTok = state.updateToken;
+    if (state.updatePollPromise) {
+        try {
+            await state.updatePollPromise;
+        } catch (_e) {
+        }
+    }
+    if (state.updateRestarting || state.updateReloading) {
+        return "";
+    }
+    if (!state.updateToken || (forceFresh && state.updateToken === prevTok)) {
+        await fetchUpdateStatus();
+    }
+    if (state.updateRestarting || state.updateReloading) {
+        return "";
+    }
+    return state.updateToken;
+}
+
+async function postUpdateWithTokenRetry(path, body, opts) {
+    const options = opts || {};
+    const requireToken = Boolean(options.requireToken);
+    const timeoutMs = Number(options.timeoutMs || 15000);
+    const retrySettingsSync = Boolean(options.retrySettingsSync);
+    if (requireToken && !isAndroidNativeApp() && !state.updateToken) {
+        await refreshUpdateTokenFromServer(false);
+        if (state.updateReloading || state.updateRestarting) {
+            return null;
+        }
+    }
+    const doPost = () => updateApi(path, "POST", body, { requireToken, timeoutMs });
+    let retriedToken = false;
+    let retriedSync = false;
+    for (;;) {
+        try {
+            return await doPost();
+        } catch (err) {
+            if (
+                retrySettingsSync &&
+                !retriedSync &&
+                err &&
+                err.status === 409 &&
+                err.payload &&
+                err.payload.error === "settings_sync_pending"
+            ) {
+                retriedSync = true;
+                await refreshSession(false).catch(() => {});
+                if (state.updateReloading || state.updateRestarting) {
+                    return null;
+                }
+                continue;
+            }
+            if (
+                requireToken &&
+                !retriedToken &&
+                err &&
+                err.status === 403 &&
+                !isAndroidNativeApp()
+            ) {
+                retriedToken = true;
+                await refreshUpdateTokenFromServer(true);
+                if (state.updateReloading || state.updateRestarting) {
+                    return null;
+                }
+                continue;
+            }
+            throw err;
+        }
+    }
+}
+
+function applyUpdateSnapshot(snap) {
+    if (!snap || typeof snap !== "object") {
+        return;
+    }
+    const snapBoot = typeof snap.boot_id === "string" ? snap.boot_id.trim() : "";
+    if (state.bootId && snapBoot && snapBoot !== state.bootId) {
+        state.updateReloading = true;
+        window.location.reload();
+        return;
+    }
+    if (snapBoot && !state.bootId) {
+        state.bootId = snapBoot;
+    }
+    if (
+        state.update &&
+        snapBoot &&
+        state.update.boot_id === snapBoot &&
+        typeof snap.seq === "number" &&
+        typeof state.update.seq === "number" &&
+        snap.seq < state.update.seq
+    ) {
+        return;
+    }
+
+    const lr = snap.last_result && typeof snap.last_result === "object" ? snap.last_result : null;
+    if (lr && lr.ok === false) {
+        const lrKey = [lr.error_code || "", lr.from_sha || "", lr.to_sha || "", lr.detail || ""].join("|");
+        if (lrKey !== state.updateLastResultKey) {
+            state.updateLastResultKey = lrKey;
+            const storageKey = getUpdateRollbackStorageKey(snap);
+            state.updateLastResultAcked = Boolean(storageKey && readAckedUpdateRollbackKey() === storageKey);
+        }
+    }
+
+    const wasAwaitingPermission = Boolean(state.updateAwaitingPermission);
+    state.update = snap;
+    if (snap.state !== "restarting") {
+        const nextDelta = formatUpdateDelta(snap);
+        if (nextDelta && (nextDelta.indexOf(" -> ") !== -1 || !state.updateConfirmedDelta)) {
+            state.updateConfirmedDelta = nextDelta;
+        }
+    }
+    if (snap.state !== "error" && state.dismissedUpdateTarget === "error") {
+        state.dismissedUpdateTarget = "";
+    }
+    if (snap.blocked_reason && UPDATE_CLIENT_OBSERVABLE_BLOCKS.has(snap.blocked_reason) && !state.updateRuntimeBlockApplySeq) {
+        state.updateRuntimeBlockApplySeq = state.sessionApplySeq;
+    }
+
+    if (snap.stage === "awaiting_permission") {
+        state.updateAwaitingPermission = true;
+    } else if (UPDATE_ACTIVE_STATES.has(snap.state) || snap.state === "error" || snap.state === "up_to_date") {
+        state.updateAwaitingPermission = false;
+        state.updateResumePollUntil = 0;
+    } else if (wasAwaitingPermission && snap.state === "available" && snap.action === "auto_update") {
+        if (state.updateResumePollUntil <= Date.now()) {
+            state.updateResumePollUntil = Date.now() + 5000;
+        }
+    } else if (snap.state !== "available" || snap.action !== "open_settings") {
+        if (state.updateResumePollUntil <= Date.now()) {
+            state.updateAwaitingPermission = false;
+        }
+    }
+
+    if (UPDATE_ACTIVE_STATES.has(snap.state)) {
+        state.updateLocalError = "";
+    }
+
+    const isPc = snap.platform !== "android" && !isAndroidNativeApp();
+    if (snap.state === "restarting" && isPc) {
+        clearUpdatePollTimer();
+        enterPcRestartOverlay(snap, {});
+        return;
+    }
+
+    if (snap.state === "downloading" || snap.state === "verifying" || snap.state === "installing") {
+        scheduleUpdatePoll(400);
+    } else if (snap.state === "checking") {
+        scheduleUpdatePoll(800);
+    } else if (state.updateResumePollUntil > Date.now() && snap.state === "available") {
+        scheduleUpdatePoll(400);
+    } else {
+        if (state.updateResumePollUntil > 0 && Date.now() >= state.updateResumePollUntil) {
+            state.updateResumePollUntil = 0;
+            if (snap.stage !== "awaiting_permission" && snap.action !== "open_settings") {
+                state.updateAwaitingPermission = false;
+            }
+        }
+        clearUpdatePollTimer();
+    }
+
+    renderUpdateUi();
+}
+
+async function flushPendingSettingsBeforeUpdate() {
+    if (typeof flushParentExtraInput === "function") {
+        flushParentExtraInput();
+    }
+    if (state.settingWrites && state.settingWrites.size) {
+        await Promise.all(Array.from(state.settingWrites.values())).catch(() => {});
+    }
+    if (state.dailiesSave) {
+        await state.dailiesSave.catch(() => {});
+    }
+    let waitParent = 0;
+    while (state.parentPendingSaves > 0 && waitParent < 30) {
+        await sleepMs(100);
+        waitParent += 1;
+    }
+    try {
+        await refreshSession(false);
+    } catch (_e) {
+    }
+}
+
+async function handleUpdateCheck(force) {
+    if (state.updateApplyInFlight || state.updateRestarting || state.updateReloading || isUpdateBusy()) {
+        return;
+    }
+    const forceFlag = Boolean(force);
+    state.updateReqSeq += 1;
+    state.updateApplyInFlight = true;
+    state.updateCheckingInFlight = true;
+    state.updateLocalError = "";
+    state.updateDismissedErrorKey = "";
+    saveDismissedUpdateErrorKey("");
+    if (state.dismissedUpdateTarget === "error") {
+        state.dismissedUpdateTarget = "";
+    }
+    renderUpdateUi();
+    try {
+        const payload = await postUpdateWithTokenRetry(
+            "/api/update/check",
+            { force: forceFlag },
+            { requireToken: forceFlag, timeoutMs: 15000 }
+        );
+        if (!payload || state.updateReloading) {
+            return;
+        }
+        if (typeof payload.update_token === "string" && payload.update_token.trim()) {
+            state.updateToken = payload.update_token.trim();
+        }
+        if (payload.update && typeof payload.update === "object") {
+            applyUpdateSnapshot(payload.update);
+        } else {
+            scheduleUpdatePoll(800);
+        }
+    } catch (error) {
+        const errPayload = error && error.payload && typeof error.payload === "object" ? error.payload : null;
+        if (errPayload && errPayload.update && typeof errPayload.update === "object") {
+            applyUpdateSnapshot(errPayload.update);
+        } else {
+            state.updateLocalError = sanitizeText((error && error.message) || "Could not check for updates.");
+            renderUpdateUi();
+        }
+    } finally {
+        state.updateApplyInFlight = false;
+        state.updateCheckingInFlight = false;
+        renderUpdateUi();
+    }
+}
+
+async function handleUpdatePrimaryAction() {
+    const u = state.update;
+    if (!u || state.updateApplyInFlight || isUpdateBusy(u)) {
+        return;
+    }
+    const confirmedTargetId = getUpdateTargetId(u);
+    const confirmedDeltaText = formatUpdateDelta(u);
+    let effAction = String(u.action || "none");
+    if (effAction === "none" && hasUnackedUpdateRollback(u)) {
+        effAction = "open_releases";
+    }
+    if (effAction === "open_releases" || effAction === "manual_git") {
+        if (isAndroidNativeApp() && typeof window.SweepyAndroid.openLatestReleasePage === "function") {
+            try {
+                window.SweepyAndroid.openLatestReleasePage();
+            } catch (_e) {
+            }
+        } else {
+            const safeUrl = getSafeReleaseUrl(u.latest && u.latest.release_url, true);
+            window.open(safeUrl, "_blank", "noopener,noreferrer");
+        }
+        return;
+    }
+    if (effAction === "open_settings") {
+        state.updateAwaitingPermission = true;
+        if (isAndroidNativeApp() && typeof window.SweepyAndroid.openUnknownSourcesSettings === "function") {
+            try {
+                window.SweepyAndroid.openUnknownSourcesSettings();
+            } catch (_e) {
+            }
+        }
+        return;
+    }
+    if (effAction !== "auto_update" && effAction !== "retry") {
+        return;
+    }
+    if (effAction === "retry" && (!confirmedTargetId || u.error_code === "target_changed")) {
+        return handleUpdateCheck(true);
+    }
+    if (getLiveUpdateRunLock().locked) {
+        syncUpdateLockState();
+        return;
+    }
+
+    if (confirmedDeltaText) {
+        state.updateConfirmedDelta = confirmedDeltaText;
+    }
+    state.updateReqSeq += 1;
+    state.updateApplyInFlight = true;
+    state.updateCheckingInFlight = false;
+    state.updateLocalError = "";
+    state.updateDismissedErrorKey = "";
+    saveDismissedUpdateErrorKey("");
+    if (state.dismissedUpdateTarget === "error") {
+        state.dismissedUpdateTarget = "";
+    }
+    state.updateLastResultAcked = true;
+    const ackKey = getUpdateRollbackStorageKey(u);
+    if (ackKey) {
+        saveAckedUpdateRollbackKey(ackKey);
+    }
+    renderUpdateUi();
+
+    try {
+        await flushPendingSettingsBeforeUpdate();
+        if (state.updateRestarting || state.updateReloading) {
+            return;
+        }
+        if (getLiveUpdateRunLock().locked) {
+            syncUpdateLockState();
+            return;
+        }
+        const body = { confirm: true };
+        if (confirmedTargetId) body.expected_target = confirmedTargetId;
+        const payload = await postUpdateWithTokenRetry("/api/update/apply", body, {
+            requireToken: true,
+            timeoutMs: 25000,
+            retrySettingsSync: true,
+        });
+        if (!payload || state.updateReloading) {
+            return;
+        }
+
+        if (typeof payload.update_token === "string" && payload.update_token.trim()) {
+            state.updateToken = payload.update_token.trim();
+        }
+        if (payload.update && typeof payload.update === "object") {
+            applyUpdateSnapshot(payload.update);
+        } else {
+            scheduleUpdatePoll(400);
+        }
+    } catch (error) {
+        const errPayload = error && error.payload && typeof error.payload === "object" ? error.payload : null;
+        const errCode = errPayload ? String(errPayload.error || "") : "";
+        const isTransientLock = Boolean(error && error.status === 409 && UPDATE_RUNTIME_BLOCK_REASONS.has(errCode));
+        if (errPayload && errPayload.update && typeof errPayload.update === "object") {
+            let nextSnap = errPayload.update;
+            if (isTransientLock && errCode !== "update_in_progress") {
+                nextSnap = {
+                    ...nextSnap,
+                    state: nextSnap.state === "error" ? "available" : nextSnap.state,
+                    blocked_reason: nextSnap.blocked_reason || errCode,
+                    blocked_detail: nextSnap.blocked_detail || sanitizeText((errPayload && errPayload.detail) || (error && error.message) || "Stop active run to update"),
+                };
+            }
+            applyUpdateSnapshot(nextSnap);
+        }
+        if (error && error.status === 409 && errCode === "update_in_progress") {
+            state.updateLocalError = "";
+            scheduleUpdatePoll(400);
+        } else if (isTransientLock) {
+            state.updateLocalError = "";
+            if (state.update) {
+                state.update = {
+                    ...state.update,
+                    state: state.update.state === "error" ? "available" : state.update.state,
+                    blocked_reason: state.update.blocked_reason || errCode,
+                    blocked_detail: state.update.blocked_detail || sanitizeText((errPayload && errPayload.detail) || (error && error.message) || "Stop active run to update"),
+                };
+            }
+            state.updateRuntimeBlockApplySeq = state.sessionApplySeq;
+            renderUpdateUi();
+            refreshSession(false).catch(() => {});
+        } else {
+            state.updateLocalError = sanitizeText((error && error.message) || "Could not start update.");
+            renderUpdateUi();
+        }
+    } finally {
+        state.updateApplyInFlight = false;
+        renderUpdateUi();
+    }
+}
+
+async function handleUpdateDismiss() {
+    if (state.updateDismissInFlight || isUpdateBusy()) {
+        return;
+    }
+    const u = state.update;
+    const targetId = getUpdateTargetId(u);
+    const hasError = Boolean((u && u.state === "error") || state.updateLocalError);
+    const hasRollback = hasUnackedUpdateRollback(u);
+    const dismissTarget = targetId || ((hasError || hasRollback) ? "error" : "");
+    const errorKey = getUpdateErrorKey(u);
+    const rollbackKey = getUpdateRollbackStorageKey(u);
+    state.updateReqSeq += 1;
+    state.updateDismissInFlight = true;
+    state.updateLastResultAcked = true;
+    state.updateLocalError = "";
+    if (rollbackKey) {
+        saveAckedUpdateRollbackKey(rollbackKey);
+    }
+    if (errorKey) {
+        state.updateDismissedErrorKey = errorKey;
+        saveDismissedUpdateErrorKey(errorKey);
+    }
+    if (dismissTarget) {
+        state.dismissedUpdateTarget = dismissTarget;
+        saveDismissedUpdateTarget(dismissTarget);
+        if (state.update) {
+            state.update = { ...state.update, dismissed: true };
+        }
+    }
+    state.updatePopoverOpen = false;
+    renderUpdateUi();
+    const nextFocus = $("key-status-badge") || $("logout-btn");
+    if (nextFocus && !nextFocus.hidden && !nextFocus.disabled) {
+        nextFocus.focus({ preventScroll: true });
+    }
+    try {
+        if (dismissTarget) {
+            const body = { target_id: dismissTarget };
+            if (hasRollback) {
+                body.ack_last_result = true;
+            }
+            const payload = await postUpdateWithTokenRetry("/api/update/dismiss", body, { requireToken: false, timeoutMs: 8000 });
+            if (payload && payload.update && typeof payload.update === "object") {
+                applyUpdateSnapshot(payload.update);
+            }
+        }
+    } catch (_e) {
+    } finally {
+        state.updateDismissInFlight = false;
+        renderUpdateUi();
+    }
+}
+
+async function handleUpdateCancel() {
+    if (state.updateCancelInFlight || state.updateRestarting) {
+        return;
+    }
+    state.updateReqSeq += 1;
+    state.updateCancelInFlight = true;
+    renderUpdateUi();
+    try {
+        const payload = await postUpdateWithTokenRetry("/api/update/cancel", {}, { requireToken: true, timeoutMs: 8000 });
+        if (!payload || state.updateReloading) {
+            return;
+        }
+        if (payload.update && typeof payload.update === "object") {
+            applyUpdateSnapshot(payload.update);
+        } else {
+            await fetchUpdateStatus();
+        }
+    } catch (error) {
+        if (error && error.payload && error.payload.update && typeof error.payload.update === "object") {
+            applyUpdateSnapshot(error.payload.update);
+        } else {
+            state.updateLocalError = sanitizeText((error && error.message) || "Could not cancel update.");
+            renderUpdateUi();
+        }
+    } finally {
+        state.updateCancelInFlight = false;
+        renderUpdateUi();
+    }
+}
+
+function broadcastUpdateEvent(msg) {
+    if (!msg || typeof msg !== "object") return;
+    if (state.updateChannel) {
+        try {
+            state.updateChannel.postMessage(msg);
+        } catch (_e) {
+        }
+    }
+    try {
+        localStorage.setItem(UPDATE_SYNC_STORAGE_KEY, JSON.stringify(msg));
+    } catch (_e) {
+    }
+}
+
+function clearRestartOverlayTimers() {
+    if (state.updateRestartRecoveryTimer !== null) {
+        clearTimeout(state.updateRestartRecoveryTimer);
+        state.updateRestartRecoveryTimer = null;
+    }
+    if (state.updateRestartHintTimer !== null) {
+        clearTimeout(state.updateRestartHintTimer);
+        state.updateRestartHintTimer = null;
+    }
+    if (state.updateRestartFallbackTimer !== null) {
+        clearInterval(state.updateRestartFallbackTimer);
+        state.updateRestartFallbackTimer = null;
+    }
+    if (state.updatePollAbort) {
+        try {
+            state.updatePollAbort.abort();
+        } catch (_e) {
+        }
+        state.updatePollAbort = null;
+    }
+    if (state.updateRestartProbeWake) {
+        const wake = state.updateRestartProbeWake;
+        state.updateRestartProbeWake = null;
+        wake();
+    }
+}
+
+function exitPcRestartOverlay() {
+    clearRestartOverlayTimers();
+    state.updating = false;
+    state.updateRestarting = false;
+    state.updateRestartTimedOut = false;
+    state.updateRestartUseSessionFallback = false;
+    state.updateRestartSawDown = false;
+    const overlay = $("update-restart-overlay");
+    if (overlay) {
+        overlay.hidden = true;
+        delete overlay.dataset.timedOut;
+    }
+    const appShell = $("app");
+    if (appShell) appShell.inert = false;
+    updateDocumentTitle();
+    syncReconnectTimer();
+}
+
+function handleUpdateBroadcast(msg) {
+    if (!msg || typeof msg !== "object") return;
+    const ts = Number(msg.ts || 0);
+    if (ts > 0 && Math.abs(Date.now() - ts) > 60000) {
+        return;
+    }
+    if (msg.type === "updating") {
+        if (!state.updateRestarting && !isAndroidNativeApp()) {
+            enterPcRestartOverlay(state.update, {
+                fromBroadcast: true,
+                oldBootId: String(msg.oldBootId || state.bootId || ""),
+                depsChanged: Boolean(msg.depsChanged),
+                depsPendingOnRestart: Boolean(msg.depsPendingOnRestart),
+                deltaText: String(msg.deltaText || ""),
+            });
+        }
+        return;
+    }
+    if (msg.type === "reloaded") {
+        const nextBoot = String(msg.bootId || "");
+        if (!nextBoot || !state.bootId || nextBoot !== state.bootId) {
+            state.updateReloading = true;
+            window.location.reload();
+        }
+        return;
+    }
+    if (msg.type === "aborted") {
+        if (state.updateRestarting) {
+            exitPcRestartOverlay();
+            fetchUpdateStatus();
+        }
+    }
+}
+
+function initUpdateChannel() {
+    if (!state.updateChannel && typeof BroadcastChannel === "function") {
+        try {
+            state.updateChannel = new BroadcastChannel("sweepy_update");
+            state.updateChannel.onmessage = (event) => {
+                handleUpdateBroadcast(event && event.data);
+            };
+        } catch (_e) {
+            state.updateChannel = null;
+        }
+    }
+    window.addEventListener("storage", (event) => {
+        if (!event) return;
+        if (event.key === UPDATE_SYNC_STORAGE_KEY && event.newValue) {
+            try {
+                handleUpdateBroadcast(JSON.parse(event.newValue));
+            } catch (_e) {
+            }
+        } else if (
+            event.key === UPDATE_DISMISSED_KEY ||
+            event.key === UPDATE_DISMISSED_ERROR_KEY ||
+            event.key === UPDATE_ACKED_RESULT_KEY
+        ) {
+            renderUpdateUi();
+        }
+    });
+}
+
+function setRestartStepState(id, stepState) {
+    const el = $(id);
+    if (!el) return;
+    el.dataset.state = stepState;
+    el.hidden = stepState === "skipped";
+}
+
+function waitInterruptibleMs(ms) {
+    return new Promise((resolve) => {
+        let done = false;
+        let timer = null;
+        const finish = () => {
+            if (done) return;
+            done = true;
+            if (timer !== null) clearTimeout(timer);
+            if (state.updateRestartProbeWake === finish) {
+                state.updateRestartProbeWake = null;
+            }
+            resolve();
+        };
+        state.updateRestartProbeWake = finish;
+        timer = setTimeout(finish, Math.max(0, Number(ms) || 0));
+    });
+}
+
+function isRestartProbeReady(probe, oldBootId, sawDown, useSessionFallback) {
+    if (!probe) return false;
+    if (probe.status === "ready") return true;
+    if (probe.status === "same_boot" && sawDown) {
+        if (!oldBootId) return true;
+        if (useSessionFallback && !probe.bootId) return true;
+    }
+    return false;
+}
+
+async function probeServerHealthOnce(oldBootId, useSessionFallback) {
+    const PROBE_TIMEOUT_MS = 1500;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    state.updatePollAbort = ctrl;
+    let timer = null;
+    if (ctrl) {
+        timer = setTimeout(() => ctrl.abort(), PROBE_TIMEOUT_MS);
+    }
+    try {
+        const url = useSessionFallback ? "/api/session" : "/api/health";
+        const res = await fetch(url, {
+            method: "GET",
+            cache: "no-store",
+            credentials: "same-origin",
+            headers: { Accept: "application/json" },
+            signal: ctrl ? ctrl.signal : undefined,
+        });
+        if (res.status === 404 && !useSessionFallback) {
+            return { status: "fallback" };
+        }
+        if (res.ok) {
+            const data = await res.json();
+            const newBootId = String((data && data.boot_id) || "").trim();
+            if (data && data.ok === true && oldBootId && newBootId && newBootId !== oldBootId) {
+                return { status: "ready", bootId: newBootId };
+            }
+            if (data && data.ok === true) {
+                return { status: "same_boot", bootId: newBootId };
+            }
+        }
+        return { status: "down" };
+    } catch (_err) {
+        return { status: "down" };
+    } finally {
+        if (timer !== null) clearTimeout(timer);
+        if (state.updatePollAbort === ctrl) {
+            state.updatePollAbort = null;
+        }
+    }
+}
+
+function completeRestartReload(newBootId) {
+    clearRestartOverlayTimers();
+    state.updateReloading = true;
+    setRestartStepState("update-step-download", "done");
+    const depsStep = $("update-step-deps");
+    if (depsStep && !depsStep.hidden) {
+        setRestartStepState("update-step-deps", "done");
+    }
+    setRestartStepState("update-step-restart", "done");
+    const statusEl = $("update-restart-status");
+    if (statusEl) {
+        delete statusEl.dataset.state;
+        statusEl.setAttribute("role", "status");
+        statusEl.textContent = "Sweepy is ready. Reloading";
+    }
+    broadcastUpdateEvent({ type: "reloaded", bootId: newBootId || "", ts: Date.now() });
+    window.location.reload();
+}
+
+async function runSingleRestartHealthCheck() {
+    if (!state.updateRestarting || state.updatePollAbort) return;
+    const oldBootId = state.updateRestartOldBootId;
+    let res = await probeServerHealthOnce(oldBootId, state.updateRestartUseSessionFallback);
+    if (!state.updateRestarting) return;
+    if (res && res.status === "fallback") {
+        state.updateRestartUseSessionFallback = true;
+        res = await probeServerHealthOnce(oldBootId, true);
+        if (!state.updateRestarting) return;
+    }
+    if (res && res.status === "down") {
+        state.updateRestartSawDown = true;
+    } else if (isRestartProbeReady(res, oldBootId, state.updateRestartSawDown, state.updateRestartUseSessionFallback)) {
+        completeRestartReload((res && res.bootId) || "");
+    }
+}
+
+function triggerImmediateHealthProbe() {
+    if (!state.updateRestarting) return;
+    if (state.updateRestartProbeWake) {
+        const wake = state.updateRestartProbeWake;
+        state.updateRestartProbeWake = null;
+        wake();
+        return;
+    }
+    if (state.updateRestartTimedOut && !state.updatePollAbort) {
+        runSingleRestartHealthCheck();
+    }
+}
+
+async function waitForServerRestart(oldBootId, depsPendingOnRestart) {
+    const DEADLINE_MS = depsPendingOnRestart ? 180000 : 30000;
+    const CADENCE_MS = 400;
+    const deadline = Date.now() + DEADLINE_MS;
+    state.updateRestartUseSessionFallback = false;
+    state.updateRestartSawDown = false;
+
+    while (state.updating && state.updateRestarting && Date.now() < deadline) {
+        const tickStart = Date.now();
+        const probe = await probeServerHealthOnce(oldBootId, state.updateRestartUseSessionFallback);
+        if (!state.updating || !state.updateRestarting) {
+            return;
+        }
+        if (probe.status === "fallback") {
+            state.updateRestartUseSessionFallback = true;
+            continue;
+        }
+        if (isRestartProbeReady(probe, oldBootId, state.updateRestartSawDown, state.updateRestartUseSessionFallback)) {
+            completeRestartReload(probe.bootId || "");
+            return;
+        }
+        if (probe.status === "down") {
+            state.updateRestartSawDown = true;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        const waitMs = Math.min(remaining, Math.max(0, CADENCE_MS - (Date.now() - tickStart)));
+        if (waitMs > 0) {
+            await waitInterruptibleMs(waitMs);
+        }
+    }
+
+    if (!state.updating || !state.updateRestarting) {
+        return;
+    }
+    state.updateRestartTimedOut = true;
+    const overlay = $("update-restart-overlay");
+    if (overlay) {
+        overlay.dataset.timedOut = "1";
+    }
+    const depsStep = $("update-step-deps");
+    if (depsStep && depsStep.dataset.state === "active") {
+        setRestartStepState("update-step-deps", "timeout");
+    }
+    const restartStep = $("update-step-restart");
+    if (restartStep && restartStep.dataset.state === "active") {
+        setRestartStepState("update-step-restart", "timeout");
+    }
+    const statusEl = $("update-restart-status");
+    if (statusEl) {
+        statusEl.classList.remove("is-live");
+        statusEl.dataset.state = "timeout";
+        statusEl.setAttribute("role", "alert");
+        statusEl.textContent = "Restart timed out.";
+    }
+    const actionsEl = $("update-restart-actions");
+    const reloadBtn = $("update-reload-btn");
+    const hintEl = $("update-restart-hint");
+    if (actionsEl) actionsEl.hidden = false;
+    if (hintEl) {
+        const elapsed = Date.now() - state.updateRestartStartedAt;
+        hintEl.textContent = elapsed >= 45000
+            ? "If Sweepy did not reopen automatically, start it again from your terminal or shortcut, then reload."
+            : "Check your terminal or shortcut, then reload this page.";
+        hintEl.hidden = false;
+    }
+    if (reloadBtn) {
+        reloadBtn.hidden = false;
+        const activeEl = document.activeElement;
+        if (!activeEl || activeEl === document.body || activeEl === overlay) {
+            reloadBtn.focus({ preventScroll: true });
+        }
+    }
+    if (state.updateRestartFallbackTimer === null) {
+        state.updateRestartFallbackTimer = setInterval(() => {
+            if (!state.updateRestarting || state.updatePollAbort) return;
+            runSingleRestartHealthCheck();
+        }, 3000);
+    }
+}
+
+function enterPcRestartOverlay(snapshot, opts) {
+    const options = opts || {};
+    if (state.updateRestarting) {
+        return;
+    }
+    const snap = snapshot || state.update || {};
+    const prog = snap.progress && typeof snap.progress === "object" ? snap.progress : {};
+    const oldBootId = String(options.oldBootId || state.bootId || snap.boot_id || "").trim();
+    const depsPendingOnRestart = Boolean(options.depsPendingOnRestart || prog.deps_pending_on_restart);
+    const depsChanged = Boolean(options.depsChanged || prog.deps_changed || depsPendingOnRestart);
+    const computedDelta = formatUpdateDelta(snap);
+    const hasArrow = (val) => Boolean(val && val.indexOf(" -> ") !== -1);
+    const deltaText = String(
+        options.deltaText ||
+        (hasArrow(computedDelta) ? computedDelta : "") ||
+        (hasArrow(state.updateConfirmedDelta) ? state.updateConfirmedDelta : "") ||
+        computedDelta ||
+        state.updateConfirmedDelta ||
+        ""
+    ).trim();
+
+    clearUpdatePollTimer();
+    clearRestartOverlayTimers();
+
+    state.disconnected = false;
+    state.updating = true;
+    state.updateRestarting = true;
+    state.updateRestartTimedOut = false;
+    state.updateRestartUseSessionFallback = false;
+    state.updateRestartSawDown = false;
+    state.updateRestartStartedAt = Date.now();
+    state.updateRestartOldBootId = oldBootId;
+    state.updateRestartDepsPending = depsPendingOnRestart;
+    state.updatePopoverOpen = false;
+    state.updateAwaitingPermission = false;
+    state.updateResumePollUntil = 0;
+
+    bumpSessionEpoch();
+    syncReconnectTimer();
+    const statusNode = $("exec-status-line");
+    if (statusNode && (statusNode.textContent === CONNECTION_LOST || statusNode.dataset.statusKind === "disconnected")) {
+        setStatus("", "", "");
+    }
+    const utilFb = $("util-account-feedback");
+    if (utilFb && utilFb.textContent === CONNECTION_LOST) {
+        setBanner("util-account-feedback", "", "");
+    }
+    closeKeyPopover(false);
+    closeUtilitiesPicker();
+    closeParentSkillSuggest(false);
+
+    if (!options.fromBroadcast) {
+        broadcastUpdateEvent({
+            type: "updating",
+            oldBootId,
+            depsChanged,
+            depsPendingOnRestart,
+            deltaText,
+            ts: Date.now(),
+        });
+    }
+
+    const appShell = $("app");
+    if (appShell) appShell.inert = true;
+
+    const overlay = $("update-restart-overlay");
+    const titleEl = $("update-restart-title");
+    const deltaEl = $("update-restart-delta");
+    const statusEl = $("update-restart-status");
+    const actionsEl = $("update-restart-actions");
+    const hintEl = $("update-restart-hint");
+    const reloadBtn = $("update-reload-btn");
+
+    if (titleEl) titleEl.textContent = "Updating Sweepy";
+    if (deltaEl) {
+        deltaEl.textContent = deltaText;
+        deltaEl.hidden = !deltaText;
+    }
+    setRestartStepState("update-step-download", "done");
+    if (depsPendingOnRestart) {
+        setRestartStepState("update-step-deps", "active");
+        setRestartStepState("update-step-restart", "pending");
+    } else if (depsChanged) {
+        setRestartStepState("update-step-deps", "done");
+        setRestartStepState("update-step-restart", "active");
+    } else {
+        setRestartStepState("update-step-deps", "skipped");
+        setRestartStepState("update-step-restart", "active");
+    }
+    if (statusEl) {
+        delete statusEl.dataset.state;
+        statusEl.setAttribute("role", "status");
+        statusEl.textContent = depsPendingOnRestart
+            ? "Installing updated packages and restarting Sweepy"
+            : "Waiting for Sweepy to restart";
+        statusEl.classList.add("is-live");
+    }
+    if (actionsEl) actionsEl.hidden = true;
+    if (hintEl) {
+        hintEl.textContent = "";
+        hintEl.hidden = true;
+    }
+    if (reloadBtn) reloadBtn.hidden = true;
+    if (overlay) {
+        delete overlay.dataset.timedOut;
+        overlay.hidden = false;
+        overlay.focus({ preventScroll: true });
+    }
+
+    renderUpdateUi();
+    updateDocumentTitle();
+
+    state.updateRestartRecoveryTimer = setTimeout(() => {
+        state.updateRestartRecoveryTimer = null;
+        if (!state.updateRestarting) return;
+        const aEl = $("update-restart-actions");
+        const rBtn = $("update-reload-btn");
+        const hEl = $("update-restart-hint");
+        if (aEl) aEl.hidden = false;
+        if (rBtn) rBtn.hidden = false;
+        if (hEl && !hEl.textContent) {
+            hEl.textContent = "Taking longer than usual. You can wait or reload manually.";
+            hEl.hidden = false;
+        }
+    }, 20000);
+
+    state.updateRestartHintTimer = setTimeout(() => {
+        state.updateRestartHintTimer = null;
+        if (!state.updateRestarting) return;
+        const aEl = $("update-restart-actions");
+        const rBtn = $("update-reload-btn");
+        const hEl = $("update-restart-hint");
+        if (aEl) aEl.hidden = false;
+        if (rBtn) rBtn.hidden = false;
+        if (hEl) {
+            hEl.textContent = "If Sweepy did not reopen automatically, start it again from your terminal or shortcut, then reload.";
+            hEl.hidden = false;
+        }
+    }, 45000);
+
+    waitForServerRestart(oldBootId, depsPendingOnRestart);
 }
 
 function renderAccountStrip(session) {
@@ -7922,8 +10882,11 @@ function renderRunner(runner) {
     const effectiveStatus = (status === "ERROR" && !runner.running && !careerMatchesView && !finishedInView) ? "IDLE" : status;
     const mateBlocked = isCmSupportBlocked(state.session);
     const modeUnavailable = isSelectedModeBrainUnavailable(state.session);
+    const loopPhase = String(runner.loop_phase || "").toLowerCase();
+    const isLoopResting = Boolean(runner.running === true && (loopPhase === "resting" || loopPhase === "waiting_tp"));
     let badgeText = effectiveStatus;
     let badgeRunning = false;
+    let badgeResting = false;
     let badgeFinished = false;
     let badgeError = false;
     let badgeBlocked = false;
@@ -7931,6 +10894,9 @@ function renderRunner(runner) {
     if (state.disconnected) {
         badgeText = "OFFLINE";
         badgeOffline = true;
+    } else if (isLoopResting) {
+        badgeText = loopPhase === "waiting_tp" ? "WAIT TP" : "RESTING";
+        badgeResting = true;
     } else if (runner.running === true) {
         badgeText = effectiveStatus === "IDLE" ? "RUNNING" : effectiveStatus;
         badgeRunning = true;
@@ -7962,6 +10928,7 @@ function renderRunner(runner) {
     if (badge) {
         if (badge.textContent !== badgeText) badge.textContent = badgeText;
         badge.classList.toggle("is-running", badgeRunning);
+        badge.classList.toggle("is-resting", badgeResting);
         badge.classList.toggle("is-finished", badgeFinished);
         badge.classList.toggle("is-error", badgeError);
         badge.classList.toggle("is-blocked", badgeBlocked);
@@ -7989,6 +10956,7 @@ function renderRunner(runner) {
         const dockInteractive = Boolean(runner.running === true && !state.disconnected && isPhoneDock);
         dockBadge.disabled = !dockInteractive;
         dockBadge.classList.toggle("is-running", badgeRunning);
+        dockBadge.classList.toggle("is-resting", badgeResting);
         dockBadge.classList.toggle("is-finished", badgeFinished);
         dockBadge.classList.toggle("is-error", badgeError);
         dockBadge.classList.toggle("is-blocked", badgeBlocked);
@@ -7996,6 +10964,34 @@ function renderRunner(runner) {
         dockBadge.classList.toggle("is-live-action", isLiveDockAction);
         dockBadge.classList.toggle("is-interactive", dockInteractive);
         dockBadge.setAttribute("aria-label", dockInteractive ? ("Open turn log: " + dockLabel) : ("Career status: " + dockLabel));
+    }
+    const loopRunMeta = $("loop-run-meta");
+    const loopRunSep = $("loop-run-sep");
+    const loopRunVal = $("hud-loop-run");
+    const loopRunIdx = Math.max(1, Number(runner.loop_run_index || 1));
+    const showLoopRun = Boolean(
+        runner.running && (runner.loop_enabled || loopRunIdx > 1 || Number(runner.loop_runs_completed || 0) > 0)
+    ) || Number(runner.loop_runs_completed || 0) > 1;
+    if (loopRunMeta) loopRunMeta.hidden = !showLoopRun;
+    if (loopRunSep) loopRunSep.hidden = !showLoopRun;
+    if (loopRunVal) loopRunVal.textContent = String(loopRunIdx);
+    const loopLivePill = $("loop-live-pill");
+    if (loopLivePill) {
+        const showLive = Boolean(runner.running && (runner.loop_enabled || isLoopResting));
+        loopLivePill.hidden = !showLive;
+        if (showLive) {
+            if (loopPhase === "resting") {
+                const remSec = Math.max(0, Math.round(Number(runner.loop_rest_remaining_sec || 0)));
+                const mm = Math.floor(remSec / 60);
+                const ss = remSec % 60;
+                const remTxt = mm > 0 ? `${mm}m ${String(ss).padStart(2, "0")}s` : `${ss}s`;
+                loopLivePill.textContent = `Run ${loopRunIdx} · Rest ${remTxt}`;
+            } else if (loopPhase === "waiting_tp") {
+                loopLivePill.textContent = `Run ${loopRunIdx} · Waiting TP`;
+            } else {
+                loopLivePill.textContent = `Run ${loopRunIdx} active`;
+            }
+        }
     }
     const clocks = $("hud-clocks-used");
     if (clocks) {
@@ -8050,7 +11046,7 @@ function renderRunner(runner) {
     }
     const lastAction = $("hud-last-action");
     if (lastAction) {
-        const rawAct = hasData ? sanitizeText(runner.last_action || "") : "";
+        const rawAct = (hasData || isLoopResting || loopPhase === "starting") ? sanitizeText(runner.last_action || "") : "";
         const statusPrefixed = /^(ERROR|FINISHED|STOPPED|FAILED|IDLE|WAITING|RUNNING)\b/i.test(rawAct);
         const hist = Array.isArray(runner.history) ? runner.history : [];
         const latest = hist.length ? (hist[0].turn > hist[hist.length - 1].turn ? hist[0] : hist[hist.length - 1]) : null;
@@ -8059,7 +11055,7 @@ function renderRunner(runner) {
         const latestTurnStr = latest && Number.isFinite(Number(latest.turn)) ? String(Number(latest.turn)) : "";
         const strippedAct = latestTurnStr ? rawAct.replace(new RegExp("^(?:Turn\\s+|T)" + latestTurnStr + "(?:\\s*\\u00b7\\s*|\\s+)", "i"), "").trim() : rawAct;
         const latestCombined = [latestAct, latestDet].filter(Boolean).join(" · ");
-        const repeated = Boolean(latest && (
+        const repeated = !isLoopResting && loopPhase !== "starting" && Boolean(latest && (
             rawAct === latestAct ||
             rawAct === latestCombined ||
             strippedAct === latestAct ||
@@ -8192,7 +11188,7 @@ function updateCareerControls() {
 
         runBtn.disabled = Boolean(
             running || busy || !logged || !hasKey || !online ||
-            modeUnavailable || !careerMatches || mateBlocked || state.delayInvalid
+            modeUnavailable || !careerMatches || mateBlocked || state.delayInvalid || state.loopInvalid
         );
         runBtn.textContent = state.careerStarting ? "Starting..." : "Resume";
         let runTitle = "";
@@ -8212,10 +11208,14 @@ function updateCareerControls() {
             runTitle = "Choose two different teammates for this support";
         } else if (state.delayInvalid) {
             runTitle = "Fix turn delay (0 to 60s)";
+        } else if (state.loopInvalid) {
+            runTitle = "Fix loop rest duration (0 to 120 min)";
         }
         runBtn.title = runTitle;
         if (runBtn.disabled && state.delayInvalid) {
             runBtn.setAttribute("aria-describedby", "delay-feedback");
+        } else if (runBtn.disabled && state.loopInvalid) {
+            runBtn.setAttribute("aria-describedby", "loop-feedback");
         } else if (runBtn.disabled && (dailiesRunning || !hasKey || !online || modeUnavailable || !careerMatches || mateBlocked)) {
             runBtn.setAttribute("aria-describedby", "exec-status-line");
         } else {
@@ -8226,6 +11226,8 @@ function updateCareerControls() {
         stopBtn.disabled = !running || state.careerStopping || stopRequested;
         stopBtn.textContent = (state.careerStopping || stopRequested) ? "Stopping..." : "Stop";
     }
+    paintLoopControls(getLoopConfig(state.session), false);
+    syncUpdateLockState();
 }
 
 function spiritGoddessClass(slot) {
@@ -9595,6 +12597,12 @@ async function logout() {
     abortQrPoll();
     abortCredPoll();
     closeUtilitiesPicker();
+    closeUpdatePopover(false);
+    if (!isUpdateBusy()) {
+        state.updateAwaitingPermission = false;
+        state.updateResumePollUntil = 0;
+        clearUpdatePollTimer();
+    }
     const passInput = $("steam-pass-input");
     if (passInput) {
         passInput.value = "";
@@ -9919,7 +12927,8 @@ async function startCareer() {
         (state.session && state.session.runner && state.session.runner.running) ||
         !activeCareerMatchesSelection(state.session) ||
         isSelectedModeBrainUnavailable(state.session) ||
-        state.delayInvalid) {
+        state.delayInvalid ||
+        state.loopInvalid) {
         return;
     }
     state.careerStarting = true;
@@ -9939,12 +12948,14 @@ async function startCareer() {
             !activeCareerMatchesSelection(state.session) ||
             isSelectedModeBrainUnavailable(state.session) ||
             isCmSupportBlocked(state.session) ||
-            state.delayInvalid) return;
+            state.delayInvalid ||
+            state.loopInvalid) return;
         state.careerStopRequested = false;
         const payload = {
             scenario_id: Number(state.selectedScenario),
             mode: String(state.selectedMode),
             burn_clocks: false,
+            loop_config: getLoopConfig(state.session),
         };
         if (state.session.cm_enabled && state.selectedMode === "ace_factory") {
             const cmCfg = normalizeCmConfigClient(getCmConfig(state.session), state.session, true);
@@ -9953,6 +12964,9 @@ async function startCareer() {
         }
         if (state.session.parent_enabled && state.selectedMode === "parent_farmer") {
             payload.parent_config = getParentConfig(state.session);
+        }
+        if (state.selectedMode === "scoremaxxer") {
+            payload.score_config = getScoreConfig(state.session);
         }
         const response = await api("/api/career/run", "POST", payload);
         if (!state.session || !state.session.logged_in) return;
@@ -10172,8 +13186,209 @@ async function saveTurnDelay(body) {
     }
 }
 
+function setLoopFeedback(message) {
+    const node = $("loop-feedback");
+    const clean = message ? sanitizeText(message) : "";
+    if (node) {
+        node.textContent = clean;
+        node.hidden = !clean;
+        node.classList.toggle("err", Boolean(clean));
+    }
+    const minEl = $("loop-rest-min");
+    const maxEl = $("loop-rest-max");
+    for (const el of [minEl, maxEl]) {
+        if (!el) continue;
+        if (clean) el.setAttribute("aria-describedby", "loop-feedback");
+        else el.removeAttribute("aria-describedby");
+    }
+}
+
+function clearLoopFeedback() {
+    const minEl = $("loop-rest-min");
+    const maxEl = $("loop-rest-max");
+    if (minEl) minEl.removeAttribute("aria-invalid");
+    if (maxEl) maxEl.removeAttribute("aria-invalid");
+    state.loopInvalid = false;
+    setLoopFeedback("");
+}
+
+function formatRestMinutes(val) {
+    const num = Number(val);
+    if (!Number.isFinite(num)) return "1";
+    return Number.isInteger(num) ? String(num) : String(Math.round(num * 100) / 100);
+}
+
+function paintLoopControls(loopCfg, forceValues) {
+    const cfg = loopCfg || defaultLoopConfig();
+    const enabled = Boolean(cfg.enabled);
+    const running = Boolean(state.session && state.session.runner && state.session.runner.running === true);
+    const locked = Boolean(running || state.careerStarting);
+    const loopRow = $("loop-modifier-row");
+    if (loopRow) {
+        loopRow.dataset.loopOn = enabled ? "1" : "0";
+    }
+    const btn = $("loop-mode-btn");
+    if (btn) {
+        btn.dataset.enabled = String(enabled);
+        setToggle("loop-mode-btn", enabled);
+        btn.disabled = Boolean(state.careerStarting);
+        btn.title = running && enabled
+            ? "Click to finish the current career without starting another"
+            : "Automatically finish each career, rest, and start the next run with the same setup";
+    }
+    const idleCap = $("loop-idle-caption");
+    if (idleCap) {
+        idleCap.hidden = enabled;
+    }
+    const restWrap = $("loop-rest-wrap");
+    if (restWrap) {
+        restWrap.hidden = !enabled;
+    }
+    const group = $("loop-settings-group");
+    if (group) {
+        group.hidden = !enabled;
+    }
+    const minEl = $("loop-rest-min");
+    const maxEl = $("loop-rest-max");
+    if (minEl && maxEl) {
+        if (forceValues || (!state.loopInvalid && document.activeElement !== minEl)) {
+            minEl.value = formatRestMinutes(cfg.rest_min_minutes);
+        }
+        if (forceValues || (!state.loopInvalid && document.activeElement !== maxEl)) {
+            maxEl.value = formatRestMinutes(cfg.rest_max_minutes);
+        }
+        minEl.disabled = !enabled || locked;
+        maxEl.disabled = !enabled || locked;
+        const restCtrl = minEl.closest(".delay-ctrl");
+        if (restCtrl) restCtrl.classList.toggle("is-inactive", !enabled || locked);
+    }
+    const tpHost = $("loop-tp-policy");
+    if (tpHost) {
+        const curTp = cfg.tp_refill || "stop";
+        for (const tpBtn of tpHost.querySelectorAll('button[role="radio"]')) {
+            const sel = tpBtn.dataset.tp === curTp;
+            tpBtn.setAttribute("aria-checked", String(sel));
+            tpBtn.tabIndex = sel ? 0 : -1;
+            tpBtn.disabled = !enabled || locked;
+        }
+        const bottlesRaw = state.session && state.session.account_summary ? state.session.account_summary.toughness_30 : null;
+        const hasBottlesCount = bottlesRaw !== null && bottlesRaw !== undefined && Number.isFinite(Number(bottlesRaw));
+        const bottlesPill = $("loop-bottles-pill");
+        if (bottlesPill) {
+            bottlesPill.hidden = !enabled || !hasBottlesCount;
+            bottlesPill.textContent = hasBottlesCount ? `${Number(bottlesRaw)} Toughness 30` : "";
+        }
+        const tpNote = $("loop-tp-note");
+        if (tpNote) {
+            const bottlesLbl = hasBottlesCount ? ` (${Number(bottlesRaw)} left)` : "";
+            let txt = "";
+            let tone = "";
+            if (curTp === "stop") {
+                txt = "Pauses loop when TP drops below 30";
+            } else if (curTp === "wait") {
+                txt = "Waits for natural TP recovery to 30";
+            } else if (curTp === "bottles") {
+                txt = `Toughness 30 only${bottlesLbl} · Chocolates never used`;
+                tone = "is-safe";
+            } else if (curTp === "bottles_carats") {
+                txt = `Toughness 30${bottlesLbl}, then 10 Carats · Chocolates never used`;
+                tone = "is-warn";
+            } else if (curTp === "carats") {
+                txt = "Refills 30 TP for 10 Carats · Chocolates never used";
+                tone = "is-warn";
+            }
+            tpNote.textContent = txt;
+            tpNote.hidden = !enabled || !txt;
+            tpNote.classList.toggle("is-safe", tone === "is-safe");
+            tpNote.classList.toggle("is-warn", tone === "is-warn");
+        }
+    }
+}
+
+async function saveLoopConfig(patch) {
+    const prev = getLoopConfig(state.session);
+    const next = {
+        ...prev,
+        ...patch,
+    };
+    const seq = ++state.loopSeq;
+    state.loopConfig = next;
+    if (state.session) state.session.loop_config = next;
+    paintLoopControls(next, true);
+    try {
+        const res = await saveSetting("/api/settings/loop", next);
+        if (seq !== state.loopSeq) return;
+        const confirmed = getLoopConfig({ loop_config: (res && res.loop_config) || next });
+        state.loopConfig = confirmed;
+        if (state.session) state.session.loop_config = confirmed;
+        clearLoopFeedback();
+        paintLoopControls(confirmed, true);
+        updateCareerControls();
+    } catch (error) {
+        if (seq === state.loopSeq) {
+            state.loopConfig = prev;
+            if (state.session) state.session.loop_config = prev;
+            paintLoopControls(prev, true);
+            setLoopFeedback(`Loop save failed: ${sanitizeText((error && error.message) || "Could not save.")}`);
+        }
+    }
+}
+
+function toggleLoopMode() {
+    if (state.careerStarting) return;
+    const cur = getLoopConfig(state.session);
+    clearLoopFeedback();
+    return saveLoopConfig({ enabled: !cur.enabled });
+}
+
+function setLoopRestRange() {
+    const cur = getLoopConfig(state.session);
+    if (!cur.enabled) return;
+    const minEl = $("loop-rest-min");
+    const maxEl = $("loop-rest-max");
+    if (!minEl || !maxEl) return;
+    const min = minEl.valueAsNumber;
+    const max = maxEl.valueAsNumber;
+    const minBad = !Number.isFinite(min) || min < 0 || min > 120;
+    const maxBad = !Number.isFinite(max) || max < 0 || max > 120;
+    if (minBad || maxBad) {
+        if (minBad) minEl.setAttribute("aria-invalid", "true");
+        else minEl.removeAttribute("aria-invalid");
+        if (maxBad) maxEl.setAttribute("aria-invalid", "true");
+        else maxEl.removeAttribute("aria-invalid");
+        state.loopInvalid = true;
+        setLoopFeedback("Rest must be 0 to 120 min.");
+        updateCareerControls();
+        return;
+    }
+    if (min > max) {
+        minEl.setAttribute("aria-invalid", "true");
+        maxEl.setAttribute("aria-invalid", "true");
+        state.loopInvalid = true;
+        setLoopFeedback("Min rest cannot exceed max rest.");
+        updateCareerControls();
+        return;
+    }
+    clearLoopFeedback();
+    updateCareerControls();
+    return saveLoopConfig({ rest_min_minutes: min, rest_max_minutes: max });
+}
+
 
 function applySession(session) {
+    const nextBootId = session && typeof session.boot_id === "string" ? session.boot_id.trim() : "";
+    if (state.bootId && nextBootId && nextBootId !== state.bootId) {
+        state.updateReloading = true;
+        window.location.reload();
+        return;
+    }
+    state.sessionApplySeq += 1;
+    if (nextBootId && !state.bootId) {
+        state.bootId = nextBootId;
+    }
+    if (session && typeof session.update_token === "string" && session.update_token.trim()) {
+        state.updateToken = session.update_token.trim();
+    }
     const oldCareer = activeCareerInfo(state.session);
     const newCareer = activeCareerInfo(session);
     if (!session.logged_in || (oldCareer && oldCareer.single_mode_chara_id) !== (newCareer && newCareer.single_mode_chara_id)) {
@@ -10213,6 +13428,13 @@ function applySession(session) {
     if (session.parent_config && state.parentPendingSaves === 0) {
         state.parentConfig = session.parent_config;
         state.parentConfirmedConfig = cloneParentConfig(session.parent_config);
+    }
+    if (session.score_config && state.scorePendingSaves === 0) {
+        state.scoreConfig = session.score_config;
+        state.scoreConfirmedConfig = cloneScoreConfig(session.score_config);
+    }
+    if (session.loop_config) {
+        state.loopConfig = session.loop_config;
     }
     if (session.account_summary && session.account_refreshed !== false) {
         const utilRefreshBtn = $("util-account-refresh-btn");
@@ -10258,7 +13480,41 @@ function applySession(session) {
     }
     renderKeyStatus(session);
     renderTrainerIdentity(session);
+    if (session && session.update && typeof session.update === "object") {
+        applyUpdateSnapshot(session.update);
+    } else {
+        renderUpdateUi();
+    }
     if (logged) {
+        if (
+            !state.updateStartupCheckScheduled &&
+            !state.updateRestarting &&
+            (!state.update || state.update.state === "idle")
+        ) {
+            state.updateStartupCheckScheduled = true;
+            state.updateStartupTimer = setTimeout(() => {
+                state.updateStartupTimer = null;
+                if (state.session && state.session.logged_in && !state.updateRestarting) {
+                    fetchUpdateStatus().then((snap) => {
+                        if (
+                            !state.updateStartupFollowupScheduled &&
+                            state.session &&
+                            state.session.logged_in &&
+                            !state.updateRestarting &&
+                            (!snap || snap.state === "idle")
+                        ) {
+                            state.updateStartupFollowupScheduled = true;
+                            state.updateStartupTimer = setTimeout(() => {
+                                state.updateStartupTimer = null;
+                                if (state.session && state.session.logged_in && !state.updateRestarting) {
+                                    fetchUpdateStatus();
+                                }
+                            }, 5000);
+                        }
+                    });
+                }
+            }, 3000);
+        }
         state.scenarios = getScenarios(session);
         const activeScenario = activeScenarioId(session);
         const runner = session.runner || {};
@@ -10277,6 +13533,7 @@ function applySession(session) {
             paintDelay(delay);
             paintTemptFate(Boolean(delay.disabled));
         }
+        paintLoopControls(getLoopConfig(session), false);
         renderGrimoireNav(session);
         applyTopViewVisibility(session);
         renderAccountStrip(session);
@@ -10298,6 +13555,10 @@ function applySession(session) {
         const defaultTab = state.authTab || defaultAuthTab(session);
         setAuthTab(defaultTab, false);
         renderAccountStrip(session);
+        closeUpdatePopover(false);
+        if (!isUpdateBusy()) {
+            clearUpdatePollTimer();
+        }
     }
     updateDocumentTitle();
     syncReconnectTimer();
@@ -10348,6 +13609,9 @@ async function refreshSession(fresh) {
 }
 
 async function pollRunnerOnce() {
+    if (state.updating || state.updateRestarting) {
+        return;
+    }
     if (state.runnerPollInFlight || state.careerStopping) {
         return;
     }
@@ -10460,6 +13724,9 @@ function selectCareerPage(page, fromUser) {
 }
 
 function dismissSweepyOverlay() {
+    if (state.updateRestarting) {
+        return true;
+    }
     let disarmedAny = false;
     for (const [btn, ctrl] of inlineConfirmControls.entries()) {
         if (ctrl && ctrl.armed) {
@@ -10488,6 +13755,11 @@ function dismissSweepyOverlay() {
 
     if (state.parentModalTurn) {
         closeParentTurnModal(true);
+        return true;
+    }
+    const updatePopover = $("update-popover");
+    if (state.updatePopoverOpen || (updatePopover && !updatePopover.hidden)) {
+        closeUpdatePopover(true);
         return true;
     }
     const keyEditor = $("keybar-editor") || $("key-popover");
@@ -10622,13 +13894,26 @@ function updatePlannerShortcut() {
         }
         return;
     }
+    if (state.selectedMode === "scoremaxxer") {
+        const scfg = getScoreConfig(state.session);
+        const narrowed = countNarrowedFilterRows(scfg);
+        if (scfg.purchase_mode === "whitelist" && scfg.skill_whitelist.length > 0) {
+            button.textContent = `Skills (${scfg.skill_whitelist.length}) ↓`;
+        } else if (scfg.purchase_mode === "auto" && narrowed > 0) {
+            button.textContent = `Skills (${narrowed}) ↓`;
+        } else {
+            button.textContent = "Skills ↓";
+        }
+        button.title = summarizeScoreSkillConfig(scfg, narrowed);
+        return;
+    }
     button.textContent = "Setup ↓";
     button.title = "Jump to setup";
 }
 
 function syncPlannerScrollState() {
     const planner = $("open-planner");
-    const key = state.selectedMode === "parent_farmer" ? "parent" : "cm";
+    const key = (state.selectedMode === "parent_farmer" || state.selectedMode === "scoremaxxer") ? "parent" : "cm";
     const panel = $(key + "-panel");
     const panelVisible = Boolean(
         state.selectedTab !== "utilities" &&
@@ -10674,7 +13959,7 @@ function bindStatic() {
     };
     planner.addEventListener("click", () => {
         if (planner.hasAttribute("data-back")) return backToCareer();
-        const key = state.selectedMode === "parent_farmer" ? "parent" : "cm";
+        const key = (state.selectedMode === "parent_farmer" || state.selectedMode === "scoremaxxer") ? "parent" : "cm";
         const targetPanel = $(key + "-panel");
         if (targetPanel) {
             scrollToPlannerPanel(targetPanel);
@@ -10847,10 +14132,12 @@ function bindStatic() {
         window.visualViewport.addEventListener("resize", () => {
             syncLoginKeyboardState();
             positionKeyPopover();
+            positionUpdatePopover();
         }, { passive: true });
         window.visualViewport.addEventListener("scroll", () => {
             syncLoginKeyboardState();
             positionKeyPopover();
+            positionUpdatePopover();
         }, { passive: true });
     }
     window.addEventListener("resize", syncLoginKeyboardState, { passive: true });
@@ -10972,6 +14259,87 @@ function bindStatic() {
     if (temptFateBtn) {
         temptFateBtn.addEventListener("click", toggleTemptFate);
     }
+    const loopModeBtn = $("loop-mode-btn");
+    if (loopModeBtn) {
+        loopModeBtn.addEventListener("click", toggleLoopMode);
+    }
+    for (const restId of ["loop-rest-min", "loop-rest-max"]) {
+        const restEl = $(restId);
+        if (!restEl) continue;
+        restEl.addEventListener("change", setLoopRestRange);
+        restEl.addEventListener("input", () => {
+            if (!state.loopInvalid) {
+                restEl.removeAttribute("aria-invalid");
+                return;
+            }
+            const minEl = $("loop-rest-min");
+            const maxEl = $("loop-rest-max");
+            const minVal = minEl ? minEl.valueAsNumber : NaN;
+            const maxVal = maxEl ? maxEl.valueAsNumber : NaN;
+            const minBad = !Number.isFinite(minVal) || minVal < 0 || minVal > 120;
+            const maxBad = !Number.isFinite(maxVal) || maxVal < 0 || maxVal > 120;
+            if (minBad || maxBad) {
+                if (minEl) {
+                    if (minBad) minEl.setAttribute("aria-invalid", "true");
+                    else minEl.removeAttribute("aria-invalid");
+                }
+                if (maxEl) {
+                    if (maxBad) maxEl.setAttribute("aria-invalid", "true");
+                    else maxEl.removeAttribute("aria-invalid");
+                }
+                setLoopFeedback("Rest must be 0 to 120 min.");
+            } else if (minVal > maxVal) {
+                if (minEl) minEl.setAttribute("aria-invalid", "true");
+                if (maxEl) maxEl.setAttribute("aria-invalid", "true");
+                setLoopFeedback("Min rest cannot exceed max rest.");
+            } else {
+                clearLoopFeedback();
+                updateCareerControls();
+            }
+        });
+        restEl.addEventListener("keydown", (event) => {
+            if (event.key === "Enter") {
+                event.preventDefault();
+                restEl.blur();
+            } else if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                clearLoopFeedback();
+                paintLoopControls(getLoopConfig(state.session), true);
+                updateCareerControls();
+                restEl.blur();
+            }
+        });
+    }
+    const loopTpHost = $("loop-tp-policy");
+    if (loopTpHost) {
+        for (const tpBtn of loopTpHost.querySelectorAll('button[role="radio"]')) {
+            tpBtn.addEventListener("click", () => {
+                if (tpBtn.disabled || tpBtn.getAttribute("aria-checked") === "true") return;
+                const policy = tpBtn.dataset.tp || "stop";
+                saveLoopConfig({ tp_refill: policy });
+            });
+        }
+        loopTpHost.addEventListener("keydown", (event) => {
+            if (!["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp", "Home", "End"].includes(event.key)) return;
+            const radios = Array.from(loopTpHost.querySelectorAll('button[role="radio"]'));
+            const cur = radios.indexOf(document.activeElement);
+            if (cur === -1 || !radios.length) return;
+            event.preventDefault();
+            let nextIdx = cur;
+            if (event.key === "ArrowRight" || event.key === "ArrowDown") nextIdx = (cur + 1) % radios.length;
+            else if (event.key === "ArrowLeft" || event.key === "ArrowUp") nextIdx = (cur - 1 + radios.length) % radios.length;
+            else if (event.key === "Home") nextIdx = 0;
+            else if (event.key === "End") nextIdx = radios.length - 1;
+            const target = radios[nextIdx];
+            if (target && !target.disabled) {
+                target.focus();
+                if (target.getAttribute("aria-checked") !== "true") {
+                    saveLoopConfig({ tp_refill: target.dataset.tp || "stop" });
+                }
+            }
+        });
+    }
     const toggleKeyPopover = (event) => {
         const editor = $("keybar-editor") || $("key-popover");
         const currentlyOpen = Boolean(editor && !editor.hidden);
@@ -10991,6 +14359,118 @@ function bindStatic() {
         }
         keyStatusBadge.addEventListener("click", toggleKeyPopover);
     }
+    initUpdateChannel();
+    const updateBadge = $("update-badge");
+    const updatePopoverNode = $("update-popover");
+    if (updateBadge) {
+        updateBadge.addEventListener("click", (event) => {
+            if (state.updateRestarting) return;
+            const currentlyOpen = Boolean(updatePopoverNode && !updatePopoverNode.hidden);
+            if (currentlyOpen) {
+                closeUpdatePopover(false);
+                return;
+            }
+            openUpdatePopover(Boolean(event && event.detail > 0));
+        });
+    }
+    const updateNotesNode = $("update-notes");
+    if (updateNotesNode) {
+        updateNotesNode.addEventListener("scroll", syncUpdateNotesScrollState, { passive: true });
+    }
+    const updateCloseBtn = $("update-close-btn");
+    if (updateCloseBtn) {
+        updateCloseBtn.addEventListener("click", () => closeUpdatePopover(true));
+    }
+    const updatePrimaryBtn = $("update-primary-btn");
+    if (updatePrimaryBtn) {
+        updatePrimaryBtn.addEventListener("click", handleUpdatePrimaryAction);
+    }
+    const updateCancelBtn = $("update-cancel-btn");
+    if (updateCancelBtn) {
+        updateCancelBtn.addEventListener("click", handleUpdateCancel);
+    }
+    const updateDismissBtn = $("update-dismiss-btn");
+    if (updateDismissBtn) {
+        updateDismissBtn.addEventListener("click", handleUpdateDismiss);
+    }
+    const updateReloadBtn = $("update-reload-btn");
+    if (updateReloadBtn) {
+        updateReloadBtn.addEventListener("click", () => window.location.reload());
+    }
+    if (updatePopoverNode) {
+        updatePopoverNode.addEventListener("keydown", (event) => {
+            delete updatePopoverNode.dataset.openVia;
+            if (event.key === "Tab") {
+                syncUpdateNotesScrollState();
+            }
+        });
+    }
+    const updateRestartOverlayNode = $("update-restart-overlay");
+    if (updateRestartOverlayNode) {
+        updateRestartOverlayNode.addEventListener("keydown", (event) => {
+            if (event.key !== "Tab" || updateRestartOverlayNode.hidden) return;
+            const focusables = Array.from(
+                updateRestartOverlayNode.querySelectorAll('button:not([disabled]):not([hidden]), a[href]:not([hidden]), [tabindex]:not([tabindex="-1"])')
+            ).filter((el) => el.offsetParent !== null && !el.hidden && !el.closest("[hidden]"));
+            event.preventDefault();
+            if (!focusables.length) {
+                updateRestartOverlayNode.focus({ preventScroll: true });
+                return;
+            }
+            const active = document.activeElement;
+            const idx = focusables.indexOf(active);
+            let nextIdx;
+            if (event.shiftKey) {
+                nextIdx = idx <= 0 ? (focusables.length - 1) : (idx - 1);
+            } else {
+                nextIdx = (idx === -1 || idx >= focusables.length - 1) ? 0 : (idx + 1);
+            }
+            focusables[nextIdx].focus({ preventScroll: true });
+        });
+    }
+    document.addEventListener("click", (event) => {
+        const pop = $("update-popover");
+        if (!pop || pop.hidden || state.updateRestarting) {
+            return;
+        }
+        const target = event.target;
+        if (
+            !pop.contains(target) &&
+            (!updateBadge || !updateBadge.contains(target))
+        ) {
+            closeUpdatePopover(false);
+        }
+    });
+    document.addEventListener("focusin", (event) => {
+        const pop = $("update-popover");
+        if (!pop || pop.hidden || state.updateRestarting) {
+            return;
+        }
+        const target = event.target;
+        if (
+            target &&
+            !pop.contains(target) &&
+            (!updateBadge || !updateBadge.contains(target))
+        ) {
+            closeUpdatePopover(false);
+        }
+    });
+    window.addEventListener("focus", () => {
+        if (state.updateRestarting) {
+            triggerImmediateHealthProbe();
+            return;
+        }
+        if (
+            state.session &&
+            state.session.logged_in &&
+            (
+                state.updateAwaitingPermission ||
+                (state.update && (state.update.stage === "awaiting_permission" || state.update.action === "open_settings"))
+            )
+        ) {
+            startUpdatePermissionResumePolling(5000);
+        }
+    });
     syncStandbySwitchButton(state.session);
     document.addEventListener("click", (event) => {
         const editor = $("keybar-editor") || $("key-popover");
@@ -11099,8 +14579,8 @@ function bindStatic() {
         });
     }
     bindParentShop();
-    bindInlineConfirm($("parent-filter-reset-btn"), "Reset", "Reset?", 3000, () => {
-        saveParentConfig({ filter_masks: [...PARENT_FULL_MASKS], filter_preset: "all" });
+    bindInlineConfirm($("parent-filter-reset-btn"), "All Any", "Set all Any?", 3000, () => {
+        saveActiveSkillConfig({ filter_masks: [...PARENT_FULL_MASKS], filter_preset: "all" });
         const matchBtn = $("parent-filter-match-uma-btn");
         const nextFocus = (matchBtn && !matchBtn.disabled)
             ? matchBtn
@@ -11110,7 +14590,7 @@ function bindStatic() {
     const parentMatchBtn = $("parent-filter-match-uma-btn");
     if (parentMatchBtn) {
         parentMatchBtn.addEventListener("click", () => {
-            const cfg = getParentConfig(state.session);
+            const cfg = getActiveSkillConfig(state.session);
             const apts = getEffectiveParentAptitudes(state.session);
             if (apts.source === "manual") return;
             const minApt = Number(state.parentMinApt || 7);
@@ -11135,7 +14615,7 @@ function bindStatic() {
             if (nextMasks.every((m, idx) => Number(m) === Number(cfg.filter_masks[idx]))) {
                 return;
             }
-            saveParentConfig({ filter_masks: nextMasks });
+            saveActiveSkillConfig({ filter_masks: nextMasks });
         });
     }
     const parentSearch = $("parent-race-search");
@@ -11456,13 +14936,17 @@ function bindStatic() {
         syncTurnLogFade();
         syncPlannerScrollState();
         updatePlannerShortcut();
-        const compactPhone = Boolean(window.innerWidth <= 420);
+        const compactPhone = Boolean(window.innerWidth <= 520);
         if (state.session && state.keyLastCompactPhone !== compactPhone) {
             renderKeyStatus(state.session);
         }
         const editor = $("keybar-editor") || $("key-popover");
         if (editor && !editor.hidden) {
             positionKeyPopover();
+        }
+        const updPop = $("update-popover");
+        if (updPop && !updPop.hidden) {
+            positionUpdatePopover();
         }
         const isCompactDock = Boolean(window.innerWidth <= 960);
         const isPhoneDock = Boolean(window.innerWidth <= 679);
@@ -11480,6 +14964,10 @@ function bindStatic() {
         const editor = $("keybar-editor") || $("key-popover");
         if (editor && !editor.hidden) {
             positionKeyPopover(true);
+        }
+        const updPop = $("update-popover");
+        if (updPop && !updPop.hidden) {
+            positionUpdatePopover(true);
         }
     }, { passive: true });
 
@@ -11678,6 +15166,10 @@ document.addEventListener("visibilitychange", () => {
         syncReconnectTimer();
         return;
     }
+    if (state.updating || state.updateRestarting) {
+        triggerImmediateHealthProbe();
+        return;
+    }
     if (state.authConnecting) {
         return;
     }
@@ -11701,6 +15193,22 @@ document.addEventListener("visibilitychange", () => {
             (state.session.brain && state.session.brain.has_api_key && !state.session.brain.online && state.keyError !== "Invalid or revoked API key.")
         ) {
             refreshSession(false).catch(() => markDisconnected());
+        }
+        const awaitingPerm = Boolean(
+            state.updateAwaitingPermission ||
+            (state.update && (state.update.stage === "awaiting_permission" || state.update.action === "open_settings"))
+        );
+        if (awaitingPerm) {
+            startUpdatePermissionResumePolling(5000);
+        } else if (
+            state.updatePopoverOpen ||
+            (state.update && (
+                UPDATE_POLL_STATES.has(state.update.state) ||
+                state.update.stage === "awaiting_user_action" ||
+                state.update.stage === "awaiting_foreground"
+            ))
+        ) {
+            fetchUpdateStatus();
         }
     }
     syncReconnectTimer();
@@ -12554,6 +16062,7 @@ function renderUtilitiesDailies(session) {
             resultsHost.append(row);
         }
     }
+    syncUpdateLockState();
 }
 
 function applyDailies(snapshot, started = false) {
@@ -12615,6 +16124,7 @@ function applyDailies(snapshot, started = false) {
 }
 
 async function fetchUtilitiesDailiesStatus() {
+    if (state.updating || state.updateRestarting) return;
     if (!state.session || !state.session.logged_in || state.dailiesPollInFlight || state.dailiesPending) return;
     const previous = state.dailies;
     state.dailiesPollInFlight = true;
@@ -12622,6 +16132,7 @@ async function fetchUtilitiesDailiesStatus() {
         const res = await api("/api/utilities/dailies", "GET", null, 6000);
         if (previous === state.dailies && !state.dailiesPending) applyDailies(res.dailies);
     } catch (_e) {
+        if (state.updating || state.updateRestarting) return;
         if (state.dailies && state.dailies.running) {
             state.dailiesReconnecting = true;
             syncUtilitiesTopbarStatus(state.session);

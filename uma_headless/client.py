@@ -215,6 +215,7 @@ STATE_CHANGING_OPERATIONS = frozenset(
         "venus_race_out",
         "venus_race_continue",
         "recovery_trainer_point",
+        "use_recovery_item",
         "start_session",
         "signup",
     }
@@ -2051,6 +2052,35 @@ class UmaClient:
         data = res.get("data")
         if isinstance(data, Mapping):
             self.refresh_cached_account_state(data)
+        return res
+
+    TOUGHNESS_30_ITEM_ID = 32
+
+    def use_tp_bottles(self, count: int = 1, client_own_num: int | None = None) -> dict[str, Any]:
+        use_count = int(count)
+        if use_count <= 0:
+            raise ValueError("count must be positive")
+        own_num = int(self.item_map.get(self.TOUGHNESS_30_ITEM_ID, 0)) if client_own_num is None else int(client_own_num)
+        if own_num < use_count:
+            raise ValueError(f"Insufficient Toughness 30 bottles ({own_num}/{use_count})")
+        res = self.call(
+            "item/use_recovery_item",
+            {
+                "item_id": self.TOUGHNESS_30_ITEM_ID,
+                "client_own_num": own_num,
+                "item_num": use_count,
+            },
+            retry_208=0,
+            retry_205=0,
+            transport_retries=0,
+            _ticket_refresh_budget=0,
+            _app_version_retry_budget=0,
+            _resource_version_retry_budget=0,
+        )
+        data = res.get("data")
+        if isinstance(data, Mapping):
+            self.refresh_cached_account_state(data)
+        self.item_map[self.TOUGHNESS_30_ITEM_ID] = max(0, own_num - use_count)
         return res
 
     def exec_command(

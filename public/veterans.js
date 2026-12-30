@@ -2874,6 +2874,7 @@ const veteranDesk = (() => {
         }));
         const epoch = generation;
         sending = true;
+        if (typeof syncUpdateLockState === "function") syncUpdateLockState();
         $("veterans").inert = true;
         cleanNoticeState = {tone: "info", text: "Transferring and checking roster...", allowRefresh: false};
         renderCleanNotice();
@@ -2914,6 +2915,7 @@ const veteranDesk = (() => {
         } finally {
             if (epoch === generation) {
                 sending = false;
+                if (typeof syncUpdateLockState === "function") syncUpdateLockState();
                 $("veterans").inert = false;
                 if (cleanup) updateTransferButtons();
                 focusTransferNotice();
@@ -4562,6 +4564,7 @@ const veteranDesk = (() => {
         relationTripleCache = new Map();
         generation++;
         sending = false;
+        if (typeof syncUpdateLockState === "function") syncUpdateLockState();
         if ($("veterans")) {
             $("veterans").inert = false;
             $("veterans").classList.remove("has-sheet", "is-cleanup", "is-reviewing");
@@ -4652,5 +4655,9 @@ const veteranDesk = (() => {
     function syncRunLock() {
         if (roster && cleanup) updateTransferButtons();
     }
-    return {bind, load, clear, addIcon, dismiss, syncRunLock};
+    function isSending() {
+        return Boolean(sending);
+    }
+    return {bind, load, clear, addIcon, dismiss, syncRunLock, isSending};
 })();
+if (typeof window !== "undefined") window.veteranDesk = veteranDesk;

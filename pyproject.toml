@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sweepy"
-version = "2.0.0"
+dynamic = ["version"]
 requires-python = ">=3.10"
 dependencies = [
     "curl_cffi==0.17.0",
@@ -14,6 +14,9 @@ dependencies = [
 
 [project.scripts]
 sweepy = "sweepy.cli:main"
+
+[tool.setuptools.dynamic]
+version = { file = ["VERSION"] }
 
 [tool.setuptools.packages.find]
 include = ["sweepy*", "uma_headless*"]

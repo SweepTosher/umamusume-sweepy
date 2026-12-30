@@ -16,15 +16,17 @@ from sweepy.config import (
     DEFAULT_SCENARIO_ID,
     ModeSealedError,
     build_parent_brain_options,
+    build_terminal_skill_options,
     default_runtime_dir,
     is_model_unlocked,
     is_scenario_supported,
     model_label,
+    normalize_loop_config,
     normalize_model_mode,
     scenario_label,
 )
 from sweepy.race_binary import decode_player_rank
-from sweepy.skill_shop import terminal_skill_bundle, terminal_skill_name
+from sweepy.skill_shop import resolve_terminal_evolutions, terminal_skill_bundle, terminal_skill_name
 from sweepy.stripper import strip_career_state
 from sweepy.umadump_export import (
     FINAL_CAREER_TURN,
@@ -331,6 +333,16 @@ class MacroCareerRunner:
         self.burn_clocks: bool = False
         self._cm_options: dict[str, Any] | None = None
         self._parent_options: dict[str, Any] | None = None
+        self._skill_options: dict[str, Any] | None = None
+        self._loop_config: dict[str, Any] = normalize_loop_config(None)
+        self._loop_blueprint: dict[str, Any] | None = None
+        self._loop_run_index: int = 1
+        self._loop_runs_completed: int = 0
+        self._loop_phase: str = ""
+        self._loop_rest_total_s: float = 0.0
+        self._loop_rest_until_mono: float = 0.0
+        self._loop_rest_until_epoch: float = 0.0
+        self._terminal_evo_sig: tuple[Any, ...] | None = None
         self._scenario_id: int = 5
         self._expected_scenario_id: int | None = None
         self._model_mode: str = DEFAULT_MODEL_MODE
@@ -449,6 +461,18 @@ class MacroCareerRunner:
         with self._lock:
             self._parent_options = dict(parent_options) if isinstance(parent_options, dict) else None
 
+    def set_skill_options(self, skill_options: dict[str, Any] | None) -> None:
+        with self._lock:
+            self._skill_options = build_terminal_skill_options(skill_options) if isinstance(skill_options, dict) else None
+
+    def set_loop_config(self, loop_config: dict[str, Any] | None) -> None:
+        with self._lock:
+            self._loop_config = normalize_loop_config(loop_config)
+
+    def _is_loop_enabled(self) -> bool:
+        with self._lock:
+            return bool(self._loop_config.get("enabled", False)) and self._model_mode in ("scoremaxxer", "parent_farmer")
+
     def stop(self) -> None:
         self._stop_event.set()
         thread = self._thread
@@ -468,6 +492,10 @@ class MacroCareerRunner:
             if self._started_at is not None:
                 end_ts = self._ended_at if self._ended_at is not None else time.monotonic()
                 elapsed_sec = max(0.0, end_ts - self._started_at)
+            loop_cfg = dict(self._loop_config)
+            rest_rem_s = 0.0
+            if self._loop_phase in ("resting", "waiting_tp") and self._loop_rest_until_mono > 0.0:
+                rest_rem_s = max(0.0, self._loop_rest_until_mono - time.monotonic())
             return {
                 "running": self._running,
                 "finished": self._finished,
@@ -480,6 +508,13 @@ class MacroCareerRunner:
                 "burn_clocks": self.burn_clocks,
                 "scenario_id": self._scenario_id,
                 "mode": self._model_mode,
+                "loop_enabled": bool(loop_cfg.get("enabled", False)),
+                "loop_config": loop_cfg,
+                "loop_run_index": int(self._loop_run_index),
+                "loop_runs_completed": int(self._loop_runs_completed),
+                "loop_phase": self._loop_phase,
+                "loop_rest_remaining_sec": round(rest_rem_s, 1),
+                "loop_rest_total_sec": round(float(self._loop_rest_total_s), 1),
                 "turn": self._telemetry_turn,
                 "playing_state": self._telemetry_playing_state,
                 "stats": dict(self._telemetry_stats),
@@ -639,6 +674,8 @@ class MacroCareerRunner:
         burn_clocks: bool = False,
         cm_options: dict[str, Any] | None = None,
         parent_options: dict[str, Any] | None = None,
+        skill_options: dict[str, Any] | None = None,
+        loop_config: dict[str, Any] | None = None,
         scenario_id: int | None = None,
         mode: str | None = None,
         initial_state: dict[str, Any] | None = None,
@@ -656,6 +693,8 @@ class MacroCareerRunner:
                 burn_clocks=burn_clocks,
                 cm_options=cm_options,
                 parent_options=parent_options,
+                skill_options=skill_options,
+                loop_config=loop_config,
                 scenario_id=expected_scen,
                 mode=resolved_mode,
             )
@@ -689,6 +728,8 @@ class MacroCareerRunner:
         burn_clocks: bool = False,
         cm_options: dict[str, Any] | None = None,
         parent_options: dict[str, Any] | None = None,
+        skill_options: dict[str, Any] | None = None,
+        loop_config: dict[str, Any] | None = None,
         scenario_id: int | None = None,
         mode: str | None = None,
         initial_state: dict[str, Any] | None = None,
@@ -706,6 +747,8 @@ class MacroCareerRunner:
                 burn_clocks=burn_clocks,
                 cm_options=cm_options,
                 parent_options=parent_options,
+                skill_options=skill_options,
+                loop_config=loop_config,
                 scenario_id=expected_scen,
                 mode=resolved_mode,
             )
@@ -755,6 +798,8 @@ class MacroCareerRunner:
         burn_clocks: bool,
         cm_options: dict[str, Any] | None = None,
         parent_options: dict[str, Any] | None = None,
+        skill_options: dict[str, Any] | None = None,
+        loop_config: dict[str, Any] | None = None,
         scenario_id: int | None = None,
         mode: str = DEFAULT_MODEL_MODE,
     ) -> None:
@@ -762,6 +807,16 @@ class MacroCareerRunner:
         self.burn_clocks = bool(burn_clocks)
         self._cm_options = dict(cm_options) if isinstance(cm_options, dict) else None
         self._parent_options = dict(parent_options) if isinstance(parent_options, dict) else None
+        self._skill_options = build_terminal_skill_options(skill_options) if isinstance(skill_options, dict) else None
+        self._loop_config = normalize_loop_config(loop_config)
+        self._loop_blueprint = None
+        self._loop_run_index = 1
+        self._loop_runs_completed = 0
+        self._loop_phase = "running"
+        self._loop_rest_total_s = 0.0
+        self._loop_rest_until_mono = 0.0
+        self._loop_rest_until_epoch = 0.0
+        self._terminal_evo_sig = None
         self._expected_scenario_id = scenario_id
         self._scenario_id = scenario_id if scenario_id is not None else 5
         self._model_mode = normalize_model_mode(mode, DEFAULT_MODEL_MODE)
@@ -2933,6 +2988,721 @@ class MacroCareerRunner:
                 self._telemetry_turn, "Cleanup", f"Brain session close failed: {exc}", "close_failed"
             )
 
+    @staticmethod
+    def _format_countdown(seconds: float) -> str:
+        secs = max(0, int(round(seconds)))
+        hours, rem = divmod(secs, 3600)
+        mins, sec = divmod(rem, 60)
+        if hours > 0:
+            return f"{hours}h {mins:02d}m"
+        if mins > 0:
+            return f"{mins}m {sec:02d}s"
+        return f"{sec}s"
+
+    def _capture_loop_blueprint(
+        self,
+        state: dict[str, Any] | None,
+        account_data: dict[str, Any] | None = None,
+    ) -> None:
+        if not isinstance(state, dict):
+            return
+        chara = state.get("chara_info")
+        if not isinstance(chara, dict):
+            return
+        card_id = int(chara.get("card_id") or 0)
+        if card_id <= 0:
+            return
+        prev = dict(self._loop_blueprint or {})
+        raw_sups = chara.get("support_card_array")
+        sup_pairs: list[tuple[int, int]] = []
+        friend_card_id = int(prev.get("friend_card_id") or 0)
+        friend_viewer_id = int(prev.get("friend_viewer_id") or 0)
+        friend_lb = int(prev.get("friend_lb") or 0)
+        if isinstance(raw_sups, list) and raw_sups:
+            for idx_s, row in enumerate(raw_sups):
+                if not isinstance(row, dict):
+                    continue
+                pos = int(row.get("position") or (idx_s + 1))
+                scid = int(row.get("support_card_id") or 0)
+                if scid <= 0:
+                    continue
+                if pos == 6:
+                    friend_card_id = scid
+                    owner_vid = int(row.get("owner_viewer_id") or 0)
+                    if owner_vid > 0:
+                        friend_viewer_id = owner_vid
+                    lb_val = row.get("limit_break_count")
+                    if lb_val is not None and not isinstance(lb_val, bool):
+                        friend_lb = int(lb_val)
+                elif 1 <= pos <= 5:
+                    sup_pairs.append((pos, scid))
+        sup_pairs.sort(key=lambda item: item[0])
+        support_card_ids = [scid for _, scid in sup_pairs] if len(sup_pairs) == 5 else list(prev.get("support_card_ids") or [])
+
+        p1 = int(chara.get("succession_trained_chara_id_1") or prev.get("parent_id_1") or 0)
+        p2 = int(chara.get("succession_trained_chara_id_2") or prev.get("parent_id_2") or 0)
+        rental = chara.get("rental_succession_trained_chara")
+        if not isinstance(rental, dict):
+            rental = state.get("rental_succession_trained_chara")
+        rental_vid = int((rental or {}).get("viewer_id") or prev.get("rental_viewer_id") or 0)
+        rental_tid = int((rental or {}).get("trained_chara_id") or prev.get("rental_trained_chara_id") or 0)
+
+        acct = _unwrap_envelope(account_data) if isinstance(account_data, dict) else (self._latest_account_data or {})
+        deck_id = int(prev.get("deck_id") or 1)
+        if support_card_ids and isinstance(acct, dict):
+            want_set = set(support_card_ids)
+            for deck in acct.get("support_card_deck_array") or []:
+                if not isinstance(deck, dict):
+                    continue
+                d_cards = [int(x) for x in (deck.get("support_card_id_array") or []) if x is not None]
+                if len(d_cards) == len(support_card_ids) and set(d_cards) == want_set:
+                    did = int(deck.get("deck_id") or 0)
+                    if did > 0:
+                        deck_id = did
+                        break
+
+        parent_style = int((self._parent_options or {}).get("parent_running_style") or 0)
+        chara_style = int(chara.get("race_running_style") or 0)
+        running_style = parent_style if parent_style > 0 else (chara_style if chara_style > 0 else int(prev.get("running_style") or 0))
+
+        self._loop_blueprint = {
+            "card_id": card_id,
+            "scenario_id": int(chara.get("scenario_id") or self._scenario_id or 5),
+            "support_card_ids": support_card_ids,
+            "friend_card_id": friend_card_id,
+            "friend_viewer_id": friend_viewer_id,
+            "friend_lb": friend_lb,
+            "parent_id_1": p1,
+            "parent_id_2": p2,
+            "rental_viewer_id": rental_vid,
+            "rental_trained_chara_id": rental_tid,
+            "deck_id": deck_id,
+            "running_style": running_style,
+        }
+
+    def _reset_per_career_state(self) -> None:
+        self._terminal_skills_bought = False
+        self._terminal_evo_sig = None
+        self._pending_drained_stories = []
+        self._pending_settled_races = []
+        self._last_command = None
+        self._rejected_programs = []
+        self._rejected_commands = []
+        self._rejected_squares = []
+        self._rejected_square_board = None
+        self._pending_square_attempt = None
+        self._command_attempts = []
+        self._prev_endpoint_was_master_square = False
+        self._master_square_streak = 0
+        self._last_training_failed = False
+        self._rejected_skills = []
+        self._rejected_wisdom = False
+        self._rejected_turn = 0
+        self._resume_pending = True
+        self._final_turn_payload = None
+        self._archive_manifest = {}
+        self._archive_turns = []
+        self._archive_last_turn_key = None
+        self._archive_replays = []
+        self._archive_replay_keys = set()
+
+    def _maybe_handle_terminal_state(
+        self,
+        state: dict[str, Any],
+        brain: BrainClient,
+    ) -> str:
+        if self._is_cm_active() or self._scenario_id != 5 or self._model_mode not in ("scoremaxxer", "parent_farmer"):
+            return "delegate"
+        if self._skill_options is None and not self._is_loop_enabled():
+            return "delegate"
+        if state.get("unchecked_event_array"):
+            return "delegate"
+
+        chara = state.get("chara_info") if isinstance(state.get("chara_info"), dict) else {}
+        turn = int(chara.get("turn") or 0)
+        ps = int(chara.get("playing_state") or 0)
+        career_st = int(chara.get("state") or 0)
+
+        if (
+            isinstance(state.get("single_mode_finish_common"), dict)
+            or career_st == 2
+            or turn > FINAL_CAREER_TURN
+        ):
+            self._close_brain_career(brain)
+            return "career_done"
+
+        factor_common = state.get("single_mode_factor_select_common")
+        if isinstance(factor_common, dict):
+            if self._model_mode == "scoremaxxer" or self._is_loop_enabled():
+                entries = factor_common.get("factor_select_info_array") or []
+                lottery_id = int(factor_common.get("select_lottery_id") or 0)
+                if lottery_id <= 0:
+                    lottery_id = next(
+                        (
+                            int(r["lottery_id"])
+                            for r in entries
+                            if isinstance(r, dict) and int(r.get("lottery_id") or 0) > 0
+                        ),
+                        1,
+                    )
+                self._execute_rpc_step(
+                    {
+                        "endpoint": self._scenario_ep("finish"),
+                        "payload": {
+                            "current_turn": max(1, turn),
+                            "factor_lottery_id": lottery_id,
+                        },
+                    },
+                    state,
+                )
+                self._close_brain_career(brain)
+                return "career_done"
+            self._close_brain_career(brain)
+            return "career_done"
+
+        at_terminal = (ps == 5 and turn >= FINAL_CAREER_TURN) or career_st == 3
+        if not at_terminal:
+            return "delegate"
+
+        opts = self._skill_options if isinstance(self._skill_options, dict) else build_terminal_skill_options(None)
+        purchase_mode = str(opts.get("purchase_mode") or "auto").strip().lower()
+        if purchase_mode == "manual":
+            self._close_brain_career(brain)
+            with self._lock:
+                self._finished = True
+                self._status = "finished"
+                self._error = None
+                self._loop_phase = ""
+                self._result = {
+                    "reason": "manual_skills_ready",
+                    "turn": turn,
+                    "runs_completed": int(self._loop_runs_completed),
+                }
+                self._last_action = "FINISHED: manual skill purchase (buy in-game)"
+            self._record_history(
+                turn,
+                "Finish",
+                "Paused for manual skill purchase",
+                "Buy skills in-game",
+            )
+            return "stop_loop_done"
+
+        if not self._terminal_skills_bought:
+            bundle = terminal_skill_bundle(
+                chara,
+                purchase_mode=purchase_mode,
+                filter_masks=opts.get("filter_masks"),
+                skill_whitelist=opts.get("skill_whitelist"),
+                skill_priorities=opts.get("skill_priorities"),
+                skill_blacklist=opts.get("skill_blacklist"),
+                fallback_scoremax=bool(opts.get("fallback_scoremax", True)),
+                rejected_skills=self._rejected_skills,
+            )
+            if bundle:
+                for start_i in range(0, len(bundle), 64):
+                    chunk = bundle[start_i : start_i + 64]
+                    self._execute_rpc_step(
+                        {
+                            "endpoint": self._scenario_ep("gain_skills"),
+                            "payload": {
+                                "gain_skill_info_array": chunk,
+                                "current_turn": max(1, turn),
+                            },
+                        },
+                        state,
+                    )
+                self._terminal_skills_bought = True
+                return "continue"
+            self._terminal_skills_bought = True
+
+        if self._model_mode == "scoremaxxer" or self._is_loop_enabled():
+            fresh_chara = state.get("chara_info") if isinstance(state.get("chara_info"), dict) else chara
+            resume_fs = state.get("resume_factor_select")
+            if isinstance(resume_fs, dict) and isinstance(resume_fs.get("skill_id_array"), list):
+                evo_cands = [int(x) for x in resume_fs["skill_id_array"] if not isinstance(x, bool) and int(x) > 0]
+            else:
+                evo_cands = resolve_terminal_evolutions(fresh_chara)
+            fs_sig = (max(1, turn), int(fresh_chara.get("skill_point") or 0), tuple(evo_cands))
+            if evo_cands and self._terminal_evo_sig == fs_sig:
+                evo_cands = []
+            self._terminal_evo_sig = fs_sig
+            self._execute_rpc_step(
+                {
+                    "endpoint": self._scenario_ep("factor_select"),
+                    "payload": {
+                        "skill_id_array": evo_cands or None,
+                        "current_turn": max(1, turn),
+                    },
+                },
+                state,
+            )
+            return "continue"
+
+        self._close_brain_career(brain)
+        return "career_done"
+
+    def _wait_loop_rest(self, next_run: int) -> bool:
+        with self._lock:
+            cfg = dict(self._loop_config)
+        lo_s = max(0.0, float(cfg.get("rest_min_minutes", 1.0)) * 60.0)
+        hi_s = max(lo_s, float(cfg.get("rest_max_minutes", 3.0)) * 60.0)
+        wait_s = 0.0 if self._fast_sleep else (random.uniform(lo_s, hi_s) if hi_s > lo_s else lo_s)
+        if wait_s <= 0.0:
+            self._check_stop()
+            return self._is_loop_enabled()
+        end_mono = time.monotonic() + wait_s
+        end_epoch = time.time() + wait_s
+        with self._lock:
+            self._loop_phase = "resting"
+            self._status = "resting"
+            self._loop_rest_total_s = wait_s
+            self._loop_rest_until_mono = end_mono
+            self._loop_rest_until_epoch = end_epoch
+            self._last_action = f"Resting {self._format_countdown(wait_s)} before run {next_run}"
+        self._record_history(
+            self._telemetry_turn,
+            "Rest",
+            f"Resting {self._format_countdown(wait_s)} before run {next_run}",
+            f"Runs done: {self._loop_runs_completed}",
+        )
+        try:
+            while True:
+                self._check_stop()
+                if not self._is_loop_enabled():
+                    return False
+                rem = end_mono - time.monotonic()
+                if rem <= 0.0:
+                    return True
+                with self._lock:
+                    self._last_action = f"Resting {self._format_countdown(rem)} before run {next_run}"
+                if self._stop_event.wait(min(0.25, rem)):
+                    self._check_stop()
+        finally:
+            with self._lock:
+                self._loop_rest_total_s = 0.0
+                self._loop_rest_until_mono = 0.0
+                self._loop_rest_until_epoch = 0.0
+
+    def _wait_for_tp_regen(self, wait_s: float, current_tp: int, need_tp: int = 30) -> bool:
+        if self._fast_sleep or wait_s <= 0.0:
+            self._check_stop()
+            return self._is_loop_enabled()
+        end_mono = time.monotonic() + wait_s
+        end_epoch = time.time() + wait_s
+        with self._lock:
+            self._loop_phase = "waiting_tp"
+            self._status = "resting"
+            self._loop_rest_total_s = wait_s
+            self._loop_rest_until_mono = end_mono
+            self._loop_rest_until_epoch = end_epoch
+            self._last_action = f"Waiting for TP ({current_tp}/{need_tp} · {self._format_countdown(wait_s)})"
+        self._record_history(
+            self._telemetry_turn,
+            "TP",
+            f"Waiting {self._format_countdown(wait_s)} for TP ({current_tp}/{need_tp})",
+            "Auto-loop",
+        )
+        try:
+            while True:
+                self._check_stop()
+                if not self._is_loop_enabled():
+                    return False
+                rem = end_mono - time.monotonic()
+                if rem <= 0.0:
+                    return True
+                with self._lock:
+                    self._last_action = f"Waiting for TP ({current_tp}/{need_tp} · {self._format_countdown(rem)})"
+                if self._stop_event.wait(min(0.5, rem)):
+                    self._check_stop()
+        finally:
+            with self._lock:
+                self._loop_rest_total_s = 0.0
+                self._loop_rest_until_mono = 0.0
+                self._loop_rest_until_epoch = 0.0
+
+    @staticmethod
+    def _extract_friend_candidates(data: dict[str, Any]) -> tuple[list[dict[str, Any]], list[int]]:
+        friend_data = data.get("friend_support_card_data") if isinstance(data.get("friend_support_card_data"), dict) else data
+        summaries = friend_data.get("summary_user_info_array") or []
+        cards = friend_data.get("support_card_data_array") or []
+        by_key: dict[tuple[int, int], dict[str, Any]] = {}
+        for row in cards:
+            if not isinstance(row, dict):
+                continue
+            vid = int(row.get("viewer_id") or 0)
+            scid = int(row.get("support_card_id") or 0)
+            if vid > 0 and scid > 0:
+                by_key[(vid, scid)] = row
+        out: list[dict[str, Any]] = []
+        vids: list[int] = []
+        seen: set[tuple[int, int]] = set()
+        for info in summaries:
+            if not isinstance(info, dict):
+                continue
+            vid = int(info.get("viewer_id") or 0)
+            scid = int(info.get("support_card_id") or 0)
+            if scid <= 0 and isinstance(info.get("user_support_card"), dict):
+                scid = int(info["user_support_card"].get("support_card_id") or 0)
+            if vid <= 0 or scid <= 0 or (vid, scid) in seen:
+                continue
+            seen.add((vid, scid))
+            vids.append(vid)
+            card_row = by_key.get((vid, scid)) or (info.get("user_support_card") if isinstance(info.get("user_support_card"), dict) else {})
+            out.append({
+                "viewer_id": vid,
+                "support_card_id": scid,
+                "limit_break_count": int(card_row.get("limit_break_count") or 0),
+                "exp": int(card_row.get("exp") or 0),
+                "friend_state": int(info.get("friend_state") or 0),
+            })
+        for (vid, scid), card_row in by_key.items():
+            if (vid, scid) in seen:
+                continue
+            seen.add((vid, scid))
+            vids.append(vid)
+            out.append({
+                "viewer_id": vid,
+                "support_card_id": scid,
+                "limit_break_count": int(card_row.get("limit_break_count") or 0),
+                "exp": int(card_row.get("exp") or 0),
+                "friend_state": 0,
+            })
+        return out, vids
+
+    def _select_loop_friend(
+        self,
+        blueprint: dict[str, Any],
+        pre_data: dict[str, Any],
+    ) -> tuple[int, int]:
+        want_scid = int(blueprint.get("friend_card_id") or 0)
+        want_vid = int(blueprint.get("friend_viewer_id") or 0)
+        want_lb = int(blueprint.get("friend_lb") or 0)
+        if want_scid <= 0:
+            return (0, 0)
+
+        def _pick(cands: list[dict[str, Any]]) -> tuple[int, int] | None:
+            if want_vid > 0:
+                for row in cands:
+                    if row["viewer_id"] == want_vid and row["support_card_id"] == want_scid:
+                        return (want_vid, want_scid)
+            matching = [row for row in cands if row["support_card_id"] == want_scid]
+            if not matching:
+                return None
+            qualified = [row for row in matching if row["limit_break_count"] >= want_lb] or matching
+            qualified.sort(
+                key=lambda r: (
+                    1 if r["friend_state"] > 0 else 0,
+                    r["limit_break_count"],
+                    r["exp"],
+                ),
+                reverse=True,
+            )
+            best = qualified[0]
+            return (best["viewer_id"], best["support_card_id"])
+
+        cands, seen_vids = self._extract_friend_candidates(pre_data)
+        picked = _pick(cands)
+        if picked is not None:
+            return picked
+
+        reload_fn = getattr(self.client, "pre_single_mode_reload_friends", None)
+        if callable(reload_fn):
+            exclude: list[int] = list(dict.fromkeys(seen_vids))
+            for _ in range(3):
+                self._check_stop()
+                self._sleep_endpoint_pacing("pre_single_mode/index", allow_distraction=False)
+                self._before_game_call()
+                res = reload_fn(exclude_viewer_ids=exclude)
+                with self._lock:
+                    self._api_calls += 1
+                next_cands, next_vids = self._extract_friend_candidates(_unwrap_envelope(res))
+                picked = _pick(next_cands)
+                if picked is not None:
+                    return picked
+                for vid in next_vids:
+                    if vid not in exclude:
+                        exclude.append(vid)
+
+        if want_vid > 0:
+            return (want_vid, want_scid)
+        return (0, 0)
+
+    @staticmethod
+    def _compute_succession_rank_point(acct: dict[str, Any], p1: int, p2: int) -> int:
+        vets = acct.get("trained_chara_array") or acct.get("trained_chara") or []
+        by_tid: dict[int, dict[str, Any]] = {}
+        if isinstance(vets, list):
+            for row in vets:
+                if isinstance(row, dict) and int(row.get("trained_chara_id") or 0) > 0:
+                    by_tid[int(row["trained_chara_id"])] = row
+        total = 0
+        for pid in (p1, p2):
+            row = by_tid.get(int(pid))
+            if not row:
+                continue
+            rank = int(row.get("rank") or 0)
+            if rank == 13:
+                total += 62
+            else:
+                total += int(row.get("rank_point") or 0)
+        if total > 0:
+            return total
+        items = acct.get("item_list") or acct.get("user_item_array") or []
+        return item_count(items, 75)
+
+    def _start_next_loop_career(self) -> tuple[dict[str, Any] | None, str | None]:
+        next_run = self._loop_run_index + 1
+        blueprint = dict(self._loop_blueprint or {})
+        if not blueprint or int(blueprint.get("card_id") or 0) <= 0:
+            return None, "Loop stopped: missing career launch setup"
+        if len(blueprint.get("support_card_ids") or []) != 5:
+            return None, "Loop stopped: incomplete support card deck"
+        if int(blueprint.get("friend_card_id") or 0) <= 0:
+            return None, "Loop stopped: missing friend support card"
+        p1 = int(blueprint.get("parent_id_1") or 0)
+        p2 = int(blueprint.get("parent_id_2") or 0)
+        if p1 <= 0 or p2 <= 0:
+            return None, "Loop stopped: missing succession parents"
+
+        with self._lock:
+            self._loop_phase = "starting"
+            self._status = "running"
+            self._last_action = f"Preparing run {next_run}..."
+
+        while True:
+            self._check_stop()
+            if not self._is_loop_enabled():
+                return None, f"Loop ended after {self._loop_runs_completed} run(s)"
+
+            refresh_fn = getattr(self.client, "refresh_account", None)
+            if callable(refresh_fn):
+                self._before_game_call()
+                acct_res = refresh_fn()
+            elif callable(getattr(self.client, "login", None)):
+                self._before_game_call()
+                acct_res = self.client.login(read_info=False)
+            else:
+                acct_res = self._latest_account_data or {}
+            with self._lock:
+                self._api_calls += 1
+            acct = _unwrap_envelope(acct_res) if isinstance(acct_res, dict) else {}
+            if acct:
+                self._sync_alarm_clock_inventory(acct)
+                with self._lock:
+                    self._latest_account_data = acct
+                    self._latest_account_data_version += 1
+
+            active_light = acct.get("single_mode_chara_light") or acct.get("single_mode_chara")
+            if isinstance(active_light, dict) and int(active_light.get("single_mode_chara_id") or 0) > 0:
+                loaded = self._load_career(active_light)
+                self._reset_per_career_state()
+                with self._lock:
+                    self._loop_run_index = next_run
+                    self._loop_phase = "running"
+                self._update_telemetry(loaded)
+                self._capture_loop_blueprint(loaded, acct)
+                self._record_history(
+                    int((loaded.get("chara_info") or {}).get("turn") or 1),
+                    "Loop",
+                    f"Resumed run {next_run}",
+                    f"Completed: {self._loop_runs_completed}",
+                )
+                return loaded, None
+
+            pre_data: dict[str, Any] = {}
+            pre_fn = getattr(self.client, "pre_single_mode", None)
+            if callable(pre_fn):
+                self._sleep_endpoint_pacing("pre_single_mode/index", allow_distraction=False)
+                self._before_game_call()
+                pre_res = pre_fn()
+                with self._lock:
+                    self._api_calls += 1
+                pre_data = _unwrap_envelope(pre_res) if isinstance(pre_res, dict) else {}
+
+            tp_info = (
+                dict(pre_data["tp_info"])
+                if isinstance(pre_data.get("tp_info"), dict)
+                else (
+                    dict(acct["tp_info"])
+                    if isinstance(acct.get("tp_info"), dict)
+                    else (
+                        dict(getattr(self.client, "tp_info", None) or {})
+                        or {"current_tp": 100, "max_tp": 100, "max_recovery_time": 0}
+                    )
+                )
+            )
+            use_tp = 30
+            current_tp = int(tp_info.get("current_tp") or 0)
+            with self._lock:
+                tp_policy = str(self._loop_config.get("tp_refill") or "stop").strip().lower()
+
+            if current_tp < use_tp:
+                if tp_policy in ("bottles", "bottles_carats"):
+                    needed = ((use_tp - current_tp) + 29) // 30
+                    items_live = acct.get("item_list") or acct.get("user_item_array") or []
+                    own_bottles = item_count(items_live, 32)
+                    if own_bottles <= 0 and isinstance(getattr(self.client, "item_map", None), dict):
+                        own_bottles = int(self.client.item_map.get(32) or 0)
+                    use_bottles_fn = getattr(self.client, "use_tp_bottles", None)
+                    if own_bottles >= needed and callable(use_bottles_fn):
+                        self._sleep_endpoint_pacing("item/use_recovery_item", allow_distraction=False)
+                        self._before_game_call()
+                        rec_res = use_bottles_fn(count=needed, client_own_num=own_bottles)
+                        with self._lock:
+                            self._api_calls += 1
+                        rec_data = _unwrap_envelope(rec_res) if isinstance(rec_res, dict) else {}
+                        if isinstance(rec_data.get("tp_info"), dict):
+                            tp_info = dict(rec_data["tp_info"])
+                        elif isinstance(getattr(self.client, "tp_info", None), dict):
+                            tp_info = dict(self.client.tp_info)
+                        current_tp = int(tp_info.get("current_tp") or 0)
+                        left_bottles = max(0, own_bottles - needed)
+                        self._record_history(
+                            self._telemetry_turn,
+                            "TP",
+                            f"Used Toughness 30 -> {current_tp} TP",
+                            f"{needed}x ({left_bottles} left)",
+                        )
+                    elif tp_policy == "bottles":
+                        return None, f"Loop paused: low TP ({current_tp}/{use_tp}) and 0 Toughness 30 left"
+
+                if current_tp < use_tp and tp_policy in ("bottles_carats", "carats"):
+                    needed = ((use_tp - current_tp) + 29) // 30
+                    coin_info = acct.get("coin_info") if isinstance(acct.get("coin_info"), dict) else (getattr(self.client, "coin_info", None) or {})
+                    total_carats = int(coin_info.get("fcoin") or 0) + int(coin_info.get("coin") or 0)
+                    recover_fn = getattr(self.client, "recover_tp", None)
+                    if not callable(recover_fn):
+                        return None, f"Loop paused: low TP ({current_tp}/{use_tp})"
+                    if coin_info and total_carats < needed * 10:
+                        return None, f"Loop paused: low TP ({current_tp}/{use_tp}) and insufficient Carats ({total_carats})"
+                    self._sleep_endpoint_pacing("user/recovery_trainer_point", allow_distraction=False)
+                    self._before_game_call()
+                    rec_res = recover_fn(count=needed)
+                    with self._lock:
+                        self._api_calls += 1
+                    rec_data = _unwrap_envelope(rec_res) if isinstance(rec_res, dict) else {}
+                    if isinstance(rec_data.get("tp_info"), dict):
+                        tp_info = dict(rec_data["tp_info"])
+                    elif isinstance(getattr(self.client, "tp_info", None), dict):
+                        tp_info = dict(self.client.tp_info)
+                    current_tp = int(tp_info.get("current_tp") or 0)
+                    self._record_history(
+                        self._telemetry_turn,
+                        "TP",
+                        f"Refilled TP with Carats -> {current_tp}",
+                        f"{needed}x (+{needed * 30} TP)",
+                    )
+                    if current_tp < use_tp:
+                        return None, f"Loop paused: TP still low ({current_tp}/{use_tp})"
+                elif current_tp < use_tp and tp_policy == "wait":
+                    missing_tp = use_tp - current_tp
+                    max_tp = int(tp_info.get("max_tp") or 100)
+                    max_rec = int(tp_info.get("max_recovery_time") or 0)
+                    now_srv = float(self.client.server_time_now()) if callable(getattr(self.client, "server_time_now", None)) else time.time()
+                    if max_rec > 0 and max_tp > current_tp:
+                        time_to_full = max(0.0, max_rec - now_srv)
+                        sec_per_tp = 600.0
+                        full_minus_target = max(0, max_tp - use_tp)
+                        wait_s = max(60.0, time_to_full - full_minus_target * sec_per_tp)
+                    else:
+                        wait_s = float(missing_tp * 600)
+                    if not self._wait_for_tp_regen(wait_s, current_tp, use_tp):
+                        return None, f"Loop ended after {self._loop_runs_completed} run(s)"
+                    continue
+                elif current_tp < use_tp:
+                    return None, f"Loop paused: low TP ({current_tp}/{use_tp})"
+
+            friend_vid, friend_scid = self._select_loop_friend(blueprint, pre_data)
+            if friend_vid <= 0 or friend_scid <= 0:
+                return None, f"Loop paused: friend support card {blueprint.get('friend_card_id')} not available"
+
+            rental_vid = int(blueprint.get("rental_viewer_id") or 0)
+            rental_tid = int(blueprint.get("rental_trained_chara_id") or 0)
+            raw_vets = acct.get("trained_chara_array") or acct.get("trained_chara")
+            if isinstance(raw_vets, list) and raw_vets:
+                own_ids = {
+                    int(row["trained_chara_id"])
+                    for row in raw_vets
+                    if isinstance(row, dict) and int(row.get("trained_chara_id") or 0) > 0
+                }
+                if p1 in own_ids and p2 in own_ids:
+                    rental_vid = 0
+                    rental_tid = 0
+                else:
+                    used_rentals = int(
+                        pre_data.get("single_mode_rental_succession_num")
+                        or acct.get("single_mode_rental_succession_num")
+                        or 0
+                    )
+                    if used_rentals >= 5:
+                        return None, "Loop paused: daily friend parent borrows exhausted (5/5)"
+                    if rental_vid <= 0 or rental_tid <= 0:
+                        return None, "Loop paused: borrowed friend parent cannot be auto-rented"
+
+            items = acct.get("item_list") or acct.get("user_item_array") or []
+            current_money = item_count(items, 59)
+            if current_money <= 0 and isinstance(getattr(self.client, "item_map", None), dict):
+                current_money = int(self.client.item_map.get(59) or 0)
+            succ_rp = self._compute_succession_rank_point(acct, p1, p2)
+
+            start_fn = getattr(self.client, "start_career", None)
+            if not callable(start_fn):
+                return None, "Loop stopped: client does not support starting careers"
+
+            self._sleep_endpoint_pacing(self._scenario_ep("start"), allow_distraction=False)
+            self._before_game_call()
+            start_res = start_fn(
+                card_id=int(blueprint["card_id"]),
+                support_card_ids=list(blueprint["support_card_ids"]),
+                friend_viewer_id=friend_vid,
+                friend_card_id=friend_scid,
+                parent_id_1=p1,
+                parent_id_2=p2,
+                scenario_id=int(blueprint.get("scenario_id") or self._scenario_id or 5),
+                deck_id=int(blueprint.get("deck_id") or 1),
+                use_tp=use_tp,
+                tp_info=tp_info,
+                current_money=current_money,
+                succession_rank_point=succ_rp,
+                rental_viewer_id=rental_vid,
+                rental_trained_chara_id=rental_tid,
+                running_style=int(blueprint.get("running_style") or 0),
+            )
+            with self._lock:
+                self._api_calls += 1
+
+            fresh_state = _normalize_career_state(_unwrap_envelope(start_res))
+            self._reset_per_career_state()
+            with self._lock:
+                self._loop_run_index = next_run
+                self._loop_phase = "running"
+                self._status = "running"
+                new_chara = fresh_state.get("chara_info") if isinstance(fresh_state.get("chara_info"), dict) else {}
+                if acct:
+                    updated_acct = dict(acct)
+                    if isinstance(new_chara, dict) and int(new_chara.get("single_mode_chara_id") or 0) > 0:
+                        updated_acct["single_mode_chara_light"] = {
+                            "single_mode_chara_id": int(new_chara.get("single_mode_chara_id") or 0),
+                            "card_id": int(new_chara.get("card_id") or blueprint["card_id"]),
+                            "scenario_id": int(new_chara.get("scenario_id") or self._scenario_id),
+                            "turn": int(new_chara.get("turn") or 1),
+                        }
+                    if isinstance(fresh_state.get("tp_info"), dict):
+                        updated_acct["tp_info"] = dict(fresh_state["tp_info"])
+                    elif isinstance(tp_info, dict):
+                        updated_acct["tp_info"] = {**tp_info, "current_tp": max(0, current_tp - use_tp)}
+                    self._latest_account_data = updated_acct
+                    self._latest_account_data_version += 1
+            self._update_telemetry(fresh_state)
+            self._capture_loop_blueprint(fresh_state, acct)
+            self._record_history(
+                int((fresh_state.get("chara_info") or {}).get("turn") or 1),
+                "Loop",
+                f"Started run {next_run}",
+                f"TP {max(0, current_tp - use_tp)} · Runs done: {self._loop_runs_completed}",
+            )
+            return fresh_state, None
+
 
     def _worker_entry(
         self,
@@ -2957,173 +3727,250 @@ class MacroCareerRunner:
                 initial_state=initial_state,
                 account_data=account_data,
             )
+            self._capture_loop_blueprint(state, account_data)
             self._resume_pending = True
-            consecutive_recoveries = 0
-            repeated_reject_key: tuple[str, int | None] | None = None
-            repeated_reject_count = 0
 
-            for _step in range(max_steps):
+            while True:
                 self._check_stop()
-                if self._finished:
-                    break
-                try:
-                    self._drain_single_choice_events(state)
+                consecutive_recoveries = 0
+                repeated_reject_key: tuple[str, int | None] | None = None
+                repeated_reject_count = 0
+                career_completed_this_run = False
+
+                for _step in range(max_steps):
                     self._check_stop()
-                    if self._complete_minigame_if_active(state):
-                        self._check_stop()
+                    if self._finished:
+                        break
+                    try:
                         self._drain_single_choice_events(state)
                         self._check_stop()
-                    if (
-                        _autobuy_skills_enabled(self._runtime_dir)
-                        and not self._terminal_skills_bought
-                        and not self._is_cm_active()
-                        and self._model_mode != "parent_farmer"
-                    ):
-                        self._buy_terminal_skills(state)
+                        if self._complete_minigame_if_active(state):
+                            self._check_stop()
+                            self._drain_single_choice_events(state)
+                            self._check_stop()
 
-                    decision = self._decide_recovering(brain, state)
-
-                    op = decision["op"]
-                    params = decision["params"]
-
-                    if op == "rpc_step":
-                        self._execute_rpc_step(params, state)
-                    elif op in ("race_macro", "race_resume_macro"):
-                        self._prev_endpoint_was_master_square = False
-                        self._master_square_streak = 0
-                        self._execute_race_macro(op, params, state)
-                    elif op == "venus_race_macro":
-                        self._prev_endpoint_was_master_square = False
-                        self._master_square_streak = 0
-                        self._execute_venus_race_macro(params, state)
-                    elif op == "terminal_skills":
-                        if not _autobuy_skills_enabled(self._runtime_dir):
-                            raise BrainAPIError("Skill purchases are disabled")
-                        skill_arr = (
-                            params.get("gain_skill_info_array")
-                            or params.get("skill_select_array")
-                            or params.get("skill_Select_array")
-                            or []
-                        )
-                        if not skill_arr and not self._is_cm_active():
-                            skill_arr = terminal_skill_bundle(state.get("chara_info"))
-                        step_payload: dict[str, Any] = {"gain_skill_info_array": skill_arr}
-                        if params.get("current_turn") is not None:
-                            step_payload["current_turn"] = params.get("current_turn")
-                        self._execute_rpc_step(
-                            {"endpoint": self._scenario_ep("gain_skills"), "payload": step_payload},
-                            state,
-                        )
-                    elif op == "terminal_finish":
-                        raise BrainAPIError("Career ending is disabled")
-                    else:
-                        raise BrainAPIError(f"Unsupported brain opcode: {op!r}")
-
-                    consecutive_recoveries = 0
-                    repeated_reject_key = None
-                    repeated_reject_count = 0
-                except _StopCareerLoop:
-                    raise
-                except BrainAPIError as exc:
-                    if getattr(exc, "status_code", None) == 409:
-                        self._close_brain_career(brain)
-                        if getattr(exc, "code", None) == "career_complete":
-                            with self._lock:
-                                self._finished = True
-                                self._status = "finished"
-                                self._error = None
-                                self._result = {
-                                    "reason": "career_complete",
-                                    "turn": self._telemetry_turn,
-                                }
-                                self._last_action = "FINISHED: career_complete"
-                            self._record_history(
-                                self._telemetry_turn,
-                                "Finish",
-                                "career complete",
-                                "career_complete",
-                            )
+                        term_outcome = self._maybe_handle_terminal_state(state, brain)
+                        if term_outcome == "continue":
+                            consecutive_recoveries = 0
+                            repeated_reject_key = None
+                            repeated_reject_count = 0
+                            continue
+                        if term_outcome == "stop_loop_done":
                             break
-                    raise
-                except rec_err_cls as exc:
-                    mode = str(getattr(exc, "recovery", "reconcile") or "reconcile")
-                    code = getattr(exc, "code", None)
-                    ep = str(getattr(exc, "endpoint", "") or "")
-                    ambiguous = bool(getattr(exc, "ambiguous", False))
-                    if mode == "abort" or code in _TERMINAL_RECOVERY_CODES:
-                        raise RuntimeError(f"Unrecoverable game error: {exc}") from exc
-                    consecutive_recoveries += 1
-                    is_transient = (
-                        ambiguous
-                        or code is None
-                        or code in _TRANSIENT_RECOVERY_CODES
-                        or code in _RELOGIN_RECOVERY_CODES
-                    )
-                    if not is_transient:
-                        rkey = (ep, code)
-                        if rkey == repeated_reject_key:
-                            repeated_reject_count += 1
+                        if term_outcome == "career_done":
+                            career_completed_this_run = True
+                            break
+
+                        if (
+                            _autobuy_skills_enabled(self._runtime_dir)
+                            and not self._terminal_skills_bought
+                            and not self._is_cm_active()
+                            and self._model_mode != "parent_farmer"
+                        ):
+                            self._buy_terminal_skills(state)
+
+                        decision = self._decide_recovering(brain, state)
+
+                        op = decision["op"]
+                        params = decision["params"]
+
+                        if op == "rpc_step":
+                            self._execute_rpc_step(params, state)
+                        elif op in ("race_macro", "race_resume_macro"):
+                            self._prev_endpoint_was_master_square = False
+                            self._master_square_streak = 0
+                            self._execute_race_macro(op, params, state)
+                        elif op == "venus_race_macro":
+                            self._prev_endpoint_was_master_square = False
+                            self._master_square_streak = 0
+                            self._execute_venus_race_macro(params, state)
+                        elif op == "terminal_skills":
+                            if not _autobuy_skills_enabled(self._runtime_dir):
+                                raise BrainAPIError("Skill purchases are disabled")
+                            skill_arr = (
+                                params.get("gain_skill_info_array")
+                                or params.get("skill_select_array")
+                                or params.get("skill_Select_array")
+                                or []
+                            )
+                            if not skill_arr and not self._is_cm_active():
+                                skill_arr = terminal_skill_bundle(state.get("chara_info"))
+                            step_payload: dict[str, Any] = {"gain_skill_info_array": skill_arr}
+                            if params.get("current_turn") is not None:
+                                step_payload["current_turn"] = params.get("current_turn")
+                            self._execute_rpc_step(
+                                {"endpoint": self._scenario_ep("gain_skills"), "payload": step_payload},
+                                state,
+                            )
+                        elif op == "terminal_finish":
+                            raise BrainAPIError("Career ending is disabled")
                         else:
-                            repeated_reject_key = rkey
-                            repeated_reject_count = 1
-                        if repeated_reject_count > 3:
-                            raise RuntimeError(f"Repeated rejection ({repeated_reject_count - 1}x): {exc}") from exc
-                    else:
+                            raise BrainAPIError(f"Unsupported brain opcode: {op!r}")
+
+                        consecutive_recoveries = 0
                         repeated_reject_key = None
                         repeated_reject_count = 0
-                    if consecutive_recoveries > 6:
-                        raise RuntimeError(f"6 consecutive recovery failures: {exc}") from exc
-
-                    while True:
-                        self._check_stop()
-                        if code == 1503:
-                            retry_kind = "day_change"
-                        elif code in _RELOGIN_RECOVERY_CODES or mode in ("rebootstrap_and_reconcile", "replace_identity_and_rebootstrap"):
-                            retry_kind = "session"
-                        elif code in (205, 208, 2501, 2502):
-                            retry_kind = "cooltime"
-                        else:
-                            retry_kind = "dialog"
-
-                        self._sleep_error_retry(retry_kind, consecutive_recoveries - 1)
-                        need_relogin = (
-                            mode in ("rebootstrap_and_reconcile", "replace_identity_and_rebootstrap")
+                    except _StopCareerLoop:
+                        raise
+                    except BrainAPIError as exc:
+                        if getattr(exc, "status_code", None) == 409:
+                            self._close_brain_career(brain)
+                            if getattr(exc, "code", None) == "career_complete":
+                                career_completed_this_run = True
+                                break
+                        raise
+                    except rec_err_cls as exc:
+                        mode = str(getattr(exc, "recovery", "reconcile") or "reconcile")
+                        code = getattr(exc, "code", None)
+                        ep = str(getattr(exc, "endpoint", "") or "")
+                        ambiguous = bool(getattr(exc, "ambiguous", False))
+                        if mode == "abort" or code in _TERMINAL_RECOVERY_CODES:
+                            raise RuntimeError(f"Unrecoverable game error: {exc}") from exc
+                        consecutive_recoveries += 1
+                        is_transient = (
+                            ambiguous
+                            or code is None
+                            or code in _TRANSIENT_RECOVERY_CODES
                             or code in _RELOGIN_RECOVERY_CODES
-                            or consecutive_recoveries >= 2
                         )
-                        try:
-                            if need_relogin and callable(getattr(self.client, "login", None)):
-                                self._before_game_call()
-                                login_res = self.client.login(read_info=False)
-                                if isinstance(login_res, dict):
-                                    self._sync_alarm_clock_inventory(_unwrap_envelope(login_res))
-                                self._set_viewer_hash(self.client)
-                            self._reload_career_state(state, update_telemetry=False)
-                            self._reconcile_rejected_square(exc, state)
-                            self._update_telemetry(state)
-                        except rec_err_cls as rec_exc:
-                            rec_mode = str(getattr(rec_exc, "recovery", "reconcile") or "reconcile")
-                            rec_code = getattr(rec_exc, "code", None)
-                            if rec_mode == "abort" or rec_code in _TERMINAL_RECOVERY_CODES:
-                                raise RuntimeError(f"Unrecoverable game error during recovery: {rec_exc}") from rec_exc
-                            if consecutive_recoveries >= 6:
-                                raise RuntimeError(f"6 consecutive recovery failures: {rec_exc}") from rec_exc
-                            self._record_history(
-                                self._telemetry_turn,
-                                "Recovery",
-                                f"Recovery retry ({consecutive_recoveries}/6): {rec_exc}",
-                                "retry",
+                        if not is_transient:
+                            rkey = (ep, code)
+                            if rkey == repeated_reject_key:
+                                repeated_reject_count += 1
+                            else:
+                                repeated_reject_key = rkey
+                                repeated_reject_count = 1
+                            if repeated_reject_count > 3:
+                                raise RuntimeError(f"Repeated rejection ({repeated_reject_count - 1}x): {exc}") from exc
+                        else:
+                            repeated_reject_key = None
+                            repeated_reject_count = 0
+                        if consecutive_recoveries > 6:
+                            raise RuntimeError(f"6 consecutive recovery failures: {exc}") from exc
+
+                        while True:
+                            self._check_stop()
+                            if code == 1503:
+                                retry_kind = "day_change"
+                            elif code in _RELOGIN_RECOVERY_CODES or mode in ("rebootstrap_and_reconcile", "replace_identity_and_rebootstrap"):
+                                retry_kind = "session"
+                            elif code in (205, 208, 2501, 2502):
+                                retry_kind = "cooltime"
+                            else:
+                                retry_kind = "dialog"
+
+                            self._sleep_error_retry(retry_kind, consecutive_recoveries - 1)
+                            need_relogin = (
+                                mode in ("rebootstrap_and_reconcile", "replace_identity_and_rebootstrap")
+                                or code in _RELOGIN_RECOVERY_CODES
+                                or consecutive_recoveries >= 2
                             )
-                            consecutive_recoveries += 1
-                            code = rec_code
-                            mode = rec_mode
-                            continue
+                            try:
+                                if need_relogin and callable(getattr(self.client, "login", None)):
+                                    self._before_game_call()
+                                    login_res = self.client.login(read_info=False)
+                                    if isinstance(login_res, dict):
+                                        self._sync_alarm_clock_inventory(_unwrap_envelope(login_res))
+                                    self._set_viewer_hash(self.client)
+                                self._reload_career_state(state, update_telemetry=False)
+                                self._reconcile_rejected_square(exc, state)
+                                self._update_telemetry(state)
+                            except rec_err_cls as rec_exc:
+                                rec_mode = str(getattr(rec_exc, "recovery", "reconcile") or "reconcile")
+                                rec_code = getattr(rec_exc, "code", None)
+                                if rec_mode == "abort" or rec_code in _TERMINAL_RECOVERY_CODES:
+                                    raise RuntimeError(f"Unrecoverable game error during recovery: {rec_exc}") from rec_exc
+                                if consecutive_recoveries >= 6:
+                                    raise RuntimeError(f"6 consecutive recovery failures: {rec_exc}") from rec_exc
+                                self._record_history(
+                                    self._telemetry_turn,
+                                    "Recovery",
+                                    f"Recovery retry ({consecutive_recoveries}/6): {rec_exc}",
+                                    "retry",
+                                )
+                                consecutive_recoveries += 1
+                                code = rec_code
+                                mode = rec_mode
+                                continue
+                            break
+                        turn = int((state.get("chara_info") or {}).get("turn") or 0)
+                        self._record_history(turn, "Recovery", f"State reconciled ({consecutive_recoveries}/6)", mode)
+                else:
+                    if not self._finished and not career_completed_this_run:
+                        raise RuntimeError(f"Run hit max_steps={max_steps}")
+
+                if self._finished:
+                    break
+
+                if career_completed_this_run:
+                    with self._lock:
+                        self._loop_runs_completed += 1
+                        done_count = self._loop_runs_completed
+                    if not self._is_loop_enabled():
+                        with self._lock:
+                            self._finished = True
+                            self._status = "finished"
+                            self._error = None
+                            self._loop_phase = ""
+                            self._result = {
+                                "reason": "career_complete",
+                                "turn": self._telemetry_turn,
+                                "runs_completed": done_count,
+                            }
+                            self._last_action = "FINISHED: career_complete"
+                        self._record_history(
+                            self._telemetry_turn,
+                            "Finish",
+                            "career complete",
+                            "career_complete",
+                        )
                         break
-                    turn = int((state.get("chara_info") or {}).get("turn") or 0)
-                    self._record_history(turn, "Recovery", f"State reconciled ({consecutive_recoveries}/6)", mode)
-            else:
-                if not self._finished:
-                    raise RuntimeError(f"Run hit max_steps={max_steps}")
+
+                    if not self._wait_loop_rest(self._loop_run_index + 1):
+                        with self._lock:
+                            self._finished = True
+                            self._status = "finished"
+                            self._error = None
+                            self._loop_phase = ""
+                            self._result = {
+                                "reason": "loop_stopped_after_run",
+                                "turn": self._telemetry_turn,
+                                "runs_completed": done_count,
+                            }
+                            self._last_action = f"FINISHED: loop ended after {done_count} run(s)"
+                        self._record_history(
+                            self._telemetry_turn,
+                            "Finish",
+                            f"Loop ended after {done_count} run(s)",
+                            "Loop disabled",
+                        )
+                        break
+
+                    next_state, stop_reason = self._start_next_loop_career()
+                    if next_state is None:
+                        with self._lock:
+                            self._finished = True
+                            self._status = "finished"
+                            self._error = None
+                            self._loop_phase = ""
+                            self._result = {
+                                "reason": "loop_paused",
+                                "detail": stop_reason or "Loop paused",
+                                "turn": self._telemetry_turn,
+                                "runs_completed": done_count,
+                            }
+                            self._last_action = f"FINISHED: {stop_reason or 'Loop paused'}"
+                        self._record_history(
+                            self._telemetry_turn,
+                            "Loop",
+                            stop_reason or "Loop paused",
+                            f"Completed: {done_count}",
+                        )
+                        break
+
+                    state = next_state
+                    continue
+                break
         except _StopCareerLoop:
             with self._lock:
                 self._stopped = True
@@ -3143,5 +3990,6 @@ class MacroCareerRunner:
             with self._lock:
                 self._ended_at = time.monotonic()
                 self._running = False
-                if self._status == "running":
+                self._loop_phase = ""
+                if self._status in ("running", "resting"):
                     self._status = "finished" if self._finished else "idle"

@@ -1,3 +1,4 @@
+from sweepy.version import APP_VERSION as __version__
 from sweepy.brain_client import BrainAPIError, BrainClient
 from sweepy.catalog import Catalog
 from sweepy.config import RuntimeConfig
@@ -6,8 +7,6 @@ from sweepy.qr_svg import encode_qr_matrix, render_qr_svg
 from sweepy.race_binary import decode_player_rank
 from sweepy.stripper import strip_career_state
 from sweepy.webui import SweepyAppState, SweepyWebServer
-
-__version__ = "2.0.0"
 
 __all__ = [
     "__version__",

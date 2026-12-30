@@ -691,6 +691,8 @@ class SteamTicketProvider:
         self._f2p_retry_delay = float(f2p_retry_delay)
 
         self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._auth_op_count: int = 0
         self._session: _CMSession | None = None
         self._auth_cm: _CMSession | None = None
         self._qr_state: dict[str, object] | None = None
@@ -708,6 +710,18 @@ class SteamTicketProvider:
         self._cm_offset: int = 0
         self._closed: bool = False
         self.last_guard_data: str = ""
+
+    def has_pending_auth(self) -> bool:
+        with self._state_lock:
+            return (
+                self._auth_op_count > 0
+                or self._qr_state is not None
+                or self._cred_state is not None
+            )
+
+    def has_memory_refresh_token(self) -> bool:
+        with self._state_lock:
+            return bool(self._memory_token)
 
     def has_refresh_token(self) -> bool:
         if self._memory_token:
@@ -735,7 +749,8 @@ class SteamTicketProvider:
         if not raw or len(raw) > MAX_REFRESH_TOKEN_BYTES:
             raise SteamTicketError("Refresh token byte length is invalid", stage=stage, safe_reason="invalid_token")
         with self._lock:
-            self._memory_token = cleaned
+            with self._state_lock:
+                self._memory_token = cleaned
         return steam_id
 
     def _resolve_token(self) -> tuple[str, str]:
@@ -867,122 +882,138 @@ class SteamTicketProvider:
         raise last_exc
 
     def start_qr_session(self) -> dict[str, object]:
-        with self._lock:
-            self._cred_state = None
-            self._qr_state = None
-            self._close_auth_cm()
-            req = BeginAuthSessionViaQR_Request(
-                device_friendly_name="",
-                platform_type=1,
-                device_details=CAuthentication_DeviceDetails(
-                    device_friendly_name="Python Headless Client",
+        with self._state_lock:
+            self._auth_op_count += 1
+        try:
+            with self._lock:
+                with self._state_lock:
+                    self._cred_state = None
+                    self._qr_state = None
+                self._close_auth_cm()
+                req = BeginAuthSessionViaQR_Request(
+                    device_friendly_name="",
                     platform_type=1,
-                    os_type=-700,
-                    gaming_device_type=1,
-                ),
-            )
-            resp_bytes = self._call_non_authed_retry(
-                METHOD_BEGIN_QR,
-                req.encode(),
-                stage="qr_bootstrap",
-            )
-            resp = BeginAuthSessionViaQR_Response.decode(resp_bytes)
-            challenge_url = resp.challenge_url.strip()
-            if (
-                resp.client_id <= 0
-                or not resp.request_id
-                or not challenge_url.startswith("https://s.team/q/")
-            ):
-                raise SteamTicketError(
-                    "bad QR challenge",
-                    stage="qr_bootstrap",
-                    safe_reason="invalid_challenge",
+                    device_details=CAuthentication_DeviceDetails(
+                        device_friendly_name="Python Headless Client",
+                        platform_type=1,
+                        os_type=-700,
+                        gaming_device_type=1,
+                    ),
                 )
-            interval = float(resp.interval or 5.0)
-            self._qr_state = {
-                "client_id": int(resp.client_id),
-                "request_id": bytes(resp.request_id),
-                "challenge_url": challenge_url,
-                "interval": interval,
-            }
-            return {
-                "client_id": int(resp.client_id),
-                "request_id_hex": bytes(resp.request_id).hex(),
-                "challenge_url": challenge_url,
-                "interval": interval,
-            }
+                resp_bytes = self._call_non_authed_retry(
+                    METHOD_BEGIN_QR,
+                    req.encode(),
+                    stage="qr_bootstrap",
+                )
+                resp = BeginAuthSessionViaQR_Response.decode(resp_bytes)
+                challenge_url = resp.challenge_url.strip()
+                if (
+                    resp.client_id <= 0
+                    or not resp.request_id
+                    or not challenge_url.startswith("https://s.team/q/")
+                ):
+                    raise SteamTicketError(
+                        "bad QR challenge",
+                        stage="qr_bootstrap",
+                        safe_reason="invalid_challenge",
+                    )
+                interval = float(resp.interval or 5.0)
+                with self._state_lock:
+                    self._qr_state = {
+                        "client_id": int(resp.client_id),
+                        "request_id": bytes(resp.request_id),
+                        "challenge_url": challenge_url,
+                        "interval": interval,
+                    }
+                return {
+                    "client_id": int(resp.client_id),
+                    "request_id_hex": bytes(resp.request_id).hex(),
+                    "challenge_url": challenge_url,
+                    "interval": interval,
+                }
+        finally:
+            with self._state_lock:
+                self._auth_op_count -= 1
 
     def poll_qr_session(self) -> dict[str, object]:
-        with self._lock:
-            if self._qr_state is None:
-                return {
-                    "status": "expired",
-                    "challenge_url": None,
-                    "steam_id": None,
-                    "interval": None,
-                }
-            client_id = int(self._qr_state["client_id"])
-            request_id = bytes(self._qr_state["request_id"])
-            challenge_url = str(self._qr_state["challenge_url"])
-            poll_stage = "qr_bootstrap" if challenge_url else "credentials_poll"
-
-            poll_req = PollAuthSessionStatus_Request(client_id=client_id, request_id=request_id)
-            try:
-                resp_bytes = self._call_non_authed_retry(
-                    METHOD_POLL_STATUS,
-                    poll_req.encode(),
-                    stage=poll_stage,
-                )
-            except SteamTicketError as exc:
-                if exc.result_code == ERESULT_EXPIRED:
-                    self._qr_state = None
-                    self._cred_state = None
-                    self._close_auth_cm()
+        with self._state_lock:
+            self._auth_op_count += 1
+        try:
+            with self._lock:
+                if self._qr_state is None:
                     return {
                         "status": "expired",
                         "challenge_url": None,
                         "steam_id": None,
+                        "interval": None,
                     }
-                raise
+                client_id = int(self._qr_state["client_id"])
+                request_id = bytes(self._qr_state["request_id"])
+                challenge_url = str(self._qr_state["challenge_url"])
+                poll_stage = "qr_bootstrap" if challenge_url else "credentials_poll"
 
-            status = PollAuthSessionStatus_Response.decode(resp_bytes)
-            if status.new_client_id > 0:
-                client_id = int(status.new_client_id)
-                self._qr_state["client_id"] = client_id
-                if self._cred_state is not None:
-                    self._cred_state["client_id"] = client_id
-            if status.new_challenge_url.strip():
-                new_url = status.new_challenge_url.strip()
-                if not new_url.startswith("https://s.team/q/"):
-                    raise SteamTicketError(
-                        "bad QR replacement URL",
-                        stage="qr_bootstrap",
-                        safe_reason="invalid_challenge",
+                poll_req = PollAuthSessionStatus_Request(client_id=client_id, request_id=request_id)
+                try:
+                    resp_bytes = self._call_non_authed_retry(
+                        METHOD_POLL_STATUS,
+                        poll_req.encode(),
+                        stage=poll_stage,
                     )
-                challenge_url = new_url
-                self._qr_state["challenge_url"] = challenge_url
+                except SteamTicketError as exc:
+                    if exc.result_code == ERESULT_EXPIRED:
+                        with self._state_lock:
+                            self._qr_state = None
+                            self._cred_state = None
+                        self._close_auth_cm()
+                        return {
+                            "status": "expired",
+                            "challenge_url": None,
+                            "steam_id": None,
+                        }
+                    raise
 
-            candidate = status.refresh_token.strip()
-            if candidate:
-                steam_id = self._adopt_token(candidate, stage=poll_stage)
-                if status.new_guard_data:
-                    self.last_guard_data = status.new_guard_data
-                self._qr_state = None
-                self._cred_state = None
-                self._close_auth_cm()
+                status = PollAuthSessionStatus_Response.decode(resp_bytes)
+                if status.new_client_id > 0:
+                    client_id = int(status.new_client_id)
+                    self._qr_state["client_id"] = client_id
+                    if self._cred_state is not None:
+                        self._cred_state["client_id"] = client_id
+                if status.new_challenge_url.strip():
+                    new_url = status.new_challenge_url.strip()
+                    if not new_url.startswith("https://s.team/q/"):
+                        raise SteamTicketError(
+                            "bad QR replacement URL",
+                            stage="qr_bootstrap",
+                            safe_reason="invalid_challenge",
+                        )
+                    challenge_url = new_url
+                    self._qr_state["challenge_url"] = challenge_url
+
+                candidate = status.refresh_token.strip()
+                if candidate:
+                    steam_id = self._adopt_token(candidate, stage=poll_stage)
+                    if status.new_guard_data:
+                        self.last_guard_data = status.new_guard_data
+                    with self._state_lock:
+                        self._qr_state = None
+                        self._cred_state = None
+                    self._close_auth_cm()
+                    return {
+                        "status": "approved",
+                        "challenge_url": None,
+                        "steam_id": steam_id,
+                        "interval": None,
+                    }
                 return {
-                    "status": "approved",
-                    "challenge_url": None,
-                    "steam_id": steam_id,
-                    "interval": None,
+                    "status": "pending",
+                    "challenge_url": challenge_url or None,
+                    "steam_id": None,
+                    "interval": float(self._qr_state["interval"]),
+                    "had_remote_interaction": bool(status.had_remote_interaction),
                 }
-            return {
-                "status": "pending",
-                "challenge_url": challenge_url or None,
-                "steam_id": None,
-                "interval": float(self._qr_state["interval"]),
-                "had_remote_interaction": bool(status.had_remote_interaction),
-            }
+        finally:
+            with self._state_lock:
+                self._auth_op_count -= 1
 
     def _begin_credentials_session(
         self,
@@ -1002,8 +1033,9 @@ class SteamTicketProvider:
                 safe_reason="credentials_unavailable",
             )
 
-        self._qr_state = None
-        self._cred_state = None
+        with self._state_lock:
+            self._qr_state = None
+            self._cred_state = None
         self._close_auth_cm()
 
         rsa_bytes = self._call_non_authed_retry(
@@ -1070,45 +1102,52 @@ class SteamTicketProvider:
 
     def start_credentials_session(self, username: str, password: str) -> dict[str, object]:
         stage = "credentials_login"
-        with self._lock:
-            sess, steam_id = self._begin_credentials_session(
-                username,
-                password,
-                stage=stage,
-            )
-            interval = float(sess.interval or 3.0)
-            self._qr_state = {
-                "client_id": int(sess.client_id),
-                "request_id": bytes(sess.request_id),
-                "challenge_url": "",
-                "interval": interval,
-            }
-            self._cred_state = {
-                "client_id": int(sess.client_id),
-                "request_id": bytes(sess.request_id),
-                "steam_id": steam_id,
-                "code_type": AUTH_GUARD_DEVICE_CODE,
-                "guard_type": None,
-                "allowed_confirmations": list(sess.allowed_confirmations),
-                "interval": interval,
-            }
-            types = [c.confirmation_type for c in sess.allowed_confirmations]
-            if AUTH_GUARD_NONE in types:
-                polled = self.poll_qr_session()
-                if polled.get("status") == "approved":
-                    return polled
-            guard_types = list(dict.fromkeys(_GUARD_SLUGS[t] for t in types if t in _GUARD_SLUGS))
-            hint = next(
-                (c.associated_message for c in sess.allowed_confirmations if c.associated_message.strip()),
-                "",
-            )
-            return {
-                "status": "guard_required",
-                "guard_types": guard_types,
-                "hint": hint,
-                "interval": interval,
-                "steam_id": steam_id,
-            }
+        with self._state_lock:
+            self._auth_op_count += 1
+        try:
+            with self._lock:
+                sess, steam_id = self._begin_credentials_session(
+                    username,
+                    password,
+                    stage=stage,
+                )
+                interval = float(sess.interval or 3.0)
+                with self._state_lock:
+                    self._qr_state = {
+                        "client_id": int(sess.client_id),
+                        "request_id": bytes(sess.request_id),
+                        "challenge_url": "",
+                        "interval": interval,
+                    }
+                    self._cred_state = {
+                        "client_id": int(sess.client_id),
+                        "request_id": bytes(sess.request_id),
+                        "steam_id": steam_id,
+                        "code_type": AUTH_GUARD_DEVICE_CODE,
+                        "guard_type": None,
+                        "allowed_confirmations": list(sess.allowed_confirmations),
+                        "interval": interval,
+                    }
+                types = [c.confirmation_type for c in sess.allowed_confirmations]
+                if AUTH_GUARD_NONE in types:
+                    polled = self.poll_qr_session()
+                    if polled.get("status") == "approved":
+                        return polled
+                guard_types = list(dict.fromkeys(_GUARD_SLUGS[t] for t in types if t in _GUARD_SLUGS))
+                hint = next(
+                    (c.associated_message for c in sess.allowed_confirmations if c.associated_message.strip()),
+                    "",
+                )
+                return {
+                    "status": "guard_required",
+                    "guard_types": guard_types,
+                    "hint": hint,
+                    "interval": interval,
+                    "steam_id": steam_id,
+                }
+        finally:
+            with self._state_lock:
+                self._auth_op_count -= 1
 
     def submit_steam_guard_code(
         self,
@@ -1123,37 +1162,43 @@ class SteamTicketProvider:
                 stage=stage,
                 safe_reason="confirmation_required",
             )
-        with self._lock:
-            if self._cred_state is None or self._qr_state is None:
-                raise SteamTicketError(
-                    "Steam login session expired. Sign in again",
-                    stage=stage,
-                    result_code=ERESULT_EXPIRED,
+        with self._state_lock:
+            self._auth_op_count += 1
+        try:
+            with self._lock:
+                if self._cred_state is None or self._qr_state is None:
+                    raise SteamTicketError(
+                        "Steam login session expired. Sign in again",
+                        stage=stage,
+                        result_code=ERESULT_EXPIRED,
+                    )
+                client_id = int(self._qr_state["client_id"])
+                steam_id = str(self._cred_state["steam_id"])
+                confs = self._cred_state.get("allowed_confirmations") or []
+                conf_types = {getattr(c, "confirmation_type", 0) for c in confs}
+                if code_type_override is not None:
+                    target_type = int(code_type_override)
+                elif AUTH_GUARD_DEVICE_CODE in conf_types:
+                    target_type = AUTH_GUARD_DEVICE_CODE
+                elif AUTH_GUARD_EMAIL_CODE in conf_types:
+                    target_type = AUTH_GUARD_EMAIL_CODE
+                else:
+                    target_type = int(self._cred_state.get("code_type") or AUTH_GUARD_DEVICE_CODE)
+                guard_req = UpdateAuthSessionWithSteamGuardCode_Request(
+                    client_id=client_id,
+                    steamid=int(steam_id),
+                    code=cleaned_code,
+                    code_type=target_type,
                 )
-            client_id = int(self._qr_state["client_id"])
-            steam_id = str(self._cred_state["steam_id"])
-            confs = self._cred_state.get("allowed_confirmations") or []
-            conf_types = {getattr(c, "confirmation_type", 0) for c in confs}
-            if code_type_override is not None:
-                target_type = int(code_type_override)
-            elif AUTH_GUARD_DEVICE_CODE in conf_types:
-                target_type = AUTH_GUARD_DEVICE_CODE
-            elif AUTH_GUARD_EMAIL_CODE in conf_types:
-                target_type = AUTH_GUARD_EMAIL_CODE
-            else:
-                target_type = int(self._cred_state.get("code_type") or AUTH_GUARD_DEVICE_CODE)
-            guard_req = UpdateAuthSessionWithSteamGuardCode_Request(
-                client_id=client_id,
-                steamid=int(steam_id),
-                code=cleaned_code,
-                code_type=target_type,
-            )
-            self._call_non_authed_retry(
-                METHOD_UPDATE_GUARD,
-                guard_req.encode(),
-                stage=stage,
-            )
-            return self.poll_qr_session()
+                self._call_non_authed_retry(
+                    METHOD_UPDATE_GUARD,
+                    guard_req.encode(),
+                    stage=stage,
+                )
+                return self.poll_qr_session()
+        finally:
+            with self._state_lock:
+                self._auth_op_count -= 1
 
     def login_with_credentials(
         self,
@@ -1164,59 +1209,66 @@ class SteamTicketProvider:
     ) -> dict[str, object]:
         stage = "credential_bootstrap"
         code_str = str(guard_code or "").strip()
-        with self._lock:
-            sess, steam_id = self._begin_credentials_session(
-                username,
-                password,
-                machine_token=machine_token,
-                stage=stage,
-            )
-
-            conf_types = {c.confirmation_type for c in sess.allowed_confirmations}
-            code_type: int | None = None
-            guard_type: str | None = None
-            if AUTH_GUARD_DEVICE_CODE in conf_types:
-                code_type = AUTH_GUARD_DEVICE_CODE
-                guard_type = "device"
-            elif AUTH_GUARD_EMAIL_CODE in conf_types:
-                code_type = AUTH_GUARD_EMAIL_CODE
-                guard_type = "email"
-
-            if code_type is not None and not code_str:
-                self._cred_state = {
-                    "client_id": int(sess.client_id),
-                    "request_id": bytes(sess.request_id),
-                    "steam_id": steam_id,
-                    "code_type": code_type,
-                    "guard_type": guard_type,
-                    "interval": float(sess.interval or 2.0),
-                }
-                return {
-                    "status": "needs_guard",
-                    "guard_type": guard_type,
-                    "steam_id": steam_id,
-                }
-
-            if code_type is not None and code_str:
-                guard_req = UpdateAuthSessionWithSteamGuardCode_Request(
-                    client_id=int(sess.client_id),
-                    steamid=int(steam_id),
-                    code=code_str,
-                    code_type=code_type,
-                )
-                self._call_non_authed_retry(
-                    METHOD_UPDATE_GUARD,
-                    guard_req.encode(),
+        with self._state_lock:
+            self._auth_op_count += 1
+        try:
+            with self._lock:
+                sess, steam_id = self._begin_credentials_session(
+                    username,
+                    password,
+                    machine_token=machine_token,
                     stage=stage,
                 )
 
-            return self._poll_credentials_until_token(
-                client_id=int(sess.client_id),
-                request_id=bytes(sess.request_id),
-                expected_steam_id=steam_id,
-                interval=float(sess.interval or 1.0),
-                stage=stage,
-            )
+                conf_types = {c.confirmation_type for c in sess.allowed_confirmations}
+                code_type: int | None = None
+                guard_type: str | None = None
+                if AUTH_GUARD_DEVICE_CODE in conf_types:
+                    code_type = AUTH_GUARD_DEVICE_CODE
+                    guard_type = "device"
+                elif AUTH_GUARD_EMAIL_CODE in conf_types:
+                    code_type = AUTH_GUARD_EMAIL_CODE
+                    guard_type = "email"
+
+                if code_type is not None and not code_str:
+                    with self._state_lock:
+                        self._cred_state = {
+                            "client_id": int(sess.client_id),
+                            "request_id": bytes(sess.request_id),
+                            "steam_id": steam_id,
+                            "code_type": code_type,
+                            "guard_type": guard_type,
+                            "interval": float(sess.interval or 2.0),
+                        }
+                    return {
+                        "status": "needs_guard",
+                        "guard_type": guard_type,
+                        "steam_id": steam_id,
+                    }
+
+                if code_type is not None and code_str:
+                    guard_req = UpdateAuthSessionWithSteamGuardCode_Request(
+                        client_id=int(sess.client_id),
+                        steamid=int(steam_id),
+                        code=code_str,
+                        code_type=code_type,
+                    )
+                    self._call_non_authed_retry(
+                        METHOD_UPDATE_GUARD,
+                        guard_req.encode(),
+                        stage=stage,
+                    )
+
+                return self._poll_credentials_until_token(
+                    client_id=int(sess.client_id),
+                    request_id=bytes(sess.request_id),
+                    expected_steam_id=steam_id,
+                    interval=float(sess.interval or 1.0),
+                    stage=stage,
+                )
+        finally:
+            with self._state_lock:
+                self._auth_op_count -= 1
 
     def submit_guard_code(self, code: str) -> dict[str, object]:
         stage = "credential_bootstrap"
@@ -1227,39 +1279,46 @@ class SteamTicketProvider:
                 stage=stage,
                 safe_reason="confirmation_required",
             )
-        with self._lock:
-            if self._cred_state is None:
-                raise SteamTicketError(
-                    "no pending credential session",
+        with self._state_lock:
+            self._auth_op_count += 1
+        try:
+            with self._lock:
+                if self._cred_state is None:
+                    raise SteamTicketError(
+                        "no pending credential session",
+                        stage=stage,
+                    )
+                client_id = int(self._cred_state["client_id"])
+                request_id = bytes(self._cred_state["request_id"])
+                steam_id = str(self._cred_state["steam_id"])
+                code_type = int(self._cred_state["code_type"])
+                interval = float(self._cred_state["interval"])
+
+                cm = self._ensure_auth_cm(stage=stage)
+                guard_req = UpdateAuthSessionWithSteamGuardCode_Request(
+                    client_id=client_id,
+                    steamid=int(steam_id),
+                    code=cleaned_code,
+                    code_type=code_type,
+                )
+                cm.call_service_non_authed(
+                    METHOD_UPDATE_GUARD,
+                    guard_req.encode(),
                     stage=stage,
                 )
-            client_id = int(self._cred_state["client_id"])
-            request_id = bytes(self._cred_state["request_id"])
-            steam_id = str(self._cred_state["steam_id"])
-            code_type = int(self._cred_state["code_type"])
-            interval = float(self._cred_state["interval"])
-
-            cm = self._ensure_auth_cm(stage=stage)
-            guard_req = UpdateAuthSessionWithSteamGuardCode_Request(
-                client_id=client_id,
-                steamid=int(steam_id),
-                code=cleaned_code,
-                code_type=code_type,
-            )
-            cm.call_service_non_authed(
-                METHOD_UPDATE_GUARD,
-                guard_req.encode(),
-                stage=stage,
-            )
-            result = self._poll_credentials_until_token(
-                client_id=client_id,
-                request_id=request_id,
-                expected_steam_id=steam_id,
-                interval=interval,
-                stage=stage,
-            )
-            self._cred_state = None
-            return result
+                result = self._poll_credentials_until_token(
+                    client_id=client_id,
+                    request_id=request_id,
+                    expected_steam_id=steam_id,
+                    interval=interval,
+                    stage=stage,
+                )
+                with self._state_lock:
+                    self._cred_state = None
+                return result
+        finally:
+            with self._state_lock:
+                self._auth_op_count -= 1
 
     def _poll_credentials_until_token(
         self,
@@ -1630,8 +1689,9 @@ class SteamTicketProvider:
     def close(self) -> None:
         with self._lock:
             self._close_auth_cm()
-            self._qr_state = None
-            self._cred_state = None
+            with self._state_lock:
+                self._qr_state = None
+                self._cred_state = None
             cm = self._session
             self._session = None
             self._current_ticket = ""

@@ -4,10 +4,36 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping, Sequence
 
 HINT_DISCOUNT = (0, 10, 20, 30, 35, 40)
 BRANCH_TOKEN = re.compile(r"(distance_type|running_style)==([1-4])")
+PRED_TOKEN = re.compile(r"([a-zA-Z0-9_]+)(==|!=|>=|<=|>|<)(-?\d+)")
+
+FILTER_ROW_WIDTHS: tuple[int, ...] = (14, 4, 2, 4, 2, 4, 4, 4, 2)
+FILTER_FULL_MASKS: tuple[int, ...] = tuple((1 << w) - 1 for w in FILTER_ROW_WIDTHS)
+
+_TRACK_IDS: tuple[int, ...] = (
+    10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008, 10009, 10010,
+    10101, 10103, 10104, 10105,
+)
+_FILTER_ROW_SPECS: tuple[tuple[str, int, dict[int, int]], ...] = (
+    ("track_id", 0, {i: tid for i, tid in enumerate(_TRACK_IDS)}),
+    ("distance_type", 1, {0: 1, 1: 2, 2: 3, 3: 4}),
+    ("is_basis_distance", 2, {0: 1, 1: 0}),
+    ("running_style", 3, {0: 1, 1: 2, 2: 3, 3: 4}),
+    ("ground_type", 4, {0: 1, 1: 2}),
+    ("weather", 6, {0: 1, 1: 2, 2: 3, 3: 4}),
+    ("ground_condition", 7, {0: 1, 1: 2, 2: 3, 3: 4}),
+    ("rotation", 8, {0: 1, 1: 2}),
+)
+_SEASON_BIT_VALS: dict[int, tuple[int, ...]] = {
+    0: (1, 5),
+    1: (2,),
+    2: (3,),
+    3: (4,),
+}
+
 APTITUDE_DEFAULTS = (
     ("proper_ground_turf", 7),
     ("proper_ground_dirt", 1),
@@ -22,6 +48,8 @@ APTITUDE_DEFAULTS = (
 )
 CATALOG_ENV = "SWEEPY_SKILL_CATALOG"
 CATALOG_PATH = Path(__file__).resolve().parent / "data" / "skill_catalog.json"
+EVO_ENV = "SWEEPY_SKILL_EVO"
+EVO_PATH = Path(__file__).resolve().parent / "data" / "skill_evo.json"
 
 
 def _apt_nd(rank: int) -> tuple[int, int]:
@@ -33,6 +61,113 @@ def _apt_nd(rank: int) -> tuple[int, int]:
     if value <= 6:
         return 9, 10
     return 11, 10
+
+
+def _op_match(val: int, op: str, rhs: int) -> bool:
+    if op == "==":
+        return val == rhs
+    if op == "!=":
+        return val != rhs
+    if op == ">=":
+        return val >= rhs
+    if op == "<=":
+        return val <= rhs
+    if op == ">":
+        return val > rhs
+    if op == "<":
+        return val < rhs
+    return False
+
+
+def _clause_req_masks(clause: str) -> tuple[bool, tuple[int, ...]]:
+    preds = PRED_TOKEN.findall(clause)
+    by_key: dict[str, list[tuple[str, int]]] = {}
+    for key, op, rhs_s in preds:
+        by_key.setdefault(key, []).append((op, int(rhs_s)))
+
+    req = [0] * 9
+    for key, r_idx, bit_to_val in _FILTER_ROW_SPECS:
+        if key not in by_key:
+            continue
+        mask = 0
+        for bit, actual_val in bit_to_val.items():
+            if all(_op_match(actual_val, op, rhs) for op, rhs in by_key[key]):
+                mask |= 1 << bit
+        if mask == 0:
+            return False, (0,) * 9
+        req[r_idx] = mask
+
+    if "season" in by_key:
+        mask = 0
+        for bit, vals in _SEASON_BIT_VALS.items():
+            if any(all(_op_match(val, op, rhs) for op, rhs in by_key["season"]) for val in vals):
+                mask |= 1 << bit
+        if mask == 0:
+            return False, (0,) * 9
+        req[5] = mask
+
+    return True, tuple(req)
+
+
+def _compile_filter_clauses(condition_1: Any, condition_2: Any) -> tuple[tuple[int, ...], ...]:
+    clauses: list[tuple[int, ...]] = []
+    seen: set[tuple[int, ...]] = set()
+    any_cond = False
+    for raw_cond in (condition_1 or "", condition_2 or ""):
+        text = str(raw_cond or "").strip()
+        if not text:
+            continue
+        any_cond = True
+        for chunk in text.split("@"):
+            ok, req = _clause_req_masks(chunk)
+            if ok and req not in seen:
+                seen.add(req)
+                clauses.append(req)
+    if not any_cond:
+        return ((0,) * 9,)
+    return tuple(clauses)
+
+
+def normalize_filter_masks(raw_masks: Sequence[int] | None) -> tuple[int, ...]:
+    if not isinstance(raw_masks, Sequence) or isinstance(raw_masks, (str, bytes)):
+        return FILTER_FULL_MASKS
+    out = list(FILTER_FULL_MASKS)
+    for r_idx, width in enumerate(FILTER_ROW_WIDTHS):
+        if r_idx >= len(raw_masks):
+            break
+        val = raw_masks[r_idx]
+        if isinstance(val, bool) or val is None:
+            continue
+        try:
+            iv = int(val)
+        except (TypeError, ValueError):
+            continue
+        full = (1 << width) - 1
+        masked = iv & full
+        out[r_idx] = masked if masked > 0 else full
+    return tuple(out)
+
+
+def is_full_filter_masks(masks: Sequence[int] | None) -> bool:
+    return normalize_filter_masks(masks) == FILTER_FULL_MASKS
+
+
+def _entry_matches_filter_masks(entry: Mapping[str, Any], masks: tuple[int, ...]) -> bool:
+    if masks == FILTER_FULL_MASKS:
+        return True
+    clauses = entry.get("filter_clauses")
+    if not clauses:
+        return False
+    for req in clauses:
+        ok = True
+        for r_idx in range(9):
+            need = req[r_idx]
+            if need != 0 and (need & masks[r_idx]) == 0:
+                ok = False
+                break
+        if ok:
+            return True
+    return False
 
 
 def _branches(condition_1: Any, condition_2: Any) -> tuple[tuple[int, int], ...]:
@@ -121,6 +256,8 @@ class SkillShop:
             skill_id = int(row[0])
             group_id = int(row[2])
             group_rate = int(row[3])
+            cond1 = row[6] if len(row) > 6 else ""
+            cond2 = row[7] if len(row) > 7 else ""
             entry = {
                 "skill_id": skill_id,
                 "rarity": int(row[1]),
@@ -128,7 +265,8 @@ class SkillShop:
                 "group_rate": group_rate,
                 "grade_value": int(row[4]),
                 "base_cost": int(row[5]),
-                "branches": _branches(row[6], row[7]),
+                "branches": _branches(cond1, cond2),
+                "filter_clauses": _compile_filter_clauses(cond1, cond2),
             }
             self.skills[skill_id] = entry
             if entry["grade_value"] > 0 and group_rate >= 1:
@@ -165,10 +303,16 @@ class SkillShop:
                 unlocked.add(skill_id)
         return unlocked
 
-    def optimal(self, chara: Mapping[str, Any]) -> list[int]:
+    def _shop_context(self, chara: Mapping[str, Any]) -> tuple[
+        int,
+        list[int],
+        dict[int, dict[str, Any]],
+        dict[tuple[int, int], int],
+        dict[int, int],
+        bool,
+        set[int],
+    ]:
         budget = int(chara.get("skill_point") or 0)
-        if budget <= 0:
-            return []
         apts = _aptitudes(chara)
         owned_by_group: dict[int, dict[str, Any]] = {}
         for item in chara.get("skill_array") or []:
@@ -183,46 +327,15 @@ class SkillShop:
         effects = {int(value) for value in (chara.get("chara_effect_id_array") or [])}
         fast_learner = (7 in effects) or bool(chara.get("fast_learner", False))
         innate = self._unlocked_card_skills(chara)
+        return budget, apts, owned_by_group, hint_group, hint_skill, fast_learner, innate
 
-        def hint_level(entry: Mapping[str, Any]) -> int:
-            own = hint_skill.get(int(entry["skill_id"]), 0)
-            grouped = hint_group.get((int(entry["group_id"]), int(entry["rarity"])), 0)
-            return min(5, max(0, max(own, grouped)))
-
-        def tier_cost(entry: Mapping[str, Any]) -> int:
-            discount = min(100, HINT_DISCOUNT[hint_level(entry)] + (10 if fast_learner else 0))
-            return max(10, (int(entry["base_cost"]) * (100 - discount)) // 100)
-
-        options: list[list[tuple[int, int, tuple[int, ...]]]] = []
-        for entries in self.groups.values():
-            owned = owned_by_group.get(entries[0]["group_id"])
-            owned_rate = owned["group_rate"] if owned else 0
-            any_hint = any(hint_level(item) > 0 for item in entries)
-            any_innate = any(item["skill_id"] in innate for item in entries)
-            if not any_hint and not any_innate:
-                continue
-            old_score = _score(owned, apts) if owned else 0
-            group_options: list[tuple[int, int, tuple[int, ...]]] = []
-            cumulative = 0
-            chain: list[int] = []
-            for entry in entries:
-                if entry["group_rate"] <= owned_rate:
-                    continue
-                cumulative += tier_cost(entry)
-                chain.append(int(entry["skill_id"]))
-                if entry["rarity"] == 1:
-                    legal = any_hint or any_innate
-                else:
-                    legal = hint_level(entry) > 0 or entry["skill_id"] in innate
-                if not legal:
-                    continue
-                net = _score(entry, apts) - old_score
-                if net > 0 and cumulative <= budget:
-                    group_options.append((cumulative, net, tuple(chain)))
-            if group_options:
-                options.append(group_options)
-        if not options:
-            return []
+    @staticmethod
+    def _solve_mckp(
+        budget: int,
+        options: list[list[tuple[int, int, tuple[int, ...]]]],
+    ) -> tuple[list[int], int]:
+        if budget <= 0 or not options:
+            return [], 0
         best = [-1] * (budget + 1)
         best[0] = 0
         parents: list[dict[int, tuple[int, tuple[int, ...]]]] = []
@@ -247,7 +360,7 @@ class SkillShop:
                 best_value = best[spent]
                 best_spent = spent
         if best_value <= 0:
-            return []
+            return [], 0
         chosen: list[int] = []
         current = best_spent
         for index in range(len(options) - 1, -1, -1):
@@ -258,13 +371,265 @@ class SkillShop:
             chosen.extend(reversed(sids))
             current = previous
         chosen.reverse()
+        return chosen, best_spent
+
+    def matches_filter(self, skill_id: int, filter_masks: Sequence[int] | None) -> bool:
+        masks = normalize_filter_masks(filter_masks)
+        entry = self.skills.get(int(skill_id))
+        if entry is None:
+            return False
+        return _entry_matches_filter_masks(entry, masks)
+
+    def optimal(
+        self,
+        chara: Mapping[str, Any],
+        *,
+        filter_masks: Sequence[int] | None = None,
+        rejected_skills: Collection[int] | None = None,
+    ) -> list[int]:
+        budget, apts, owned_by_group, hint_group, hint_skill, fast_learner, innate = self._shop_context(chara)
+        if budget <= 0:
+            return []
+        masks = normalize_filter_masks(filter_masks)
+        rejected = {int(s) for s in (rejected_skills or ()) if not isinstance(s, bool)}
+
+        def hint_level(entry: Mapping[str, Any]) -> int:
+            own = hint_skill.get(int(entry["skill_id"]), 0)
+            grouped = hint_group.get((int(entry["group_id"]), int(entry["rarity"])), 0)
+            return min(5, max(0, max(own, grouped)))
+
+        def tier_cost(entry: Mapping[str, Any]) -> int:
+            discount = min(100, HINT_DISCOUNT[hint_level(entry)] + (10 if fast_learner else 0))
+            return max(10, (int(entry["base_cost"]) * (100 - discount)) // 100)
+
+        options: list[list[tuple[int, int, tuple[int, ...]]]] = []
+        for entries in self.groups.values():
+            owned = owned_by_group.get(entries[0]["group_id"])
+            owned_rate = owned["group_rate"] if owned else 0
+            any_hint = any(hint_level(item) > 0 for item in entries)
+            any_innate = any(item["skill_id"] in innate for item in entries)
+            if not any_hint and not any_innate:
+                continue
+            old_score = _score(owned, apts) if owned else 0
+            group_options: list[tuple[int, int, tuple[int, ...]]] = []
+            cumulative = 0
+            chain: list[int] = []
+            blocked_chain = False
+            for entry in entries:
+                if entry["group_rate"] <= owned_rate:
+                    continue
+                sid = int(entry["skill_id"])
+                if sid in rejected:
+                    blocked_chain = True
+                if blocked_chain:
+                    break
+                cumulative += tier_cost(entry)
+                chain.append(sid)
+                if entry["rarity"] == 1:
+                    legal = any_hint or any_innate
+                else:
+                    legal = hint_level(entry) > 0 or sid in innate
+                if not legal:
+                    continue
+                if not _entry_matches_filter_masks(entry, masks):
+                    continue
+                net = _score(entry, apts) - old_score
+                if net > 0 and cumulative <= budget:
+                    group_options.append((cumulative, net, tuple(chain)))
+            if group_options:
+                options.append(group_options)
+        chosen, _ = self._solve_mckp(budget, options)
         return chosen
+
+    def buy_whitelist_first(
+        self,
+        chara: Mapping[str, Any],
+        skill_whitelist: Sequence[int],
+        *,
+        skill_priorities: Mapping[Any, Any] | None = None,
+        rejected_skills: Collection[int] | None = None,
+    ) -> tuple[list[int], int]:
+        budget, _apts, owned_by_group, hint_group, hint_skill, fast_learner, innate = self._shop_context(chara)
+        if budget <= 0 or not skill_whitelist:
+            return [], 0
+        ordered_raw: list[int] = []
+        seen_raw: set[int] = set()
+        for raw_sid in skill_whitelist:
+            if isinstance(raw_sid, bool):
+                continue
+            try:
+                sid_i = int(raw_sid)
+            except (TypeError, ValueError):
+                continue
+            if sid_i > 0 and sid_i not in seen_raw:
+                seen_raw.add(sid_i)
+                ordered_raw.append(sid_i)
+        if not ordered_raw:
+            return [], 0
+        prio_map: dict[int, int] = {}
+        if isinstance(skill_priorities, Mapping):
+            for raw_k, raw_v in skill_priorities.items():
+                if isinstance(raw_k, bool) or isinstance(raw_v, bool) or raw_v is None:
+                    continue
+                try:
+                    k_int = int(raw_k)
+                    v_int = int(raw_v)
+                except (TypeError, ValueError):
+                    continue
+                if v_int in (1, 2, 3):
+                    prio_map[k_int] = v_int
+        ranked = sorted(
+            enumerate(ordered_raw),
+            key=lambda pair: (prio_map.get(pair[1], 2), pair[0]),
+        )
+        rejected = {int(s) for s in (rejected_skills or ()) if not isinstance(s, bool)}
+
+        def hint_level(entry: Mapping[str, Any]) -> int:
+            own = hint_skill.get(int(entry["skill_id"]), 0)
+            grouped = hint_group.get((int(entry["group_id"]), int(entry["rarity"])), 0)
+            return min(5, max(0, max(own, grouped)))
+
+        def tier_cost(entry: Mapping[str, Any]) -> int:
+            discount = min(100, HINT_DISCOUNT[hint_level(entry)] + (10 if fast_learner else 0))
+            return max(10, (int(entry["base_cost"]) * (100 - discount)) // 100)
+
+        rem_budget = budget
+        total_spent = 0
+        chosen: list[int] = []
+        chosen_set: set[int] = set()
+        for _idx, sid in ranked:
+            target = self.skills.get(sid)
+            if target is None:
+                continue
+            gid = int(target["group_id"])
+            entries = self.groups.get(gid)
+            if not entries:
+                continue
+            owned = owned_by_group.get(gid)
+            owned_rate = int(owned["group_rate"]) if owned else 0
+            target_rate = int(target["group_rate"])
+            if target_rate <= owned_rate:
+                continue
+            any_hint = any(hint_level(item) > 0 for item in entries)
+            any_innate = any(int(item["skill_id"]) in innate for item in entries)
+            if not any_hint and not any_innate:
+                continue
+            if int(target["rarity"]) == 1:
+                legal = any_hint or any_innate
+            else:
+                legal = hint_level(target) > 0 or sid in innate
+            if not legal:
+                continue
+            chain: list[int] = []
+            chain_cost = 0
+            blocked = False
+            for entry in entries:
+                e_rate = int(entry["group_rate"])
+                if e_rate <= owned_rate:
+                    continue
+                if e_rate > target_rate:
+                    break
+                e_sid = int(entry["skill_id"])
+                if e_sid in rejected:
+                    blocked = True
+                    break
+                chain_cost += tier_cost(entry)
+                chain.append(e_sid)
+            if blocked or not chain or chain[-1] != sid or chain_cost > rem_budget:
+                continue
+            for c_sid in chain:
+                if c_sid not in chosen_set:
+                    chosen_set.add(c_sid)
+                    chosen.append(c_sid)
+            rem_budget -= chain_cost
+            total_spent += chain_cost
+            owned_by_group[gid] = target
+            if rem_budget <= 0:
+                break
+        return chosen, total_spent
+
+    def plan_terminal_skills(
+        self,
+        chara: Mapping[str, Any],
+        *,
+        purchase_mode: str = "auto",
+        filter_masks: Sequence[int] | None = None,
+        skill_whitelist: Sequence[int] | None = None,
+        skill_priorities: Mapping[Any, Any] | None = None,
+        skill_blacklist: Collection[int] | None = None,
+        fallback_scoremax: bool = True,
+        rejected_skills: Collection[int] | None = None,
+    ) -> list[int]:
+        mode = str(purchase_mode or "auto").strip().lower()
+        if mode == "manual":
+            return []
+        base_rejected = {int(s) for s in (rejected_skills or ()) if not isinstance(s, bool)}
+        auto_rejected = set(base_rejected)
+        for s in skill_blacklist or ():
+            if not isinstance(s, bool):
+                try:
+                    si = int(s)
+                except (TypeError, ValueError):
+                    continue
+                if si > 0:
+                    auto_rejected.add(si)
+        if mode == "auto":
+            if not fallback_scoremax:
+                return []
+            return self.optimal(
+                chara,
+                filter_masks=filter_masks,
+                rejected_skills=auto_rejected,
+            )
+        if mode == "whitelist":
+            wl_chosen, spent = self.buy_whitelist_first(
+                chara,
+                skill_whitelist or (),
+                skill_priorities=skill_priorities,
+                rejected_skills=base_rejected,
+            )
+            if not fallback_scoremax:
+                return wl_chosen
+            rem_budget = max(0, int(chara.get("skill_point") or 0) - spent)
+            if rem_budget <= 0:
+                return wl_chosen
+            if not wl_chosen:
+                return self.optimal(
+                    chara,
+                    filter_masks=filter_masks,
+                    rejected_skills=auto_rejected,
+                )
+            rem_chara = dict(chara)
+            rem_chara["skill_point"] = rem_budget
+            existing = list(chara.get("skill_array") or [])
+            existing.extend({"skill_id": sid, "level": 1} for sid in wl_chosen)
+            rem_chara["skill_array"] = existing
+            extra = self.optimal(
+                rem_chara,
+                filter_masks=filter_masks,
+                rejected_skills=auto_rejected,
+            )
+            seen = set(wl_chosen)
+            combined = list(wl_chosen)
+            for sid in extra:
+                if sid not in seen:
+                    seen.add(sid)
+                    combined.append(sid)
+            return combined
+        return []
+
+    def skill_meta_map(self) -> dict[str, list[int]]:
+        return {
+            str(sid): [int(entry["base_cost"]), int(entry["grade_value"])]
+            for sid, entry in self.skills.items()
+        }
 
     def skill_name(self, skill_id: int) -> str:
         return self.names.get(int(skill_id), str(skill_id))
 
 
 _shop_cache: dict[str, SkillShop | None] = {}
+_evo_cache: dict[str, dict[str, Any] | None] = {}
 
 
 def catalog_path() -> Path:
@@ -272,6 +637,13 @@ def catalog_path() -> Path:
     if override:
         return Path(os.path.expanduser(override))
     return CATALOG_PATH
+
+
+def evo_path() -> Path:
+    override = (os.environ.get(EVO_ENV) or "").strip()
+    if override:
+        return Path(os.path.expanduser(override))
+    return EVO_PATH
 
 
 def terminal_skill_shop() -> SkillShop | None:
@@ -290,6 +662,100 @@ def terminal_skill_shop() -> SkillShop | None:
     return shop
 
 
+def _load_evo_table() -> dict[str, Any] | None:
+    path = evo_path()
+    key = str(path)
+    if key in _evo_cache:
+        return _evo_cache[key]
+    table: dict[str, Any] | None = None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(payload, Mapping):
+            table = dict(payload)
+    except (OSError, ValueError, TypeError):
+        table = None
+    _evo_cache[key] = table
+    return table
+
+
+def resolve_terminal_evolutions(chara: Mapping[str, Any] | None) -> list[int]:
+    if not isinstance(chara, Mapping):
+        return []
+    upgrade_arr = chara.get("skill_upgrade_info_array") or []
+    if not isinstance(upgrade_arr, Sequence) or isinstance(upgrade_arr, (str, bytes)) or not upgrade_arr:
+        return []
+    table = _load_evo_table()
+    if not isinstance(table, Mapping):
+        return []
+    desc_map = table.get("desc") or {}
+    cond_to_desc = table.get("cond_to_desc") or {}
+    groups_map = table.get("groups") or {}
+    base_map = table.get("base_skill") or {}
+
+    owned_skills = {
+        int(s["skill_id"])
+        for s in (chara.get("skill_array") or ())
+        if isinstance(s, Mapping) and s.get("skill_id") is not None
+    }
+    card_id = int(chara.get("card_id") or 0)
+    talent_level = int(chara.get("talent_level") or 0)
+
+    prog: dict[int, tuple[int, int]] = {}
+    by_desc: dict[int, list[tuple[int, int]]] = {}
+    seen_dids: list[int] = []
+    for entry in upgrade_arr:
+        if not isinstance(entry, Mapping) or entry.get("condition_id") is None:
+            continue
+        cid_u = int(entry["condition_id"])
+        pair = (int(entry.get("current_count") or 0), int(entry.get("total_count") or 1))
+        prog[cid_u] = pair
+        did_raw = cond_to_desc.get(str(cid_u))
+        if did_raw is not None:
+            did = int(did_raw)
+            if did not in by_desc:
+                seen_dids.append(did)
+            by_desc.setdefault(did, []).append(pair)
+
+    evo_cands: list[int] = []
+    for did in seen_dids:
+        raw_desc = desc_map.get(str(did))
+        if not isinstance(raw_desc, (list, tuple)) or len(raw_desc) < 3:
+            continue
+        desc_rank = int(raw_desc[1])
+        evo_sid = int(raw_desc[2])
+        if talent_level > 0 and talent_level < desc_rank:
+            continue
+        if evo_sid in owned_skills or evo_sid in evo_cands:
+            continue
+        base_sid = base_map.get(f"{card_id}:{desc_rank}")
+        if base_sid is not None and int(base_sid) not in owned_skills:
+            continue
+        groups = groups_map.get(str(did))
+        if isinstance(groups, Mapping) and groups:
+            unlocked = all(
+                any(
+                    int(cid_u) in prog
+                    and prog[int(cid_u)][1] > 0
+                    and prog[int(cid_u)][0] >= prog[int(cid_u)][1]
+                    for cid_u in cids
+                )
+                for cids in groups.values()
+                if isinstance(cids, Sequence)
+            )
+        else:
+            unlocked = all(total > 0 and cur >= total for cur, total in by_desc.get(did, ()))
+        if unlocked:
+            evo_cands.append(evo_sid)
+    return evo_cands
+
+
+def terminal_skill_meta() -> dict[str, list[int]]:
+    shop = terminal_skill_shop()
+    if shop is None:
+        return {}
+    return shop.skill_meta_map()
+
+
 def terminal_skill_name(skill_id: int) -> str:
     shop = terminal_skill_shop()
     if shop is None:
@@ -297,14 +763,33 @@ def terminal_skill_name(skill_id: int) -> str:
     return shop.skill_name(skill_id)
 
 
-def terminal_skill_bundle(chara: Mapping[str, Any] | None) -> list[dict[str, int]]:
+def terminal_skill_bundle(
+    chara: Mapping[str, Any] | None,
+    *,
+    purchase_mode: str = "auto",
+    filter_masks: Sequence[int] | None = None,
+    skill_whitelist: Sequence[int] | None = None,
+    skill_priorities: Mapping[Any, Any] | None = None,
+    skill_blacklist: Collection[int] | None = None,
+    fallback_scoremax: bool = True,
+    rejected_skills: Collection[int] | None = None,
+) -> list[dict[str, int]]:
     if not isinstance(chara, Mapping):
         return []
     shop = terminal_skill_shop()
     if shop is None:
         return []
     try:
-        chosen = shop.optimal(chara)
+        chosen = shop.plan_terminal_skills(
+            chara,
+            purchase_mode=purchase_mode,
+            filter_masks=filter_masks,
+            skill_whitelist=skill_whitelist,
+            skill_priorities=skill_priorities,
+            skill_blacklist=skill_blacklist,
+            fallback_scoremax=fallback_scoremax,
+            rejected_skills=rejected_skills,
+        )
     except (KeyError, ValueError, TypeError):
         return []
     return [{"skill_id": int(skill_id), "level": 1} for skill_id in chosen]

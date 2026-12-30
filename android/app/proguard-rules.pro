@@ -1,4 +1,9 @@
--keepattributes Signature,InnerClasses,EnclosingMethod
+-keepattributes Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations
+
+-keep class top.mayano.sweepy.UpdateInstallReceiver { <init>(); }
+-keep class top.mayano.sweepy.MainActivity$AndroidJsBridge {
+    @android.webkit.JavascriptInterface <methods>;
+}
 
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;

@@ -79,6 +79,7 @@ _PATH_TO_PACING_KEY: dict[str, str] = {
     "tool/pre_signup": "pre_signup",
     "tool/signup": "signup",
     "user/recovery_trainer_point": "recovery_trainer_point",
+    "item/use_recovery_item": "recovery_trainer_point",
     "trained_chara/load": "trained_chara_load",
     "present/index": "present_index",
     "present/receive_all": "present_receive_all",

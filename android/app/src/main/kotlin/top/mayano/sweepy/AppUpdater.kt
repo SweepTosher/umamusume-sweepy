@@ -1908,6 +1908,12 @@ class AndroidAppUpdater(
         }
     }
 
+    private fun clearActiveCall() {
+        synchronized(updateStateLock) {
+            activeCall = null
+        }
+    }
+
     private fun downloadApkWithRetry(meta: CachedReleaseMeta): Long {
         val safeDownloadUrl = validateGitHubAssetUrl(meta.apkUrl)
             ?: throw UpdateStageException("redirect_blocked", "Update download URL failed host security validation.", canRetry = false)
@@ -2055,9 +2061,7 @@ class AndroidAppUpdater(
                         return offset
                     }
                 } finally {
-                    synchronized(updateStateLock) {
-                        activeCall = null
-                    }
+                    clearActiveCall()
                 }
             } catch (exc: DownloadCanceledException) {
                 throw exc
@@ -2154,9 +2158,7 @@ class AndroidAppUpdater(
                 }
             } finally {
                 if (checkCancel) {
-                    synchronized(updateStateLock) {
-                        activeCall = null
-                    }
+                    clearActiveCall()
                 }
             }
             val expectedHex = parseSha256Sums(sumsText, meta.apkName)

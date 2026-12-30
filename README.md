@@ -1,6 +1,6 @@
 # Headless Uma bot and account utilities for PC and Android.
 
-> Ace Factory is in training. No ETA, likely won't make next CM due to compute.
+> Reverted back to scoremaxxer training for a few days. I'm going against rappy.
 
 ## Install
 

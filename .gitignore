@@ -22,3 +22,5 @@ logs/
 .DS_Store
 Thumbs.db
 tests/
+android/**/src/test/
+android/**/src/androidTest/

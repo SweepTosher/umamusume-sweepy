@@ -296,6 +296,7 @@ class DailyChoreRunner:
         self._started_at: float | None = None
         self._ended_at: float | None = None
         self._results: dict[str, dict[str, Any]] = {}
+        self._total_tasks: int = 0
         self._history: list[dict[str, Any]] = []
         self._config: dict[str, Any] = dict(DEFAULT_DAILIES_CONFIG)
 
@@ -327,6 +328,7 @@ class DailyChoreRunner:
                 "match": self._match,
                 "elapsed_sec": round(elapsed, 1),
                 "results": {k: dict(v) for k, v in self._results.items()},
+                "total_tasks": self._total_tasks,
                 "history": [dict(h) for h in self._history],
                 "config": dict(self._config),
             }
@@ -452,6 +454,7 @@ class DailyChoreRunner:
             self._started_at = time.monotonic()
             self._ended_at = None
             self._results = {}
+            self._total_tasks = len(selected)
             self._history = []
             self._config = norm_cfg
             th = threading.Thread(
@@ -488,6 +491,7 @@ class DailyChoreRunner:
             self._started_at = time.monotonic()
             self._ended_at = None
             self._results = {}
+            self._total_tasks = len(selected)
             self._history = []
             self._config = norm_cfg
         self._run_worker(client, selected, norm_cfg, raw_account, on_account_refresh, bool(account_stale))

@@ -472,6 +472,7 @@ class MacroCareerRunner:
                 "running": self._running,
                 "finished": self._finished,
                 "stopped": self._stopped,
+                "stop_requested": bool(self._running and self._stop_event.is_set()),
                 "status": self._status,
                 "error": self._error,
                 "last_error": self._error,

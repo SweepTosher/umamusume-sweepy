@@ -415,12 +415,15 @@ class Catalog(assets: AssetSource) {
             ?: JsonCodec.asList(data["trained_chara"])?.size
             ?: JsonCodec.asList(data["trained_chara_array"])?.size
             ?: 0
+        val userInfo = section("user_info")
         val vetMax = listOf(
-            section("user_info")["max_trained_chara_num"],
+            userInfo["max_trained_chara_num"],
             section("common_define")["trained_chara_max_num"],
             data["trained_chara_max_num"],
         ).map { JsonCodec.asInt(it, 0) }.firstOrNull { it > 0 } ?: 0
         return mapOf(
+            "trainer_name" to JsonCodec.asString(userInfo["name"], ""),
+            "viewer_id" to JsonCodec.asLong(userInfo["viewer_id"], 0L),
             "carats_total" to free + paid, "carats_free" to free, "carats_paid" to paid,
             "tp" to gauge("tp", 100), "rp" to gauge("rp", 5),
             "monies" to count(59), "support_points" to count(110), "club_points" to count(134),

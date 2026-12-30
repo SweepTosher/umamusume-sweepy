@@ -9,6 +9,8 @@ const veteranDesk = (() => {
     let mathOpen = false;
     let savedMobileScrollY = 0;
     let activeRowEl = null;
+    let mobileSheetTriggerEl = null;
+    let pendingListMore = null;
     let lastSheetKey = null;
     let lastRosterRendered = 48;
     let lastCleanupRendered = 48;
@@ -41,6 +43,7 @@ const veteranDesk = (() => {
     const uqlEnabled = () => !UQL_SEALED && state.session?.uql_enabled === true && typeof createVeteranUql === "function";
     const compact = matchMedia("(max-width: 800px)");
     const narrowPhone = matchMedia("(max-width: 640px)");
+    const stackedPair = matchMedia("(max-width: 560px)");
     const isTouchOrCompact = () => Boolean(window.matchMedia && window.matchMedia("(max-width: 960px), (pointer: coarse)").matches);
     const queries = {cleanup: "", roster: "", pairs: ""};
     const aiStates = {cleanup: null, roster: null, pairs: null};
@@ -86,19 +89,25 @@ const veteranDesk = (() => {
     }
     function clearTransferArm() {
         if (transferArmTimer !== null) {
-            clearTimeout(transferArmTimer);
+            clearInterval(transferArmTimer);
             transferArmTimer = null;
         }
         transferArmUntil = 0;
     }
+    function transferArmRemaining() {
+        return Math.max(0, Math.ceil((transferArmUntil - Date.now()) / 1000));
+    }
     function armTransfer() {
         clearTransferArm();
-        transferArmUntil = Date.now() + 550;
-        transferArmTimer = setTimeout(() => {
-            transferArmTimer = null;
-            transferArmUntil = 0;
-            if (cleanup && reviewing) updateTransferButtons();
-        }, 560);
+        transferArmUntil = Date.now() + 1500;
+        transferArmTimer = setInterval(() => {
+            if (Date.now() >= transferArmUntil) {
+                clearTransferArm();
+            }
+            if (cleanup && reviewing) {
+                syncTransferButton(get("transfer"), checked.size, isRunLocked(), analyzeTransferRisk());
+            }
+        }, 200);
     }
     function clearTransferConfirm() {
         if (transferConfirmTimer !== null) {
@@ -128,6 +137,104 @@ const veteranDesk = (() => {
             listObserver = null;
         }
     }
+    function clearListMore() {
+        disconnectListObserver();
+        pendingListMore = null;
+    }
+    function listUsesWindowScroll(listEl) {
+        if (!listEl) return true;
+        const ov = getComputedStyle(listEl).overflowY;
+        if (ov === "visible" || ov === "clip") return true;
+        const atelier = listEl.closest(".util-atelier");
+        if (atelier && getComputedStyle(atelier).overflowY !== "hidden") return true;
+        return false;
+    }
+    function viewportTopClearance() {
+        const bar = document.querySelector(".topbar");
+        if (!bar) return 0;
+        const cs = getComputedStyle(bar);
+        if (cs.display === "none") return 0;
+        if (cs.position === "fixed" || cs.position === "sticky") {
+            const rect = bar.getBoundingClientRect();
+            if (rect.height > 0 && rect.bottom > 0) return Math.ceil(rect.bottom);
+        }
+        return 0;
+    }
+    function scrollElementIntoView(el, pad = 8) {
+        if (!el) return;
+        const minTop = viewportTopClearance() + pad;
+        const rect = el.getBoundingClientRect();
+        if (rect.top < minTop || rect.bottom > window.innerHeight - pad) {
+            const targetTop = Math.max(0, window.scrollY + rect.top - minTop);
+            window.scrollTo({top: targetTop, behavior: "instant"});
+            const after = el.getBoundingClientRect();
+            if (after.top < minTop || after.bottom > window.innerHeight - pad) {
+                el.scrollIntoView({block: "nearest", behavior: "instant"});
+            }
+        }
+    }
+    function attachListObserver(list, moreBtn, onMore) {
+        disconnectListObserver();
+        pendingListMore = {list, moreBtn, onMore};
+        if (typeof IntersectionObserver !== "function") return;
+        if ($("veterans")?.classList.contains("has-sheet")) return;
+        const rootEl = listUsesWindowScroll(list) ? null : list;
+        listObserver = new IntersectionObserver(entries => {
+            if ($("veterans")?.classList.contains("has-sheet")) return;
+            if (entries.some(e => e.isIntersecting)) {
+                clearListMore();
+                moreBtn.remove();
+                onMore();
+            }
+        }, {root: rootEl, rootMargin: "320px"});
+        listObserver.observe(moreBtn);
+    }
+    function reconnectListObserver() {
+        if (!pendingListMore) return;
+        const {list, moreBtn, onMore} = pendingListMore;
+        if (!moreBtn || !moreBtn.isConnected || !list || !list.isConnected) {
+            pendingListMore = null;
+            return;
+        }
+        attachListObserver(list, moreBtn, onMore);
+    }
+    function getFocusableElements(root) {
+        if (!root) return [];
+        return Array.from(
+            root.querySelectorAll('button:not([disabled]):not([hidden]), [href], input:not([disabled]):not([hidden]), select:not([disabled]):not([hidden]), textarea:not([disabled]):not([hidden]), summary, [tabindex]:not([tabindex="-1"])')
+        ).filter(el => {
+            if (el.closest("[hidden], [inert]")) return false;
+            const parentDetails = el.closest("details");
+            if (parentDetails && !parentDetails.open && !el.closest("summary")) return false;
+            return el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden";
+        });
+    }
+    function syncMobileSheetA11y(sheet, isDialog, labelText) {
+        if (!sheet) return;
+        if (isDialog) {
+            sheet.setAttribute("role", "dialog");
+            sheet.setAttribute("aria-modal", "true");
+            sheet.setAttribute("aria-label", labelText || "Lineage");
+            sheet.tabIndex = -1;
+        } else {
+            sheet.removeAttribute("role");
+            sheet.removeAttribute("aria-modal");
+            sheet.setAttribute("aria-label", "Lineage");
+            sheet.removeAttribute("tabindex");
+        }
+    }
+    function syncCodePlaceholder() {
+        const code = get("code");
+        if (!code) return;
+        const w = code.clientWidth;
+        if (w === 0 && !narrowPhone.matches) return;
+        const next = (w > 0 && w < 260)
+            ? "e.g. rod + gw, 2+ accel"
+            : (narrowPhone.matches || (w > 0 && w < 580))
+            ? "e.g. rod + gw, 2+ late accel"
+            : "Main parent with rod and gw, full tree has at least 2 late game accel";
+        if (code.placeholder !== next) code.placeholder = next;
+    }
     function disconnectCleanupObserver() {
         if (cleanupObserver) {
             cleanupObserver.disconnect();
@@ -156,18 +263,21 @@ const veteranDesk = (() => {
         if (!askBtn) return;
         const rem = cooldownRemaining();
         const ready = Boolean(uqlOn && !uqlBusy && typedVal && !compiledLocally && !promptUnchanged && rem <= 0);
-        askBtn.hidden = !uqlOn || uqlBusy || compiledLocally || promptUnchanged;
+        askBtn.hidden = !uqlOn || uqlBusy || !typedVal || compiledLocally || promptUnchanged;
         askBtn.disabled = !ready;
         askBtn.textContent = rem > 0 ? "Wait " + rem + "s" : "Find";
     }
     function syncSavedButton(uqlOn) {
         const savedBtn = get("saved-btn");
         if (!savedBtn) return;
-        const show = Boolean(uqlOn && !reviewing && savedQueries.length > 0 && !uqlBusy);
+        const count = savedQueries.length;
+        const show = Boolean(uqlOn && !reviewing && count > 0 && !uqlBusy);
         savedBtn.hidden = !show;
         savedBtn.disabled = !show;
+        savedBtn.textContent = count > 0 ? "Library (" + count + ")" : "Library";
         const hints = get("hints");
         savedBtn.setAttribute("aria-expanded", String(Boolean(show && hints && !hints.hidden)));
+        syncCodePlaceholder();
     }
     function syncEditorControls(uqlOn, activeAi, typedVal, compiledLocally) {
         const promptUnchanged = Boolean(activeAi && typedVal === activeAi.prompt && !activeAi.refusal);
@@ -178,6 +288,7 @@ const veteranDesk = (() => {
         }
         syncAskButton(uqlOn, typedVal, compiledLocally, promptUnchanged);
         syncSavedButton(uqlOn);
+        syncCodePlaceholder();
         resizePromptBox();
     }
     function startUqlCooldown(secs) {
@@ -188,15 +299,12 @@ const veteranDesk = (() => {
         uqlNetStatus = 429;
         uqlCooldownTimer = setInterval(() => {
             const rem = cooldownRemaining();
-            const askBtn = get("ask");
+            const typedVal = get("code") ? get("code").value.trim() : "";
+            const activeAi = aiStates[modeName()];
             if (rem <= 0) {
                 clearUqlCooldownTimer();
                 uqlCooldownUntil = 0;
-                if (askBtn) {
-                    const hasText = Boolean(get("code") && get("code").value.trim());
-                    askBtn.textContent = "Find";
-                    askBtn.disabled = !uqlEnabled() || uqlBusy || !hasText;
-                }
+                syncEditorControls(uqlEnabled(), activeAi, typedVal, lastCompiledLocally);
                 if (uqlNetStatus === 429) {
                     uqlNetError = "";
                     uqlNetStatus = 0;
@@ -204,14 +312,17 @@ const veteranDesk = (() => {
                 }
                 return;
             }
-            if (askBtn) {
-                askBtn.textContent = "Wait " + rem + "s";
-                askBtn.disabled = true;
-            }
+            syncEditorControls(uqlEnabled(), activeAi, typedVal, lastCompiledLocally);
             if (uqlNetStatus === 429) {
                 uqlNetError = "Wait " + rem + "s before your next prompt.";
                 const stEl = get("uql-status");
-                if (stEl) stEl.textContent = uqlNetError;
+                if (stEl && !stEl.hidden) {
+                    const msgSpan = stEl.querySelector("span");
+                    if (msgSpan) msgSpan.textContent = uqlNetError;
+                    else stEl.textContent = uqlNetError;
+                } else {
+                    renderUqlBar(lastAiCompileErr, lastCompiledLocally, lastLocalUqlText);
+                }
             }
         }, 500);
     }
@@ -343,12 +454,14 @@ const veteranDesk = (() => {
         if (pinBtn) {
             const saved = Boolean(hasLiveUql && isCurrentSaved());
             pinBtn.disabled = !hasLiveUql || Boolean(compileErr);
-            pinBtn.textContent = saved ? "Saved" : "Save";
+            pinBtn.textContent = saved ? "Pinned" : "Pin";
             pinBtn.setAttribute("aria-pressed", String(saved));
+            pinBtn.title = saved ? "Remove from query library" : "Pin to query library";
         }
     }
     function renderUqlBar(compileErr, compiledLocally = false, localUqlText = "") {
         const bar = get("uql-bar");
+        const lblEl = bar ? bar.querySelector(".vet-uql-lbl") : null;
         const previewEl = get("uql-preview");
         const statusEl = get("uql-status");
         const actionsEl = get("uql-actions");
@@ -368,6 +481,7 @@ const veteranDesk = (() => {
         bar.hidden = !show;
         bar.setAttribute("aria-busy", String(Boolean(uqlBusy)));
         if (!show) {
+            if (lblEl) lblEl.hidden = false;
             if (previewEl) {
                 previewEl.hidden = true;
                 previewEl.textContent = "";
@@ -375,6 +489,7 @@ const veteranDesk = (() => {
             if (drawerEl) drawerEl.hidden = true;
             return;
         }
+        if (lblEl) lblEl.hidden = false;
         statusEl.classList.remove("is-error", "is-cached");
         statusEl.replaceChildren();
         statusEl.hidden = true;
@@ -390,6 +505,8 @@ const veteranDesk = (() => {
             return;
         }
         if (uqlNetError) {
+            const hasAiQuery = Boolean(ai && (ai.uql || ai.tweakOpen));
+            if (lblEl) lblEl.hidden = !hasAiQuery;
             statusEl.classList.add("is-error");
             statusEl.append(make("span", "", uqlNetError));
             if (uqlNetStatus === 401) {
@@ -401,7 +518,7 @@ const veteranDesk = (() => {
                 statusEl.append(" ", openKeyBtn);
             }
             statusEl.hidden = false;
-            if (ai && (ai.uql || ai.tweakOpen)) {
+            if (hasAiQuery) {
                 if (previewEl && !ai.tweakOpen && ai.uql) {
                     previewEl.textContent = ai.uql;
                     previewEl.title = "Edit UQL: " + ai.uql;
@@ -420,6 +537,7 @@ const veteranDesk = (() => {
             return;
         }
         if (ai && (ai.refusal || (!ai.uql && !ai.tweakOpen))) {
+            if (lblEl) lblEl.hidden = true;
             statusEl.classList.add("is-error");
             let msg = cleanText(ai.answer || "Could not build a parent filter from that prompt.");
             if (ranked && /\b1[0-8]\s*(?:\*|★|stars?)(?!\w)/i.test(ai.prompt || "")) {
@@ -436,12 +554,16 @@ const veteranDesk = (() => {
                 statusEl.classList.add("is-error");
                 statusEl.textContent = cleanText(compileErr);
                 statusEl.hidden = false;
-            } else if (promptChanged) {
-                statusEl.textContent = "Showing previous filter";
-                statusEl.hidden = false;
             } else if (isEdited) {
                 statusEl.classList.add("is-cached");
                 statusEl.textContent = "Edited";
+                statusEl.hidden = false;
+            } else if (promptChanged) {
+                statusEl.textContent = "Showing previous filter";
+                statusEl.hidden = false;
+            } else if (ai.cached) {
+                statusEl.classList.add("is-cached");
+                statusEl.textContent = "Cached";
                 statusEl.hidden = false;
             }
             if (previewEl && !ai.tweakOpen && ai.uql) {
@@ -638,7 +760,7 @@ const veteranDesk = (() => {
         .replace(/\s{2,}/g, " ")
         .replace(/^\s*-\s+|\s+-\s*$/g, "")
         .trim();
-    const formatSkillLabel = label => cleanText(label).replace(/ ([☆○◎♪♡♥★]+)$/, "\u00a0$1");
+    const formatSkillLabel = label => cleanText(label).replace(/ ([☆○◎♪♡\u2665★]+)$/, "\u00a0$1");
     function compareUql(a, b) {
         if (query?.ordered) {
             for (let i = 0; i < a.priority.length; i++) {
@@ -656,6 +778,27 @@ const veteranDesk = (() => {
     const sparkTier = f => f.type === 6 ? 3.5 : f.type >= 4 ? 4 : f.type;
     const sumStars = sparks => sparks.reduce((s, f) => s + f.stars, 0);
     const scenarios = {1: "URA Finale", 2: "Unity Cup", 3: "Grand Live", 4: "Trackblazer", 5: "Grand Masters"};
+    const RANK_LABELS = (() => {
+        const list = "G G+ F F+ E E+ D D+ C C+ B B+ A A+ S S+ SS SS+".split(" ");
+        for (const grade of ["UG", "UF", "UE", "UD", "UC", "UB", "UA", "US"]) {
+            for (let i = 0; i < 10; i++) list.push(grade + (i || ""));
+        }
+        return list;
+    })();
+    function formatRankLabel(rawRank) {
+        if (typeof rawRank === "string") {
+            const cleaned = cleanText(rawRank);
+            if (!cleaned) return "";
+            if (/^\d+$/.test(cleaned)) {
+                const idx = Number(cleaned) - 1;
+                return idx >= 0 && idx < RANK_LABELS.length ? RANK_LABELS[idx] : "";
+            }
+            return cleaned;
+        }
+        const n = Number(rawRank);
+        if (!Number.isInteger(n) || n < 1 || n > RANK_LABELS.length) return "";
+        return RANK_LABELS[n - 1];
+    }
     const get = key => $("vet-" + key);
     const button = (text, action) => {
         const b = make("button", "text-btn", text);
@@ -761,6 +904,7 @@ const veteranDesk = (() => {
         if (v.protected) nameEl.append(make("small", "vet-tag-prot", v.protected));
         if (v.mark) nameEl.append(make("small", "vet-tag-mark", v.mark));
         if (v.outfit) nameEl.append(make("small", "vet-outfit", v.outfit));
+        nameEl.title = [v.name, v.outfit, v.protected, v.mark].filter(Boolean).join(" · ");
     }
 
     function makeNameNode(v) {
@@ -812,6 +956,7 @@ const veteranDesk = (() => {
         v.pink = sumStars(v.line.filter(f => f.type === 2));
         v.raceBonus = v.parents.reduce((sum, p) => sum + 3 * shared(v, p).length, 0);
         v.score = Number(raw.rank_score || 0);
+        v.rank = formatRankLabel(raw.rank);
         v.tid = Number(raw.trained_chara_id);
         v.card = Number(raw.card_id);
         v.locked = Number(raw.is_locked) === 1;
@@ -1106,6 +1251,7 @@ const veteranDesk = (() => {
         }
         const gameProtected = roster.filter(v => v.protected).length;
         const localKeep = roster.filter(v => !v.protected && v.mark === "keep").length;
+        const pinnedCount = roster.filter(v => !v.protected && v.mark !== "keep" && (v === manualPin || v === fixed)).length;
         const parts = [
             cleanupRows.length !== cleanupEligibleCount
                 ? cleanupRows.length + " of " + cleanupEligibleCount + " eligible"
@@ -1113,6 +1259,7 @@ const veteranDesk = (() => {
         ];
         if (gameProtected) parts.push(gameProtected + " game-protected");
         if (localKeep > 0) parts.push(localKeep + " local Keep");
+        if (pinnedCount > 0) parts.push(pinnedCount + " pinned");
         eligibleEl.textContent = parts.join(" · ");
     }
     function mark(v, label) {
@@ -1171,7 +1318,11 @@ const veteranDesk = (() => {
                     updateTransferButtons();
                     renderCleanNotice();
                     const nextTarget = (nextSibling && nextSibling.classList.contains("vet-clean-row") ? nextSibling : prevSibling && prevSibling.classList.contains("vet-clean-row") ? prevSibling : null);
-                    const focusBtn = (nextTarget && nextTarget.querySelector('[data-focus-key^="keep-"]')) || get("clean-notice")?.querySelector(".vet-undo-btn") || get("batch");
+                    const noticeEl = get("clean-notice");
+                    if (noticeEl && !noticeEl.hidden && (idx <= 1 || !nextTarget)) {
+                        scrollElementIntoView(noticeEl, 8);
+                    }
+                    const focusBtn = (nextTarget && nextTarget.querySelector('[data-focus-key^="keep-"]')) || noticeEl?.querySelector(".vet-undo-btn") || get("batch");
                     if (focusBtn) focusBtn.focus({preventScroll: true});
                     return;
                 }
@@ -1214,13 +1365,18 @@ const veteranDesk = (() => {
         }
     }
     function closeMobileSheet(activeKey) {
+        const trigger = mobileSheetTriggerEl;
+        mobileSheetTriggerEl = null;
         expanded = comparing = null;
         renderSheet();
         window.scrollTo({top: savedMobileScrollY, behavior: "instant"});
-        const row = activeKey ? get("list")?.querySelector('[data-id="' + activeKey + '"]') : activeRowEl;
+        const row = (activeKey ? get("list")?.querySelector('[data-id="' + activeKey + '"]') : null)
+            || (trigger && trigger.isConnected ? trigger : null)
+            || (activeRowEl && activeRowEl.isConnected ? activeRowEl : null);
         if (row) {
             row.focus({preventScroll: true});
         }
+        reconnectListObserver();
     }
     function choose(v, first) {
         if (!compact.matches && !comparing && selected === v && (!ranked || pinned === first)) {
@@ -1233,17 +1389,20 @@ const veteranDesk = (() => {
         const openingMobile = compact.matches && expanded !== key;
         if (openingMobile) {
             savedMobileScrollY = window.scrollY;
+            mobileSheetTriggerEl = get("list")?.querySelector('.vet-row[data-id="' + key + '"]') || document.activeElement;
         }
         expanded = openingMobile ? key : null;
         renderSheet();
         const sheet = get("sheet");
         if (expanded && sheet) {
             window.scrollTo({top: 0, behavior: "instant"});
-            sheet.querySelector(".vet-sheet-exit-btn")?.focus({preventScroll: true});
+            (sheet.querySelector(".vet-sheet-exit-btn") || sheet).focus({preventScroll: true});
         } else if (compact.matches) {
+            mobileSheetTriggerEl = null;
             window.scrollTo({top: savedMobileScrollY, behavior: "instant"});
             get("list")?.querySelector('[data-id="' + key + '"]')?.focus({preventScroll: true});
-        } else if (sheet && sheet.getBoundingClientRect().top < 52) {
+            reconnectListObserver();
+        } else if (sheet && sheet.getBoundingClientRect().top < viewportTopClearance() + 4) {
             sheet.scrollIntoView({block: "start"});
         }
     }
@@ -1256,15 +1415,23 @@ const veteranDesk = (() => {
         if (get("list")) get("list").scrollTop = 0;
         render();
         const section = $("veterans");
-        if (compact.matches) {
+        const usesWindowScroll = listUsesWindowScroll(get("list"));
+        if (compact.matches || usesWindowScroll) {
             const anchor = section ? (section.querySelector(".vet-columns") || get("count")) : null;
-            if (anchor) anchor.scrollIntoView({block: "start"});
+            if (anchor) {
+                anchor.scrollIntoView({block: "start", behavior: "instant"});
+                scrollElementIntoView(anchor, 0);
+            }
+        }
+        if (compact.matches) {
             const targetFocus = unpinning
-                ? get("list")?.querySelector('[data-id="' + part.tid + '"]')
+                ? (get("list")?.querySelector('[data-id="' + part.tid + '"]') || get("list")?.querySelector('.vet-row[tabindex="0"], .vet-row'))
                 : get("context")?.querySelector(".vet-unpin");
             if (targetFocus) targetFocus.focus({preventScroll: true});
         } else if (section) {
-            const targetFocus = section.querySelector('[data-focus-key="pin-' + part.tid + '"]') || get("context")?.querySelector(".vet-unpin");
+            const targetFocus = section.querySelector('[data-focus-key="pin-' + part.tid + '"]')
+                || get("context")?.querySelector(".vet-unpin")
+                || get("list")?.querySelector('.vet-row[tabindex="0"], .vet-row');
             if (targetFocus) targetFocus.focus({preventScroll: true});
         }
     }
@@ -1504,7 +1671,9 @@ const veteranDesk = (() => {
                 const affinity = !cleanup && branchScore(x, charaId(targetValue()));
                 if (affinity) facts.push(affinity.total + " affinity");
                 const labelPrefix = x === v ? "This · " : "";
-                col.append(make("strong", "", labelPrefix + runLabel(x)), mainSparks(x), make("span", "vet-facts", facts.join(" · ")));
+                const ratingHead = make("strong", "", labelPrefix + runLabel(x));
+                if (x.rank) ratingHead.append(" ", make("span", "vet-rank-badge", x.rank));
+                col.append(ratingHead, mainSparks(x), make("span", "vet-facts", facts.join(" · ")));
                 const branchEl = make("div", "vet-branch");
                 for (const [i, p] of x.parents.entries()) {
                     branchEl.append(ancestor(p, "GP" + (p.position ? p.position / 10 : i + 1)));
@@ -1639,17 +1808,23 @@ const veteranDesk = (() => {
             if (!active) {
                 if (section) section.classList.remove("has-sheet");
                 if (listEl && listEl.parentElement) listEl.parentElement.classList.remove("has-sheet");
+                syncMobileSheetA11y(host, false);
                 expanded = null;
                 return;
             }
             if (section) section.classList.add("has-sheet");
             if (listEl && listEl.parentElement) listEl.parentElement.classList.add("has-sheet");
+            disconnectListObserver();
             active.after(host);
         } else {
             if (section) section.classList.remove("has-sheet");
             if (listEl && listEl.parentElement) listEl.parentElement.classList.remove("has-sheet");
+            syncMobileSheetA11y(host, false);
         }
-        if (!v && !pinned) return;
+        if (!v && !pinned) {
+            syncMobileSheetA11y(host, false);
+            return;
+        }
         const target = charaId(targetValue());
         const pair = pinned && v && pinned !== v;
         const lead = pair ? [pinned, v] : [v || pinned];
@@ -1659,6 +1834,7 @@ const veteranDesk = (() => {
         if (inline) {
             const exitBar = make("div", "vet-sheet-exit");
             const subject = pair ? pinned.name + " and " + v.name : lead[0].name;
+            syncMobileSheetA11y(host, true, subject + " lineage");
             let exitBtn;
             if (comparing) {
                 exitBtn = button("\u2190 Lineage", () => {
@@ -1678,7 +1854,7 @@ const veteranDesk = (() => {
             const pScore = pair ? pairScore(pinned, v) : null;
             const caption = pair
                 ? pinned.name + " + " + v.name + (pScore != null ? " · " + pScore : "")
-                : lead[0].name + " · " + runLabel(lead[0]);
+                : lead[0].name + " · " + runLabel(lead[0]) + (lead[0].rank ? " " + lead[0].rank : "");
             exitBar.append(exitBtn, make("span", "vet-sheet-exit-meta", caption));
             host.append(exitBar);
         }
@@ -1695,7 +1871,9 @@ const veteranDesk = (() => {
             } else {
                 const meta = [part.outfit, !inline || !pair ? part.scenario : "", part.protected].filter(Boolean);
                 const edition = make("div", "vet-edition", meta.join(" · "));
-                edition.prepend(make("span", "vet-rating", runLabel(part)));
+                const ratingEl = make("span", "vet-rating", runLabel(part));
+                if (part.rank) ratingEl.append(" ", make("span", "vet-rank-badge", part.rank));
+                edition.prepend(ratingEl);
                 title.append(edition, make("h3", "", part.name));
                 if (unique) {
                     const skill = make("div", "vet-unique", formatSkillLabel(unique.label));
@@ -1749,6 +1927,11 @@ const veteranDesk = (() => {
             const branches = make("div", "vet-branches");
             for (const part of lead) {
                 const line = make("div", "vet-branch");
+                if (pair && part.parents.length) {
+                    const head = make("span", "field-lbl vet-branch-head", part.name + " · GPs");
+                    head.hidden = !stackedPair.matches;
+                    line.append(head);
+                }
                 for (const [i, p] of part.parents.entries()) {
                     line.append(ancestor(p, "GP" + (p.position ? p.position / 10 : i + 1)));
                 }
@@ -1841,7 +2024,7 @@ const veteranDesk = (() => {
         host.scrollTop = sameTarget ? prevSheetScroll : 0;
     }
     function renderPairs(list, spark, min, aiCompileErr) {
-        disconnectListObserver();
+        clearListMore();
         const sort = get("sort") ? get("sort").value : "affinity";
         const scope = get("scope") ? get("scope").value : "line";
         const whiteStarsOf = v => scope === "own" ? v.whiteStars : v.lineWhiteStars;
@@ -1988,27 +2171,18 @@ const veteranDesk = (() => {
             list.append(frag);
             if (shown < pairs.length) {
                 const rem = pairs.length - shown;
-                const moreBtn = button("Show more (" + rem + ")", () => {
-                    disconnectListObserver();
-                    moreBtn.remove();
+                const onMorePairs = () => {
                     appendPairsChunk();
                     syncScrollbar();
+                };
+                const moreBtn = button("Show more (" + rem + ")", () => {
+                    clearListMore();
+                    moreBtn.remove();
+                    onMorePairs();
                 });
                 moreBtn.className = "text-btn vet-more-btn";
                 list.append(moreBtn);
-                if (typeof IntersectionObserver === "function") {
-                    const ov = getComputedStyle(list).overflowY;
-                    const rootEl = (ov === "auto" || ov === "scroll") ? list : null;
-                    listObserver = new IntersectionObserver(entries => {
-                        if (entries.some(e => e.isIntersecting)) {
-                            disconnectListObserver();
-                            moreBtn.remove();
-                            appendPairsChunk();
-                            syncScrollbar();
-                        }
-                    }, {root: rootEl, rootMargin: "320px"});
-                    listObserver.observe(moreBtn);
-                }
+                attachListObserver(list, moreBtn, onMorePairs);
             }
             syncScrollbar();
         }
@@ -2221,6 +2395,27 @@ const veteranDesk = (() => {
         const max = Number(state.session?.account_summary?.counts?.veterans_max);
         return roster && Number.isFinite(max) && max > 0 ? max : 0;
     }
+    function syncTransferButton(transferBtn, count, busy, risk) {
+        if (!transferBtn) return;
+        const armRem = transferArmRemaining();
+        const armed = armRem > 0;
+        const confirming = transferConfirmUntil > Date.now() && risk.hasRisk && count > 0;
+        const lockMsg = runLockLabel();
+        transferBtn.hidden = !reviewing;
+        transferBtn.disabled = !count || busy || loading || sending || !rosterSession || armed;
+        transferBtn.classList.toggle("is-armed", confirming);
+        transferBtn.classList.toggle("is-arming", Boolean(armed && count > 0 && !busy && !loading && !sending && rosterSession));
+        transferBtn.title = lockMsg;
+        if (sending) {
+            transferBtn.textContent = "Transferring...";
+        } else if (armed && count > 0 && !busy && !loading && rosterSession) {
+            transferBtn.textContent = "Wait " + armRem + "s...";
+        } else if (confirming) {
+            transferBtn.textContent = "Confirm transfer " + count;
+        } else {
+            transferBtn.textContent = "Transfer " + count;
+        }
+    }
     function updateTransferButtons() {
         const count = checked.size;
         showCheckedCount();
@@ -2228,8 +2423,15 @@ const veteranDesk = (() => {
         const lockMsg = runLockLabel();
         const lockNoteEl = get("clean-lock-note");
         if (lockNoteEl) {
-            lockNoteEl.hidden = !lockMsg;
-            lockNoteEl.textContent = lockMsg;
+            const topStatusBadge = $("utilities-status-badge");
+            const topNoticeEl = get("notice");
+            const topShowsRunLock = Boolean(
+                (topStatusBadge && (busy || (!topStatusBadge.hidden && /running/i.test(topStatusBadge.textContent || "")))) ||
+                (topNoticeEl && !topNoticeEl.hidden && /running/i.test(topNoticeEl.textContent || ""))
+            );
+            const showLockNote = Boolean(lockMsg && !topShowsRunLock && count === 0);
+            lockNoteEl.hidden = !showLockNote;
+            lockNoteEl.textContent = showLockNote ? lockMsg : "";
         }
         const batch = get("batch");
         if (batch) {
@@ -2275,37 +2477,52 @@ const veteranDesk = (() => {
         if (risk.highLineCount) hvParts.push(risk.highLineCount + " with 8-9★ line");
         const space = get("space");
         if (space) {
-            const openKinds = new Set();
-            for (const d of space.querySelectorAll("details.vet-loss-detail[open]")) {
-                if (d.dataset.lossKind) openKinds.add(d.dataset.lossKind);
-            }
-            space.replaceChildren();
             const showSpace = Boolean(reviewing && count && (alerts.length || hvParts.length));
+            const spaceSig = showSpace ? JSON.stringify({alerts, hvParts}) : "";
             space.hidden = !showSpace;
-            if (showSpace) {
-                for (const alert of alerts) {
-                    const details = make("details", "vet-loss-detail");
-                    details.dataset.lossKind = alert.kind;
-                    if (openKinds.has(alert.kind)) details.open = true;
-                    const preview = alert.items.slice(0, 3).join(", ") + (alert.items.length > 3 ? " +" + (alert.items.length - 3) : "");
-                    const summary = make("summary", "vet-loss-summary");
-                    summary.append(make("strong", "", alert.title + " (" + alert.items.length + ")"), make("span", "vet-loss-preview", preview));
-                    const body = make("div", "vet-loss-list", alert.items.join(", "));
-                    details.append(summary, body);
-                    space.append(details);
+            if (space.dataset.sig !== spaceSig) {
+                const openKinds = new Set();
+                for (const d of space.querySelectorAll("details.vet-loss-detail[open]")) {
+                    if (d.dataset.lossKind) openKinds.add(d.dataset.lossKind);
                 }
-                if (hvParts.length) {
-                    space.append(make("div", "vet-loss-note", "Includes " + hvParts.join(" · ")));
+                space.replaceChildren();
+                space.dataset.sig = spaceSig;
+                if (showSpace) {
+                    for (const alert of alerts) {
+                        const details = make("details", "vet-loss-detail");
+                        details.dataset.lossKind = alert.kind;
+                        if (openKinds.has(alert.kind)) details.open = true;
+                        const preview = alert.items.slice(0, 3).join(", ") + (alert.items.length > 3 ? " +" + (alert.items.length - 3) : "");
+                        const summary = make("summary", "vet-loss-summary");
+                        const previewEl = make("span", "vet-loss-preview", preview);
+                        previewEl.hidden = details.open;
+                        details.ontoggle = () => {
+                            previewEl.hidden = details.open;
+                        };
+                        summary.append(make("strong", "", alert.title + " (" + alert.items.length + ")"), previewEl);
+                        const body = make("div", "vet-loss-list", alert.items.join(", "));
+                        details.append(summary, body);
+                        space.append(details);
+                    }
+                    if (hvParts.length) {
+                        space.append(make("div", "vet-loss-note", "Includes " + hvParts.join(" · ")));
+                    }
                 }
             }
         }
         const confirmEl = get("confirm");
         const warningEl = get("warning");
-        if (confirmEl) confirmEl.hidden = !reviewing;
+        if (confirmEl) {
+            confirmEl.hidden = !reviewing;
+            confirmEl.classList.toggle("is-empty", Boolean(reviewing && count === 0));
+            confirmEl.setAttribute("role", reviewing && count === 0 ? "status" : "alert");
+        }
         if (warningEl) {
-            warningEl.textContent = reviewing
-                ? "Permanent transfer · " + count + (count === 1 ? " veteran" : " veterans") + " · Cannot be undone"
-                : "";
+            warningEl.textContent = !reviewing
+                ? ""
+                : count === 0
+                ? "No veterans selected. Re-check items below or go back."
+                : "Permanent transfer · " + count + (count === 1 ? " veteran" : " veterans") + " · Cannot be undone";
         }
         if (reviewing) {
             updateCleanupEligibleText();
@@ -2321,22 +2538,17 @@ const veteranDesk = (() => {
             cancelBtn.textContent = backBtn ? "Clear" : (reviewing ? "Back" : "Clear");
             cancelBtn.hidden = backBtn ? (reviewing || !count) : (!reviewing && !count);
         }
-        if (backBtn) backBtn.hidden = !reviewing;
+        if (backBtn) {
+            backBtn.textContent = "Back";
+            backBtn.hidden = !reviewing;
+        }
         if (reviewBtn) {
             reviewBtn.hidden = reviewing || !count;
             reviewBtn.disabled = !count || busy || !rosterSession || loading;
             reviewBtn.title = lockMsg;
             reviewBtn.textContent = "Review transfer (" + count + ")";
         }
-        if (transferBtn) {
-            const armed = transferArmUntil > Date.now();
-            const confirming = transferConfirmUntil > Date.now() && risk.hasRisk && count > 0;
-            transferBtn.hidden = !reviewing;
-            transferBtn.disabled = !count || busy || loading || sending || !rosterSession || armed;
-            transferBtn.classList.toggle("is-armed", confirming);
-            transferBtn.title = lockMsg;
-            transferBtn.textContent = sending ? "Transferring..." : confirming ? "Confirm transfer " + count : "Transfer " + count;
-        }
+        syncTransferButton(transferBtn, count, busy, risk);
         if (finalBar) {
             finalBar.hidden = unifiedFinal ? (!count && !reviewing) : !reviewing;
             const summaryHost = get("final-summary");
@@ -2504,7 +2716,7 @@ const veteranDesk = (() => {
         const section = get("cleanup");
         if (section) section.classList.toggle("is-reviewing", reviewing);
         const list = get("removals");
-        const usesWindowScroll = getComputedStyle(list).overflowY === "visible";
+        const usesWindowScroll = listUsesWindowScroll(list);
         const scroll = usesWindowScroll ? window.scrollY : list.scrollTop;
         const min = Number(get("min").value);
         const scope = get("scope").value;
@@ -2596,8 +2808,7 @@ const veteranDesk = (() => {
                     moreBtn.className = "text-btn vet-more-btn";
                     list.append(moreBtn);
                     if (typeof IntersectionObserver === "function") {
-                        const ov = getComputedStyle(list).overflowY;
-                        const rootEl = (ov === "auto" || ov === "scroll") ? list : null;
+                        const rootEl = listUsesWindowScroll(list) ? null : list;
                         cleanupObserver = new IntersectionObserver(entries => {
                             if (entries.some(e => e.isIntersecting)) {
                                 disconnectCleanupObserver();
@@ -2626,11 +2837,12 @@ const veteranDesk = (() => {
         if (vetEl) vetEl.tabIndex = -1;
         if (cleanup && cleanEl && !cleanEl.hidden) {
             cleanEl.focus({preventScroll: true});
+            scrollElementIntoView(cleanEl, 8);
             return;
         }
         if (vetEl) {
             vetEl.focus({preventScroll: true});
-            if (!$("veterans").hidden) vetEl.scrollIntoView({block: "center"});
+            if (!$("veterans").hidden) scrollElementIntoView(vetEl, 8);
         }
     }
     function formatTransferError(rawMsg, skipRefreshHint = false) {
@@ -2718,11 +2930,12 @@ const veteranDesk = (() => {
         const cleanBtn = get("clean");
         if (cleanBtn) cleanBtn.textContent = checked.size ? "Cleanup (" + checked.size + ")" : "Cleanup";
     }
-    function syncSortHeaders(activeCol, metricLabel) {
+    function syncSortHeaders(activeCol, metricLabel, hideCols = false) {
         const ratingBtn = get("rating");
         const metricBtn = get("metric");
         const orderedLock = Boolean(query && query.ordered);
         if (ratingBtn) {
+            ratingBtn.hidden = Boolean(hideCols);
             if ("disabled" in ratingBtn) ratingBtn.disabled = ranked || orderedLock;
             const isRating = !ranked && !orderedLock && activeCol === "rating";
             ratingBtn.classList.toggle("is-sorted-desc", isRating && sortDir === "desc");
@@ -2733,6 +2946,7 @@ const veteranDesk = (() => {
                 : "Rating");
         }
         if (metricBtn) {
+            metricBtn.hidden = Boolean(hideCols);
             if ("disabled" in metricBtn) metricBtn.disabled = ranked || orderedLock;
             const isMetric = !ranked && !orderedLock && activeCol === "metric";
             const pairsActive = ranked && !orderedLock && get("sort")?.value === "affinity";
@@ -2801,7 +3015,6 @@ const veteranDesk = (() => {
                     get("hints").replaceChildren();
                 }
             }
-            code.placeholder = "Main parent with rod and gw, full tree has at least 2 late game accel";
         }
         const plan = section.querySelector(".vet-plan");
         const desk = section.querySelector(".vet-desk");
@@ -2809,9 +3022,15 @@ const veteranDesk = (() => {
         if (plan) plan.hidden = cleanup && !planRevealedForPairs;
         if (desk) desk.hidden = cleanup;
         if (tools) tools.hidden = cleanup && reviewing;
+        syncCodePlaceholder();
         if (get("cleanup")) get("cleanup").hidden = !cleanup;
         if (get("filter")) get("filter").hidden = cleanup && reviewing;
-        if (cleanup) section.classList.remove("has-sheet");
+        if (cleanup) {
+            section.classList.remove("has-sheet");
+            if (get("list") && get("list").parentElement) get("list").parentElement.classList.remove("has-sheet");
+            syncMobileSheetA11y(get("sheet"), false);
+            clearListMore();
+        }
         const sortLabel = section.querySelector('.vet-sort-lbl, label[for="vet-sort"], label[for="vet-sort-trigger"]');
         const sortTrigger = get("sort")?.nextElementSibling;
         if (sortTrigger) sortTrigger.hidden = cleanup && reviewing;
@@ -2938,8 +3157,8 @@ const veteranDesk = (() => {
         const activeSortCol = query?.ordered ? "" : ranked ? "" : (sortByWhitesCount || metric === sort) ? "metric" : sort === "rating" ? "rating" : "";
         list.parentElement.dataset.sort = query?.ordered ? "" : ranked ? (sort === "affinity" ? "metric" : sort) : (sortByWhitesCount || metric === sort) ? "metric" : sort;
         list.parentElement.classList.toggle("vet-ranking", ranked);
-        syncSortHeaders(activeSortCol, metricLabel);
-        const usesWindowScroll = getComputedStyle(list).overflowY === "visible";
+        syncSortHeaders(activeSortCol, metricLabel, Boolean(ranked && !target));
+        const usesWindowScroll = listUsesWindowScroll(list);
         const oldTop = usesWindowScroll ? window.scrollY : list.scrollTop;
         list.replaceChildren();
         activeRowEl = null;
@@ -2989,6 +3208,14 @@ const veteranDesk = (() => {
         }
         if (get("minimum-label")) get("minimum-label").textContent = (ranked || fixed) && spark ? "Pair minimum" : "Minimum";
         if (ranked && !target) {
+            clearListMore();
+            if (section) section.classList.remove("has-sheet");
+            if (list && list.parentElement) list.parentElement.classList.remove("has-sheet");
+            syncMobileSheetA11y(get("sheet"), false);
+            expanded = null;
+            mobileSheetTriggerEl = null;
+            pinned = fixed || null;
+            selected = null;
             get("count").textContent = "Choose trainee";
             get("sheet").replaceChildren();
             get("context").replaceChildren();
@@ -3061,7 +3288,7 @@ const veteranDesk = (() => {
             lastRosterFilterKey = rosterFilterKey;
             lastRosterRendered = PAGE_SIZE;
         }
-        disconnectListObserver();
+        clearListMore();
         if (!visible.length && get("error").hidden && !aiCompileErr) {
             const emptyMsg = !roster.length
                 ? "No veterans. Refresh to sync."
@@ -3120,27 +3347,18 @@ const veteranDesk = (() => {
                 list.append(frag);
                 if (shown < visible.length) {
                     const rem = visible.length - shown;
-                    const moreBtn = button("Show more (" + rem + ")", () => {
-                        disconnectListObserver();
-                        moreBtn.remove();
+                    const onMoreRoster = () => {
                         appendRosterChunk();
                         syncScrollbar();
+                    };
+                    const moreBtn = button("Show more (" + rem + ")", () => {
+                        clearListMore();
+                        moreBtn.remove();
+                        onMoreRoster();
                     });
                     moreBtn.className = "text-btn vet-more-btn";
                     list.append(moreBtn);
-                    if (typeof IntersectionObserver === "function") {
-                        const ov = getComputedStyle(list).overflowY;
-                        const rootEl = (ov === "auto" || ov === "scroll") ? list : null;
-                        listObserver = new IntersectionObserver(entries => {
-                            if (entries.some(e => e.isIntersecting)) {
-                                disconnectListObserver();
-                                moreBtn.remove();
-                                appendRosterChunk();
-                                syncScrollbar();
-                            }
-                        }, {root: rootEl, rootMargin: "320px"});
-                        listObserver.observe(moreBtn);
-                    }
+                    attachListObserver(list, moreBtn, onMoreRoster);
                 }
             }
             appendRosterChunk(minTarget);
@@ -3178,7 +3396,10 @@ const veteranDesk = (() => {
         sortByWhitesCount = false;
         reviewRows = [];
         planRevealedForPairs = false;
+        mobileSheetTriggerEl = null;
         $("veterans")?.classList.remove("has-sheet");
+        if (get("list") && get("list").parentElement) get("list").parentElement.classList.remove("has-sheet");
+        syncMobileSheetA11y(get("sheet"), false);
         if (cleanup !== (mode === "cleanup")) {
             filters(false);
         }
@@ -3227,7 +3448,10 @@ const veteranDesk = (() => {
         cleanNoticeState = null;
         sortDir = (!full && cleanup) ? "asc" : "desc";
         sortByWhitesCount = false;
+        mobileSheetTriggerEl = null;
         $("veterans")?.classList.remove("has-sheet");
+        if (get("list") && get("list").parentElement) get("list").parentElement.classList.remove("has-sheet");
+        syncMobileSheetA11y(get("sheet"), false);
         if (!full && cleanup) {
             query = null;
             abortUqlRequest();
@@ -3362,6 +3586,7 @@ const veteranDesk = (() => {
                 } else if (edited) {
                     curAi.uql = edited;
                 }
+                curAi.cached = Boolean(curAi.wasCached && curAi.uql === curAi.originalUql);
             }
             curAi.tweakOpen = false;
             render();
@@ -3400,12 +3625,22 @@ const veteranDesk = (() => {
             }
         }
         if (cleanup && reviewing && !sending) {
+            if (transferConfirmUntil > Date.now()) {
+                clearTransferConfirm();
+                updateTransferButtons();
+                get("transfer")?.focus({preventScroll: true});
+                return true;
+            }
             clearTransferArm();
             clearTransferConfirm();
             reviewing = false;
             reviewRows = [];
             render();
-            (get("review") && !get("review").hidden ? get("review") : get("batch"))?.focus({preventScroll: true});
+            const revBtn = get("review");
+            const returnFocus = (revBtn && !revBtn.hidden && !revBtn.disabled ? revBtn : null)
+                || (get("batch") && !get("batch").hidden ? get("batch") : null)
+                || get("clean");
+            returnFocus?.focus({preventScroll: true});
             return true;
         }
         if (!cleanup && comparing !== null) {
@@ -3474,7 +3709,10 @@ const veteranDesk = (() => {
                 sortByWhitesCount = false;
                 reviewRows = [];
                 planRevealedForPairs = false;
+                mobileSheetTriggerEl = null;
                 $("veterans")?.classList.remove("has-sheet");
+                if (get("list") && get("list").parentElement) get("list").parentElement.classList.remove("has-sheet");
+                syncMobileSheetA11y(get("sheet"), false);
                 if (cleanup !== (wantMode === "cleanup")) {
                     filters(false);
                 }
@@ -3527,7 +3765,7 @@ const veteranDesk = (() => {
             if (!uqlEnabled() || !uql || uqlBusy) return;
             if (!forceShow && (document.activeElement !== code || code.value.trim())) return;
             if (!savedQueries.length) return;
-            hints.append(make("div", "vet-hint-group", "Saved"));
+            hints.append(make("div", "vet-hint-group", "Saved queries"));
             for (const item of savedQueries) {
                 const option = button(item.text, () => applySavedItem(item));
                 option.tabIndex = -1;
@@ -3686,7 +3924,13 @@ const veteranDesk = (() => {
                     hideHints();
                     code.blur();
                 } else {
-                    if (uqlCooldownUntil > Date.now()) return;
+                    if (uqlCooldownUntil > Date.now()) {
+                        const rem = cooldownRemaining();
+                        uqlNetStatus = 429;
+                        uqlNetError = "Wait " + rem + "s before your next prompt.";
+                        renderUqlBar(lastAiCompileErr, lastCompiledLocally, lastLocalUqlText);
+                        return;
+                    }
                     hideHints();
                     translateUql(raw, "");
                 }
@@ -3799,6 +4043,7 @@ const veteranDesk = (() => {
                         } else if (edited) {
                             ai.uql = edited;
                         }
+                        ai.cached = Boolean(ai.wasCached && ai.uql === ai.originalUql);
                         ai.tweakOpen = false;
                         render();
                     }
@@ -3930,6 +4175,7 @@ const veteranDesk = (() => {
                     const edited = rawInput.value.trim();
                     if (edited !== ai.uql) {
                         ai.uql = edited;
+                        ai.cached = Boolean(ai.wasCached && ai.uql === ai.originalUql);
                         render();
                     }
                 }
@@ -3938,6 +4184,16 @@ const veteranDesk = (() => {
         }
     }
     function bind() {
+        const vetRoot = $("veterans");
+        if (vetRoot) {
+            for (const el of [vetRoot, ...vetRoot.querySelectorAll("[aria-labelledby]")]) {
+                const ref = el.getAttribute("aria-labelledby");
+                if (ref && !ref.split(/\s+/).every(id => document.getElementById(id))) {
+                    el.removeAttribute("aria-labelledby");
+                    if (!el.getAttribute("aria-label")) el.setAttribute("aria-label", "Veterans");
+                }
+            }
+        }
         const statusInit = get("status");
         if (statusInit && !allStatusOptions.length) {
             allStatusOptions = [...statusInit.options].map(o => ({value: o.value, text: o.textContent}));
@@ -3948,19 +4204,82 @@ const veteranDesk = (() => {
         }
         compact.addEventListener("change", () => {
             expanded = null;
+            mobileSheetTriggerEl = null;
             $("veterans")?.classList.remove("has-sheet");
+            if (get("list") && get("list").parentElement) get("list").parentElement.classList.remove("has-sheet");
+            syncMobileSheetA11y(get("sheet"), false);
             if (!cleanup && roster) render();
             syncScrollbar();
         });
         narrowPhone.addEventListener("change", () => {
             updatePickers();
+            syncCodePlaceholder();
+        });
+        stackedPair.addEventListener("change", () => {
+            const sheet = get("sheet");
+            if (!sheet) return;
+            for (const head of sheet.querySelectorAll(".vet-branch-head")) {
+                head.hidden = !stackedPair.matches;
+            }
         });
         window.addEventListener("resize", () => {
             syncScrollbar();
+            syncCodePlaceholder();
             resizePromptBox();
             const curAi = aiStates[modeName()];
             if (curAi && curAi.tweakOpen) resizeUqlRaw();
         }, {passive: true});
+        document.addEventListener("keydown", event => {
+            const section = $("veterans");
+            const utilPanel = $("utilities-panel");
+            if (!section || section.hidden || (utilPanel && (utilPanel.hidden || utilPanel.inert || utilPanel.style.display === "none"))) return;
+            const dailyPicker = $("daily-picker");
+            if (dailyPicker && dailyPicker.open) return;
+            const keyEditor = $("keybar-editor");
+            if (keyEditor && !keyEditor.hidden) return;
+            const parentModal = $("parent-turn-modal");
+            if (parentModal && !parentModal.hidden) return;
+            if (event.key === "Escape") {
+                if (!event.defaultPrevented && dismiss()) {
+                    event.preventDefault();
+                }
+                return;
+            }
+            if (event.key !== "Tab") return;
+            if (compact.matches && !cleanup && expanded && section.classList.contains("has-sheet")) {
+                const sheet = get("sheet");
+                const focusables = getFocusableElements(sheet);
+                if (!focusables.length) return;
+                const first = focusables[0];
+                const last = focusables[focusables.length - 1];
+                if (event.shiftKey) {
+                    if (document.activeElement === first || !sheet.contains(document.activeElement)) {
+                        event.preventDefault();
+                        last.focus({preventScroll: true});
+                    }
+                } else if (document.activeElement === last || !sheet.contains(document.activeElement)) {
+                    event.preventDefault();
+                    first.focus({preventScroll: true});
+                }
+                return;
+            }
+            if (cleanup && reviewing && !sending) {
+                const cleanRoot = get("cleanup");
+                const focusables = getFocusableElements(cleanRoot);
+                if (!focusables.length) return;
+                const first = focusables[0];
+                const last = focusables[focusables.length - 1];
+                if (event.shiftKey) {
+                    if (document.activeElement === first || !cleanRoot.contains(document.activeElement)) {
+                        event.preventDefault();
+                        last.focus({preventScroll: true});
+                    }
+                } else if (document.activeElement === last || !cleanRoot.contains(document.activeElement)) {
+                    event.preventDefault();
+                    first.focus({preventScroll: true});
+                }
+            }
+        });
         document.addEventListener("pointerdown", event => {
             const section = $("veterans");
             if (!section || section.hidden) return;
@@ -4004,6 +4323,7 @@ const veteranDesk = (() => {
                 }
             });
         }
+        if (get("uql-pin-btn")) get("uql-pin-btn").textContent = "Pin";
         render();
         if (get("filter")) get("filter").onclick = () => filters(get("filters").hidden);
         if (get("reset")) get("reset").onclick = () => reset(false);
@@ -4101,7 +4421,11 @@ const veteranDesk = (() => {
                 reviewing = false;
                 reviewRows = [];
                 render();
-                (get("review") && !get("review").hidden ? get("review") : get("batch"))?.focus({preventScroll: true});
+                const revBtn = get("review");
+                const returnFocus = (revBtn && !revBtn.hidden && !revBtn.disabled ? revBtn : null)
+                    || (get("batch") && !get("batch").hidden ? get("batch") : null)
+                    || get("clean");
+                returnFocus?.focus({preventScroll: true});
             };
         }
         if (get("cancel")) {
@@ -4114,7 +4438,7 @@ const veteranDesk = (() => {
                 reviewing = false;
                 reviewRows = [];
                 render();
-                get("batch")?.focus({preventScroll: true});
+                (get("batch") && !get("batch").hidden ? get("batch") : get("clean"))?.focus({preventScroll: true});
             };
         }
         const transferBtn = get("transfer");
@@ -4156,7 +4480,7 @@ const veteranDesk = (() => {
                     sortByWhitesCount = false;
                     if (!el.value) abortUqlRequest();
                     const wasCleanup = cleanup;
-                    const openPairs = Boolean(el.value) && (ranked || pendingPairs);
+                    const openPairs = ranked || (Boolean(el.value) && pendingPairs);
                     if (openPairs && wasCleanup) {
                         if (uqlEnabled()) {
                             queries.cleanup = get("code").value;
@@ -4188,7 +4512,7 @@ const veteranDesk = (() => {
                     syncModeSelectOptions();
                     if (el.value && !cleanup) {
                         sortEl.value = "affinity";
-                    } else if (wasAffinity) {
+                    } else if (wasAffinity && !ranked) {
                         sortEl.value = "rating";
                     }
                     resizePromptBox();
@@ -4201,7 +4525,7 @@ const veteranDesk = (() => {
         }
     }
     function clear() {
-        disconnectListObserver();
+        clearListMore();
         disconnectCleanupObserver();
         clearCopyUqlTimer();
         clearRawDebounce();
@@ -4211,6 +4535,8 @@ const veteranDesk = (() => {
         uqlCooldownUntil = 0;
         dockSheet();
         expanded = null;
+        mobileSheetTriggerEl = null;
+        syncMobileSheetA11y(get("sheet"), false);
         undoMark = null;
         cleanNoticeState = null;
         pinClearedNotice = "";
@@ -4251,7 +4577,10 @@ const veteranDesk = (() => {
             get("capacity").classList.remove("is-at-cap", "is-near-cap");
         }
         if (get("spark")) get("spark").length = 1;
-        if (get("space")) get("space").replaceChildren();
+        if (get("space")) {
+            get("space").replaceChildren();
+            delete get("space").dataset.sig;
+        }
         if (get("clean-notice")) {
             get("clean-notice").replaceChildren();
             get("clean-notice").hidden = true;
@@ -4267,6 +4596,8 @@ const veteranDesk = (() => {
         const stamp = summaryStamp();
         if (roster && !fresh && lastSummaryStamp === stamp) {
             if (cleanup) updateTransferButtons();
+            syncCodePlaceholder();
+            syncScrollbar();
             return {ok: true};
         }
         const epoch = ++generation;

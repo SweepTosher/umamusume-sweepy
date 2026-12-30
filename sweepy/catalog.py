@@ -415,6 +415,8 @@ class Catalog:
         circle_user = circle_data.get("circle_user") if isinstance(circle_data.get("circle_user"), dict) else {}
         circle_id = _as_int(circle_info.get("circle_id") or circle_user.get("circle_id") or circle_data.get("circle_id"), 0)
         return {
+            "trainer_name": str(user_info.get("name") or ""),
+            "viewer_id": _as_int(user_info.get("viewer_id"), 0),
             "carats_free": carats_free,
             "carats_paid": carats_paid,
             "carats_total": carats_free + carats_paid,

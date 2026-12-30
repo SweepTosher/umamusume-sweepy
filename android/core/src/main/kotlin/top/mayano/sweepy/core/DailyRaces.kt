@@ -64,6 +64,7 @@ internal class DailyRaces(assets: AssetSource, private val onRunningChanged: (Bo
     private var step = ""
     @Volatile private var match = ""
     private val results = linkedMapOf<String, Any?>()
+    private var totalTasks = 0
     private val history = ArrayList<Map<String, Any?>>()
     private var lastConfig: Map<String, Any?> = normalizeDailyConfig(null)
 
@@ -85,6 +86,7 @@ internal class DailyRaces(assets: AssetSource, private val onRunningChanged: (Bo
             "status" to status,
             "last_action" to action,
             "results" to results.toMap(),
+            "total_tasks" to totalTasks,
             "history" to history.map { it.toMap() },
             "config" to lastConfig.toMap(),
             "error" to error,
@@ -150,6 +152,7 @@ internal class DailyRaces(assets: AssetSource, private val onRunningChanged: (Bo
             client.timing?.beginRun("dailies")
             val session = DailySession(client, normCfg, LinkedHashMap(StateStripper.unwrapData(account)), onAccountRefresh)
             results.clear()
+            totalTasks = selected.size
             history.clear()
             lastConfig = normCfg
             error = null

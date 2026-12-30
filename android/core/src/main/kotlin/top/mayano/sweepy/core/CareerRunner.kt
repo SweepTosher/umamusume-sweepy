@@ -168,6 +168,7 @@ class CareerRunner(
             "running" to _running,
             "finished" to _finished,
             "stopped" to _stopped,
+            "stop_requested" to (_running && stopRequested.get()),
             "status" to _status,
             "error" to _error,
             "last_error" to _error,

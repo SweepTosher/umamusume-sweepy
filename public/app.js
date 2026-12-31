@@ -119,6 +119,7 @@ const state = {
     scorePendingSaves: 0,
     scoreSaveError: "",
     loopConfig: null,
+    loopConfirmedConfig: null,
     loopSeq: 0,
     loopInvalid: false,
     whitelistFiltersOpen: false,
@@ -242,7 +243,6 @@ const DEFAULT_SCENARIOS = [
         models: [
             { id: "scoremaxxer", label: "Scoremaxxer", unlocked: true },
             { id: "parent_farmer", label: "Parent Farmer", unlocked: true },
-            { id: "ace_factory", label: "Ace Factory", unlocked: false },
         ],
     },
 ];
@@ -1227,10 +1227,7 @@ function setToggle(id, on) {
         node.classList.toggle("btn-brass", on);
         node.classList.toggle("btn-quiet", !on);
     }
-    const stateNode = node.querySelector(".toggle-state");
-    if (stateNode) {
-        stateNode.textContent = on ? "On" : "Off";
-    }
+
 }
 
 function pill(label, value, tone) {
@@ -1602,7 +1599,10 @@ function defaultLoopConfig() {
 }
 
 function getScoreConfig(session) {
-    const raw = (state.scoreConfig || (session && session.score_config)) || {};
+    return normalizeScoreConfig(state.scoreConfig || session?.score_config || {});
+}
+
+function normalizeScoreConfig(raw) {
     const masks = [...PARENT_FULL_MASKS];
     if (Array.isArray(raw.filter_masks)) {
         for (let i = 0; i < PARENT_ROW_WIDTHS.length; i += 1) {
@@ -1647,7 +1647,10 @@ function cloneScoreConfig(cfg) {
 }
 
 function getLoopConfig(session) {
-    const raw = (state.loopConfig || (session && session.loop_config)) || {};
+    return normalizeLoopConfig(state.loopConfig || session?.loop_config || {});
+}
+
+function normalizeLoopConfig(raw) {
     const loRaw = Number(raw.rest_min_minutes);
     const hiRaw = Number(raw.rest_max_minutes);
     const lo = Number.isFinite(loRaw) ? Math.max(0, Math.min(120, loRaw)) : 1.0;
@@ -1685,14 +1688,17 @@ function summarizeScoreSkillConfig(cfg, narrowedRows) {
     if (cfg.purchase_mode === "whitelist") {
         const k = (cfg.skill_whitelist || []).length;
         const base = k > 0 ? `Whitelist (${k})` : "Whitelist";
-        if (!cfg.fallback_scoremax) return `${base} · Whitelist only`;
-        return n === 0 ? `${base} · Then scoremax (all Any)` : `${base} · Filtered scoremax (${n})`;
+        if (!cfg.fallback_scoremax) return base + " only";
+        return n ? base + " · " + n + " filters" : base;
     }
-    return n === 0 ? "Auto · True scoremax (all Any)" : `Auto · Filtered (${n} narrowed)`;
+    return n ? "Auto · " + n + " filters" : "Auto";
 }
 
 function getParentConfig(session) {
-    const raw = (state.parentConfig || (session && session.parent_config)) || {};
+    return normalizeParentConfig(state.parentConfig || session?.parent_config || {});
+}
+
+function normalizeParentConfig(raw) {
     const masks = [...PARENT_FULL_MASKS];
     if (Array.isArray(raw.filter_masks)) {
         for (let i = 0; i < PARENT_ROW_WIDTHS.length; i += 1) {
@@ -2352,24 +2358,16 @@ async function saveParentConfig(patch) {
     state.parentPendingSaves += 1;
     try {
         const res = await saveSetting("/api/settings/parent", next);
-        if (seq !== state.parentSeq) {
-            return;
-        }
+        const confirmed = normalizeParentConfig(res?.parent_config || next);
+        state.parentConfirmedConfig = cloneParentConfig(confirmed);
+        if (seq !== state.parentSeq) return;
         state.parentSaveError = "";
-        if (res && res.parent_config) {
-            const confirmed = cloneParentConfig(getParentConfig({ parent_config: res.parent_config }));
-            state.parentConfig = confirmed;
-            state.parentConfirmedConfig = cloneParentConfig(confirmed);
-            if (state.session) {
-                state.session.parent_config = confirmed;
-            }
-            state.parentCalRenderSig = "";
-            renderParentPanel(state.session);
-            renderRunner((state.session || {}).runner);
-            updatePlannerShortcut();
-        } else {
-            state.parentConfirmedConfig = cloneParentConfig(next);
-        }
+        state.parentConfig = confirmed;
+        if (state.session) state.session.parent_config = confirmed;
+        state.parentCalRenderSig = "";
+        renderParentPanel(state.session);
+        renderRunner((state.session || {}).runner);
+        updatePlannerShortcut();
     } catch (error) {
         if (seq === state.parentSeq) {
             const rollback = cloneParentConfig(state.parentConfirmedConfig || prev);
@@ -2428,21 +2426,15 @@ async function saveScoreConfig(patch) {
     state.scorePendingSaves += 1;
     try {
         const res = await saveSetting("/api/settings/score", next);
+        const confirmed = normalizeScoreConfig(res?.score_config || next);
+        state.scoreConfirmedConfig = cloneScoreConfig(confirmed);
         if (seq !== state.scoreSeq) return;
         state.scoreSaveError = "";
-        if (res && res.score_config) {
-            const confirmed = cloneScoreConfig(getScoreConfig({ score_config: res.score_config }));
-            state.scoreConfig = confirmed;
-            state.scoreConfirmedConfig = cloneScoreConfig(confirmed);
-            if (state.session) {
-                state.session.score_config = confirmed;
-            }
-            renderParentPanel(state.session);
-            renderRunner((state.session || {}).runner);
-            updatePlannerShortcut();
-        } else {
-            state.scoreConfirmedConfig = cloneScoreConfig(next);
-        }
+        state.scoreConfig = confirmed;
+        if (state.session) state.session.score_config = confirmed;
+        renderParentPanel(state.session);
+        renderRunner((state.session || {}).runner);
+        updatePlannerShortcut();
     } catch (error) {
         if (seq === state.scoreSeq) {
             const rollback = cloneScoreConfig(state.scoreConfirmedConfig || prev);
@@ -2796,7 +2788,6 @@ function renderParentTurnModal(session, opts) {
             btn.disabled = empty;
             btn.classList.toggle("is-selected", active);
             btn.setAttribute("aria-pressed", String(active));
-            btn.title = empty ? `No ${gi.label} races this turn` : "";
         });
     }
 
@@ -3023,7 +3014,6 @@ function renderParentTurnModal(session, opts) {
         const gGrade = APT_GRADES[sc.gApt] || "?";
         const dGrade = APT_GRADES[sc.dApt] || "?";
         const aptBox = make("div", `parent-pick-apt${incompat ? " is-warn" : ""}`);
-        aptBox.title = `Surface ${gGrade}, Distance ${dGrade}`;
         const srApt = make("span", "sr-only", `Surface ${gGrade}, Distance ${dGrade}`);
         const gSpan = make("span", sc.gApt >= minApt ? "apt-ok" : "apt-bad", gGrade);
         gSpan.setAttribute("aria-hidden", "true");
@@ -3327,7 +3317,7 @@ function parentSkillRow(skill, picked, query, showIncludes) {
         for (let prev = state.parentShop && state.parentShop.get(skill.lower); prev; prev = state.parentShop.get(prev.lower)) {
             required.unshift(prev.name);
         }
-        if (required.length) subParts.push("incl. " + required.join(", "));
+        if (required.length) subParts.push("Includes " + required.join(", "));
     }
     if (subParts.length) {
         text.append(make("small", "", subParts.join(" · ")));
@@ -3346,7 +3336,6 @@ function buildPriorityQueueRow(skill, rankIdx, totalCount, tier, running) {
 
     const grip = make("span", "pq-grip", "⋮⋮");
     grip.setAttribute("aria-hidden", "true");
-    grip.title = running ? "" : "Drag to reorder";
 
     const rank = make("span", "pq-rank", "#" + (rankIdx + 1));
 
@@ -3362,7 +3351,7 @@ function buildPriorityQueueRow(skill, rankIdx, totalCount, tier, running) {
     for (let prev = state.parentShop && state.parentShop.get(skill.lower); prev; prev = state.parentShop.get(prev.lower)) {
         required.unshift(prev.name);
     }
-    if (required.length) metaParts.push("incl. " + required.join(", "));
+    if (required.length) metaParts.push("Includes " + required.join(", "));
     if (metaParts.length) {
         copy.append(make("span", "pq-meta", metaParts.join(" · ")));
     }
@@ -3373,10 +3362,7 @@ function buildPriorityQueueRow(skill, rankIdx, totalCount, tier, running) {
     tierBtn.dataset.pqId = String(skill.id);
     tierBtn.dataset.tier = String(tier);
     tierBtn.disabled = running;
-    tierBtn.title = running
-        ? (SKILL_TIER_FULL[tier] || "High") + " priority"
-        : "Priority: " + (SKILL_TIER_FULL[tier] || "High") + " · Click to cycle (Must / High / Normal)";
-    tierBtn.setAttribute("aria-label", skill.name + " priority " + (SKILL_TIER_FULL[tier] || "High") + ", click to change");
+    tierBtn.setAttribute("aria-label", skill.name + " priority " + (SKILL_TIER_FULL[tier] || "High") + ", change priority");
 
     const acts = make("div", "pq-acts");
     const upBtn = make("button", "pq-act-btn", "↑");
@@ -3384,7 +3370,6 @@ function buildPriorityQueueRow(skill, rankIdx, totalCount, tier, running) {
     upBtn.dataset.pqAct = "up";
     upBtn.dataset.pqId = String(skill.id);
     upBtn.disabled = running || rankIdx === 0;
-    upBtn.title = "Move up";
     upBtn.setAttribute("aria-label", "Move " + skill.name + " up");
 
     const downBtn = make("button", "pq-act-btn", "↓");
@@ -3392,7 +3377,6 @@ function buildPriorityQueueRow(skill, rankIdx, totalCount, tier, running) {
     downBtn.dataset.pqAct = "down";
     downBtn.dataset.pqId = String(skill.id);
     downBtn.disabled = running || rankIdx >= totalCount - 1;
-    downBtn.title = "Move down";
     downBtn.setAttribute("aria-label", "Move " + skill.name + " down");
 
     const rmBtn = make("button", "pq-act-btn is-rm", "×");
@@ -3400,7 +3384,6 @@ function buildPriorityQueueRow(skill, rankIdx, totalCount, tier, running) {
     rmBtn.dataset.pqAct = "remove";
     rmBtn.dataset.pqId = String(skill.id);
     rmBtn.disabled = running;
-    rmBtn.title = "Remove " + skill.name;
     rmBtn.setAttribute("aria-label", "Remove " + skill.name);
 
     acts.append(upBtn, downBtn, rmBtn);
@@ -3465,7 +3448,6 @@ function parentCatalogRows(query, fitInfo) {
                     const level = make("button", "parent-double", "◎ +");
                     level.type = "button";
                     level.dataset.skill = String(skill.id);
-                    level.title = skill.name;
                     level.setAttribute("aria-label", skill.name);
                     family.classList.add("has-double");
                     family.append(level);
@@ -3528,10 +3510,6 @@ function renderParentShop(cfg, running) {
     const input = $("parent-extra");
     if (document.activeElement !== input) input.value = String(cfg.extra_skills);
     input.disabled = running;
-    const extraHint = $("parent-extra-hint");
-    if (extraHint) {
-        extraHint.textContent = cfg.extra_skills > 0 ? "After queue" : "Queue only";
-    }
     for (const button of $("parent-extra-line").querySelectorAll("[data-step]")) {
         button.disabled = running || (button.dataset.step === "-1" ? cfg.extra_skills === 0 : cfg.extra_skills === 99);
     }
@@ -3544,9 +3522,9 @@ function renderParentShop(cfg, running) {
     const fitsBtn = $("parent-shop-fits");
     if (fitsBtn) {
         fitsBtn.hidden = !fitInfo.available;
+        fitsBtn.setAttribute("aria-label", fitInfo.available ? "Fits trainee, " + fitInfo.label : "Fits trainee");
         const fitsActive = Boolean(state.parentFitsOnly && fitInfo.available);
         fitsBtn.setAttribute("aria-pressed", String(fitsActive));
-        fitsBtn.title = fitInfo.available ? ("Show skills fitting " + fitInfo.label) : "";
     }
     for (const button of $("parent-types").querySelectorAll("button[data-effect]")) {
         button.setAttribute("aria-pressed", String(state.parentEffect === Number(button.dataset.effect)));
@@ -3554,14 +3532,7 @@ function renderParentShop(cfg, running) {
     const isScore = isScoreSkillMode();
     $("parent-selected-count").textContent = orderedIds.length;
     let totalSp = 0;
-    let nMust = 0;
-    let nHigh = 0;
-    let nNorm = 0;
     for (const id of orderedIds) {
-        const t = getSkillPriority(prios, id);
-        if (t === 1) nMust += 1;
-        else if (t === 2) nHigh += 1;
-        else nNorm += 1;
         const sk = state.parentShop && state.parentShop.get(id);
         totalSp += computeSkillChainSp(sk);
     }
@@ -3569,25 +3540,15 @@ function renderParentShop(cfg, running) {
     if (spEstEl) {
         spEstEl.hidden = !orderedIds.length || totalSp <= 0;
         spEstEl.textContent = totalSp > 0 ? ("~" + totalSp.toLocaleString() + " SP") : "";
-        spEstEl.title = "Estimated base SP before hint discounts";
-    }
-    const hintLine = $("pq-hint-line");
-    if (hintLine) {
-        hintLine.hidden = !orderedIds.length;
+        spEstEl.setAttribute("aria-label", "Estimated SP before hints: " + totalSp);
     }
     const zeroBuyWarn = orderedIds.length === 0 && !cfg.fallback_scoremax && (isScore || cfg.extra_skills === 0);
     const selLabel = $("parent-selected-label");
     if (selLabel) {
         if (orderedIds.length) {
-            const tierBits = [];
-            if (nMust) tierBits.push(nMust + " Must");
-            if (nHigh) tierBits.push(nHigh + " High");
-            if (nNorm) tierBits.push(nNorm + " Norm");
-            selLabel.textContent = `Queue · ${orderedIds.length} (${tierBits.join(", ")})`;
+            selLabel.textContent = "Priority (" + orderedIds.length + ")";
         } else {
-            selLabel.textContent = zeroBuyWarn
-                ? "Queue empty (bot buys none)"
-                : (cfg.fallback_scoremax ? "Queue empty · fallback will scoremax" : "Queue empty");
+            selLabel.textContent = zeroBuyWarn ? "No skills will be bought" : "No skills selected";
         }
         selLabel.classList.toggle("is-warn", zeroBuyWarn);
     }
@@ -3596,8 +3557,7 @@ function renderParentShop(cfg, running) {
         const missingEv = isScore ? [] : getMissingEventTargetSkills(cfg);
         syncEvBtn.hidden = isScore || running || !missingEv.length;
         if (missingEv.length) {
-            syncEvBtn.textContent = "+ " + missingEv.length + " from events";
-            syncEvBtn.title = "Add " + missingEv.length + " Event Choices target skill" + (missingEv.length === 1 ? "" : "s") + " to priority queue";
+            syncEvBtn.textContent = "Add " + missingEv.length + " from events";
         }
         const picksHead = syncEvBtn.closest(".parent-picks-head");
         if (picksHead) {
@@ -3613,28 +3573,18 @@ function renderParentShop(cfg, running) {
     const shopLoaded = Boolean(state.parentShop && state.parentShop.size > 0);
     const selection = JSON.stringify([state.selectedMode, orderedIds, prios, cfg.extra_skills || 0, cfg.fallback_scoremax !== false, running, shopLoaded ? 1 : 0]);
     if (picks.dataset.selection !== selection) {
-        const preview = $("parent-preview");
         const top = picks.scrollTop;
-        preview.replaceChildren();
-        let previewCount = 0;
         const rows = document.createDocumentFragment();
         orderedIds.forEach((id, idx) => {
             const skill = (state.parentShop && state.parentShop.get(id)) || { id, name: "Skill " + id };
             const tier = getSkillPriority(prios, id);
             const row = buildPriorityQueueRow(skill, idx, orderedIds.length, tier, running);
             rows.append(row);
-            if (skill.icon && previewCount < 3) {
-                preview.append(parentSkillIcon(skill.icon));
-                previewCount += 1;
-            }
         });
-        if (orderedIds.length > previewCount) {
-            preview.append(make("span", "parent-preview-more", "+" + (orderedIds.length - previewCount)));
-        }
         if (!orderedIds.length) {
             const emptyTxt = zeroBuyWarn
-                ? "No skills queued (bot buys none)"
-                : (cfg.fallback_scoremax ? "Click skills on the left to queue them by priority. Leftover SP will scoremax." : "Click skills on the left to build your priority queue.");
+                ? "No skills will be bought."
+                : "No skills selected";
             rows.append(make("span", zeroBuyWarn ? "empty is-warn" : "empty", emptyTxt));
         }
         picks.replaceChildren(rows);
@@ -3683,7 +3633,8 @@ function renderParentShop(cfg, running) {
     }
     if (shopCountEl) {
         const cnt = Number(list.dataset.matchCount || 0);
-        shopCountEl.textContent = cnt > 0 ? `${cnt} skill${cnt === 1 ? "" : "s"}` : "";
+        const filtered = query || state.parentRarity || state.parentEffect || fitsSig !== "0";
+        shopCountEl.textContent = filtered && cnt > 0 ? `${cnt} skill${cnt === 1 ? "" : "s"}` : "";
     }
     const coveredByMap = new Map();
     for (const id of orderedIds) {
@@ -3706,20 +3657,12 @@ function renderParentShop(cfg, running) {
             if (row.dataset.covered !== coveredStr) row.dataset.covered = coveredStr;
             if (isCovered) {
                 row.dataset.coveredBy = String(covering.id);
-                row.removeAttribute("aria-disabled");
-                row.title = running
-                    ? ("Included by " + covering.name)
-                    : ("Included by " + covering.name + " · click to select only this tier");
+                row.setAttribute("aria-description", "Included with " + covering.name);
             } else {
                 delete row.dataset.coveredBy;
-                row.removeAttribute("aria-disabled");
-                if (row.classList.contains("parent-double")) {
-                    const sk = state.parentShop.get(id);
-                    row.title = sk ? sk.name : "";
-                } else {
-                    row.title = "";
-                }
+                row.removeAttribute("aria-description");
             }
+            row.removeAttribute("aria-disabled");
             if (row.classList.contains("parent-double")) {
                 const rankN = rankMap.get(id);
                 row.textContent = isCovered ? "◎ incl." : (isPicked ? ("◎ #" + rankN) : "◎ +");
@@ -3745,92 +3688,6 @@ function renderParentShop(cfg, running) {
         }
         list.dataset.selection = selection;
     }
-}
-
-function summarizeNarrowedConditionsBrief(cfg, filterRows) {
-    if (!cfg || !Array.isArray(cfg.filter_masks) || !Array.isArray(filterRows)) return "";
-    const parts = [];
-    const byIdx = new Map(filterRows.map((r) => [Number(r.row), r]));
-    for (const rIdx of [4, 1, 3, 5, 6, 7, 8, 2, 0]) {
-        const row = byIdx.get(rIdx);
-        if (!row) continue;
-        const full = PARENT_FULL_MASKS[rIdx];
-        const mask = Number(cfg.filter_masks[rIdx] || full);
-        if (mask === full) continue;
-        const labels = (row.options || [])
-            .filter((o) => (mask & (1 << Number(o.bit))) !== 0)
-            .map((o) => sanitizeText(o.label || ""));
-        if (labels.length > 0 && labels.length <= 3) {
-            parts.push(labels.join("/"));
-        } else if (labels.length > 3) {
-            parts.push(`${labels.length} ${row.label || "items"}`);
-        }
-    }
-    return parts.slice(0, 4).join(" · ") + (parts.length > 4 ? ` (+${parts.length - 4})` : "");
-}
-
-function renderSkillPipeline(cfg, narrowedRows, isScore, filterRows) {
-    const bar = $("skill-pipeline-bar");
-    if (!bar) return;
-    const mode = cfg.purchase_mode || "auto";
-    const fallbackOn = cfg.fallback_scoremax !== false;
-    const prios = cfg.skill_priorities || {};
-    const orderedIds = orderWhitelistByPriority(cfg.skill_whitelist || [], prios);
-    const blCount = (cfg.skill_blacklist || []).length;
-    const frag = document.createDocumentFragment();
-    const addStep = (cls, text) => {
-        if (frag.childNodes.length > 1) {
-            frag.append(make("span", "pipe-arrow", "→"));
-        }
-        frag.append(make("span", "pipe-step " + cls, text));
-    };
-    frag.append(make("span", "pipe-kicker", "Turn 78 plan"));
-    if (mode === "manual") {
-        addStep("is-stop", "Pause at Turn 78 · buy skills in-game");
-    } else if (mode === "auto") {
-        if (!isScore && !fallbackOn) {
-            addStep("is-stop", "End scoremax off · keep leftover SP");
-        } else if (narrowedRows === 0) {
-            addStep("is-scoremax", "1. Scoremax all hinted skills (all Any)");
-        } else {
-            const brief = summarizeNarrowedConditionsBrief(cfg, filterRows);
-            addStep("is-filtered", brief ? ("1. Scoremax matching " + brief) : (`1. Scoremax (${narrowedRows} filters)`));
-        }
-        if (blCount > 0 && (isScore || fallbackOn)) {
-            frag.append(make("span", "pipe-step is-excl", `${blCount} excluded`));
-        }
-    } else {
-        let stepNum = 1;
-        let nMust = 0;
-        let nHigh = 0;
-        let nNorm = 0;
-        for (const id of orderedIds) {
-            const t = getSkillPriority(prios, id);
-            if (t === 1) nMust += 1;
-            else if (t === 2) nHigh += 1;
-            else nNorm += 1;
-        }
-        if (nMust > 0) addStep("is-must", `${stepNum++}. Must (${nMust})`);
-        if (nHigh > 0) addStep("is-high", `${stepNum++}. High (${nHigh})`);
-        if (nNorm > 0) addStep("is-norm", `${stepNum++}. Norm (${nNorm})`);
-        if (orderedIds.length === 0) {
-            addStep("is-stop", "Queue empty");
-        }
-        if (fallbackOn) {
-            if (narrowedRows === 0) {
-                addStep("is-scoremax", `${stepNum}. Scoremax leftover (all Any)`);
-            } else {
-                const brief = summarizeNarrowedConditionsBrief(cfg, filterRows);
-                addStep("is-filtered", brief ? (`${stepNum}. Scoremax (${brief})`) : (`${stepNum}. Scoremax (${narrowedRows} filters)`));
-            }
-            if (blCount > 0) {
-                frag.append(make("span", "pipe-step is-excl", `${blCount} excluded`));
-            }
-        } else {
-            addStep("is-stop", "Stop (keep leftover SP)");
-        }
-    }
-    bar.replaceChildren(frag);
 }
 
 function renderSkillBlacklist(cfg, running, isScore) {
@@ -4002,13 +3859,6 @@ function renderParentPreferences(session, cfg, running, narrowedRows) {
             button.disabled = running;
             button.setAttribute("aria-checked", String(selected));
             button.tabIndex = selected ? 0 : -1;
-            if (key === "running_style") {
-                button.title = running
-                    ? "Stop active run to change running style"
-                    : (index === 0 ? "Bot picks style per race" : "");
-            } else {
-                button.title = running ? "Stop active run to change skill purchases" : "";
-            }
             const grade = button.querySelector(".parent-apt-grade");
             if (grade) {
                 const rank = Number(grades && grades[index - 1]);
@@ -4039,6 +3889,7 @@ function renderParentPreferences(session, cfg, running, narrowedRows) {
         if (styleWarn.textContent !== warnText) {
             styleWarn.textContent = warnText;
         }
+        if (isLow && styleWarn.hidden) $("parent-setup-toggle").setAttribute("aria-expanded", "true");
         styleWarn.hidden = !isLow;
         styleWarn.classList.toggle("is-active", isLow);
         styleWarn.setAttribute("role", "status");
@@ -4060,102 +3911,25 @@ function renderParentPreferences(session, cfg, running, narrowedRows) {
     const fbLine = $("skill-fallback-line");
     const fbBtn = $("skill-fallback-btn");
     const fbLbl = $("skill-fallback-label");
-    const scopePill = $("skill-scope-pill");
     const editFiltersBtn = $("skill-edit-filters-btn");
     if (fbLine) {
-        fbLine.hidden = cfg.purchase_mode === "manual";
+        fbLine.hidden = cfg.purchase_mode === "manual" || (isScore && cfg.purchase_mode === "auto");
     }
     if (fbBtn && fbLbl) {
         const hideToggle = isScore && cfg.purchase_mode === "auto";
         fbBtn.hidden = hideToggle;
         fbBtn.disabled = running;
         fbBtn.setAttribute("aria-checked", String(fallbackOn));
-        const stNode = fbBtn.querySelector(".toggle-state");
-        if (stNode) stNode.textContent = fallbackOn ? "On" : "Off";
-        fbLbl.textContent = cfg.purchase_mode === "whitelist" ? "Then scoremax" : "End scoremax";
-        fbBtn.title = cfg.purchase_mode === "whitelist"
-            ? "Buy all whitelist skills first, then scoremax leftover SP within Auto conditions"
-            : "Spend leftover SP at career end maximizing rating within Auto conditions";
-    }
-    const canEditWhitelistFilters = Boolean(cfg.purchase_mode === "whitelist" && fallbackOn);
-    if (scopePill) {
-        let scopeTxt = "";
-        let scopeCls = "skill-scope-pill";
-        if (cfg.purchase_mode === "auto") {
-            if (!isScore && !fallbackOn) {
-                scopeTxt = "No end scoremax";
-                scopeCls += " is-off";
-            } else if (narrowedRows === 0) {
-                scopeTxt = "True scoremax · all Any";
-                scopeCls += " is-true-scoremax";
-            } else {
-                scopeTxt = `Filtered scoremax · ${narrowedRows} narrowed`;
-                scopeCls += " is-filtered";
-            }
-        } else if (cfg.purchase_mode === "whitelist" && !fallbackOn) {
-            scopeTxt = "Queue only";
-            scopeCls += " is-off";
-        }
-        scopePill.textContent = scopeTxt;
-        scopePill.className = scopeCls;
-        scopePill.hidden = !scopeTxt || canEditWhitelistFilters;
+        fbLbl.textContent = cfg.purchase_mode === "whitelist" ? "Spend leftover SP" : "Buy at finish";
     }
     if (editFiltersBtn) {
-        editFiltersBtn.hidden = !canEditWhitelistFilters;
-        if (canEditWhitelistFilters) {
-            const caret = state.whitelistFiltersOpen ? "▴" : "▾";
-            const scopePrefix = narrowedRows === 0
-                ? "Fallback: all Any"
-                : `Fallback: ${narrowedRows} ${narrowedRows === 1 ? "filter" : "filters"}`;
-            editFiltersBtn.textContent = `${scopePrefix} · ${state.whitelistFiltersOpen ? "Hide" : "Conditions"} ${caret}`;
-            editFiltersBtn.classList.toggle("is-true-scoremax", narrowedRows === 0 && !state.whitelistFiltersOpen);
-        }
-        editFiltersBtn.setAttribute("aria-expanded", String(Boolean(canEditWhitelistFilters && state.whitelistFiltersOpen)));
+        editFiltersBtn.hidden = cfg.purchase_mode !== "whitelist" || !fallbackOn;
+        const expanded = !editFiltersBtn.hidden && state.whitelistFiltersOpen;
+        const count = narrowedRows ? " (" + narrowedRows + ")" : "";
+        editFiltersBtn.textContent = "Conditions" + count + (expanded ? " ▴" : " ▾");
+        editFiltersBtn.setAttribute("aria-expanded", String(expanded));
     }
-    const catalog = state.parentCatalog || (session && session.parent_catalog) || {};
-    const filterRows = Array.isArray(catalog.filter_rows) ? catalog.filter_rows : [];
-    renderSkillPipeline(cfg, narrowedRows, isScore, filterRows);
     renderSkillBlacklist(cfg, running, isScore);
-    const manualSaved = $("parent-manual-saved");
-    if (manualSaved) {
-        if (cfg.purchase_mode === "manual") {
-            const links = [];
-            if (narrowedRows > 0) {
-                links.push({
-                    mode: "auto",
-                    label: narrowedRows + " Auto " + (narrowedRows === 1 ? "condition" : "conditions"),
-                });
-            }
-            const wlCount = (cfg.skill_whitelist || []).length;
-            if (wlCount > 0) {
-                links.push({
-                    mode: "whitelist",
-                    label: wlCount + " Whitelist " + (wlCount === 1 ? "skill" : "skills"),
-                });
-            }
-            if (links.length) {
-                manualSaved.replaceChildren(document.createTextNode("Saved: "));
-                links.forEach((lk, idx) => {
-                    if (idx > 0) manualSaved.append(make("span", "ink-dot", "·"));
-                    const btn = make("button", "text-btn parent-manual-link", lk.label);
-                    btn.type = "button";
-                    btn.disabled = running;
-                    btn.addEventListener("click", () => {
-                        if (!btn.disabled) {
-                            saveActiveSkillConfig({ purchase_mode: lk.mode });
-                        }
-                    });
-                    manualSaved.append(btn);
-                });
-                manualSaved.hidden = false;
-            } else {
-                manualSaved.replaceChildren();
-                manualSaved.hidden = true;
-            }
-        } else {
-            manualSaved.hidden = true;
-        }
-    }
     if (cfg.purchase_mode === "whitelist" && (isScore || state.parentFolio === "filters")) renderParentShop(cfg, running);
 }
 
@@ -4385,7 +4159,7 @@ function bindParentShop() {
             clearDropClasses();
         });
     }
-    bindInlineConfirm($("parent-shop-clear"), "Clear all", "Confirm clear?", 3500, () => {
+    bindInlineConfirm($("parent-shop-clear"), "Clear all", "Clear all?", 3500, () => {
         saveActiveSkillConfig({ skill_whitelist: [], skill_priorities: {} });
     });
     const blInput = $("skill-bl-search");
@@ -4541,7 +4315,7 @@ function renderParentPanel(session) {
     const lockNote = $("parent-run-lock-note");
     if (lockNote) {
         lockNote.hidden = !locked;
-        lockNote.textContent = state.careerStarting ? "Starting career..." : "Locked · Career running";
+        lockNote.textContent = state.careerStarting ? "Starting career..." : "Locked during run";
     }
 
     const summaryPill = $("parent-summary-pill");
@@ -4666,6 +4440,15 @@ function renderParentPanel(session) {
         autoNoteEl.textContent = state.parentAutoNote || "";
     }
 
+    const setupState = $("parent-setup-state");
+    const style = Number(cfg.running_style || 0);
+    setupState.textContent = (STYLE_SHORT[style] || "Auto") + " · Min " + (APT_GRADES[minApt] || "A");
+    const currentTurnBtn = $("parent-current-turn");
+    currentTurnBtn.hidden = !careerActive || curTurn < 1 || curTurn > 72;
+    if (!currentTurnBtn.hidden) {
+        currentTurnBtn.textContent = "Turn " + curTurn + " ↓";
+        currentTurnBtn.setAttribute("aria-label", "Go to the current turn, " + parentFullTurnLabel(curTurn));
+    }
     const schedStats = $("parent-sched-stats");
     if (schedStats) {
         const hasStreak = streakTurns.size > 0;
@@ -4679,8 +4462,8 @@ function renderParentPanel(session) {
                 })
                 .map((yr) => yr.title);
             schedStats.textContent = streakYears.length
-                ? `STREAK · 3+ consecutive (${streakYears.join(", ")})`
-                : "STREAK · 3+ consecutive races";
+                ? `3+ races in a row (${streakYears.join(", ")})`
+                : "3+ races in a row";
             schedStats.dataset.firstStreakTurn = String(firstStreakTurn);
             schedStats.classList.add("is-warn");
             schedStats.hidden = false;
@@ -4732,7 +4515,6 @@ function renderParentPanel(session) {
                 const chip = make("button", "parent-apt-chip");
                 chip.type = "button";
                 chip.dataset.aptKey = def.key;
-                chip.title = "Cycle aptitude";
                 chip.append(make("span", "", def.label));
                 chip.append(make("span", "parent-apt-grade", "-"));
                 chip.addEventListener("click", () => {
@@ -4872,14 +4654,11 @@ function renderParentPanel(session) {
         const clearCount = careerActive ? futureOptionalCount : schedKeys.length;
         clearBtn.disabled = locked || clearCount === 0;
         if (clearCount > 0) {
-            const aria = `Clear ${clearCount} upcoming optional race${clearCount === 1 ? "" : "s"}`;
-            setInlineConfirmLabels(clearBtn, `Clear ${clearCount}`, `Clear ${clearCount}?`, aria, `Confirm clearing ${clearCount} upcoming optional races`);
-            clearBtn.title = aria;
+            const races = clearCount + (clearCount === 1 ? " race" : " races");
+            const upcoming = clearCount + (clearCount === 1 ? " upcoming optional race" : " upcoming optional races");
+            setInlineConfirmLabels(clearBtn, "Clear " + races, "Clear " + races + "?", "Clear " + upcoming, "Confirm clearing " + upcoming);
         } else {
-            setInlineConfirmLabels(clearBtn, "Clear", "Clear", "Clear upcoming optional races", "");
-            clearBtn.title = optSplit.past > 0
-                ? `No upcoming optional races to clear (${optSplit.past} completed)`
-                : "No upcoming optional races to clear";
+            setInlineConfirmLabels(clearBtn, "Clear races", "Clear races", "Clear upcoming optional races", "");
         }
         if (clearBtn.disabled) disarmInlineConfirm(clearBtn);
     }
@@ -5127,7 +4906,7 @@ function renderParentPanel(session) {
                         meta.append(make("span", "parent-goal-pill", Number(it.histRow.result_rank) === 1 ? "WON" : `#${it.histRow.result_rank}`));
                     }
                     if (isStreak) {
-                        meta.append(make("span", "parent-streak-pill", "STREAK"));
+                        meta.append(make("span", "parent-streak-pill", "3+ in a row"));
                     }
                     info.append(meta);
                     card.append(info);
@@ -5137,7 +4916,6 @@ function renderParentPanel(session) {
                         if (!isPast && !locked) {
                             const rm = make("button", "parent-card-rm", "×");
                             rm.type = "button";
-                            rm.title = `Remove ${raceName}`;
                             rm.setAttribute("aria-label", `Remove ${raceName}`);
                             rm.dataset.rmTurn = String(it.turn);
                             rm.addEventListener("click", (ev) => {
@@ -5303,7 +5081,6 @@ function renderParentPanel(session) {
                     const sc = raceAptGrades(activeRace, apts);
                     const surfTxt = Number(activeRace.ground) === 2 ? "Dirt" : "Turf";
                     const raceName = sanitizeText(activeRace.name);
-                    btn.title = `T${t} ${parentFullTurnLabel(t)} · ${raceName} (${activeRace.grade_label} ${activeRace.distance}m ${surfTxt})`;
 
                     const booking = make("span", "parent-entry");
                     booking.append(make("strong", "parent-available-name", raceName),
@@ -5329,7 +5106,7 @@ function renderParentPanel(session) {
                             : "GOAL";
                         foot.append(make("span", "parent-turn-tag is-goal", tagText));
                         if (isStreak) {
-                            foot.append(make("span", "parent-streak-pill", "STREAK"));
+                            foot.append(make("span", "parent-streak-pill", "3+ in a row"));
                         }
                     } else {
                         if (histRow) {
@@ -5341,7 +5118,7 @@ function renderParentPanel(session) {
                         }
                         foot.append(make("span", `parent-turn-tag${sc.min < minApt ? " is-warn" : ""}`, `${APT_GRADES[sc.gApt] || "?"}/${APT_GRADES[sc.dApt] || "?"}`));
                         if (isStreak) {
-                            foot.append(make("span", "parent-streak-pill", "STREAK"));
+                            foot.append(make("span", "parent-streak-pill", "3+ in a row"));
                         }
                     }
 
@@ -5350,7 +5127,6 @@ function renderParentPanel(session) {
                         if (!isPast && !locked) {
                             rmBtn = make("button", "parent-turn-rm", "×");
                             rmBtn.type = "button";
-                            rmBtn.title = `Remove ${raceName}`;
                             rmBtn.setAttribute("aria-label", `Remove ${raceName}`);
                             rmBtn.dataset.rmTurn = String(t);
                             rmBtn.addEventListener("click", (ev) => {
@@ -5366,10 +5142,6 @@ function renderParentPanel(session) {
                 } else {
                     const compatRaces = turnRaces.filter((r) => raceAptGrades(r, apts).min >= minApt);
                     compatRaces.sort((a, b) => Number(a.grade) - Number(b.grade) || Number(b.fans_1st || 0) - Number(a.fans_1st || 0));
-                    const bestCompat = compatRaces[0] || null;
-                    btn.title = bestCompat
-                        ? `T${t} ${parentFullTurnLabel(t)} · ${bestCompat.grade_label} ${sanitizeText(bestCompat.name)} (${compatRaces.length} matching)`
-                        : `T${t} ${parentFullTurnLabel(t)} · Add race`;
                     const choices = isSearchHit ? searchMatches : compatRaces;
                     const first = choices[0];
                     if (first) {
@@ -5488,7 +5260,7 @@ function renderParentPanel(session) {
             }
             const summaryTxt = matchParts.join(" · ");
             aptSummaryEl.textContent = summaryTxt;
-            aptSummaryEl.hidden = !summaryTxt;
+            aptSummaryEl.hidden = !summaryTxt || alreadyMatched;
         }
         matchUmaBtn.disabled = locked || apts.source === "manual" || alreadyMatched;
         matchUmaBtn.textContent = apts.source === "manual"
@@ -5499,7 +5271,6 @@ function renderParentPanel(session) {
             : (alreadyMatched
                 ? `Conditions already match ${aptLbl}+ aptitudes`
                 : `Match ${aptLbl}+ trainee aptitudes${apts.source === "override" ? " (override)" : ""}`);
-        matchUmaBtn.title = matchTitle;
         matchUmaBtn.setAttribute("aria-label", matchTitle);
     }
 
@@ -5619,7 +5390,7 @@ function renderParentPanel(session) {
                 advBtn.setAttribute("aria-controls", "parent-filter-adv-grid");
                 advBtn.append(
                     make("span", "skill-adv-lbl", "Track, Season & Weather"),
-                    make("span", "skill-adv-meta", "All Any ▾")
+                    make("span", "skill-adv-meta", "▾")
                 );
                 advBtn.addEventListener("click", () => {
                     state.advConditionsOpen = !state.advConditionsOpen;
@@ -5673,8 +5444,8 @@ function renderParentPanel(session) {
                 if (metaEl) {
                     const caret = advOpen ? "▴" : "▾";
                     metaEl.textContent = advNarrowed > 0
-                        ? `${advNarrowed} narrowed ${caret}`
-                        : `All Any ${caret}`;
+                        ? `${advNarrowed} active ${caret}`
+                        : `${caret}`;
                 }
             }
         }
@@ -5682,14 +5453,11 @@ function renderParentPanel(session) {
 
     renderParentPreferences(session, skillCfg, locked, narrowedRows);
     const folioTabsHost = $("parent-folio-tabs");
-    const nEvActive = (cfg.target_skills || []).length + Object.keys(cfg.event_locks || {}).length;
+    const hasEventSettings = cfg.target_skills?.length || Object.keys(cfg.event_locks || {}).length;
     if (folioTabsHost) {
         folioTabsHost.hidden = isScore;
-        const skillsMeta = cfg.purchase_mode === "auto"
-            ? (narrowedRows ? String(narrowedRows) : "")
-            : cfg.purchase_mode === "whitelist"
-                ? (cfg.skill_whitelist.length ? String(cfg.skill_whitelist.length) : "")
-                : (cfg.purchase_mode === "manual" ? "Manual" : "");
+        const skillsMeta = cfg.purchase_mode === "whitelist" && cfg.skill_whitelist.length
+            ? String(cfg.skill_whitelist.length) : "";
         const schedMeta = optSplit.upcoming > 0
             ? String(optSplit.upcoming)
             : (optSplit.past > 0 ? `${optSplit.past} done` : "");
@@ -5715,7 +5483,7 @@ function renderParentPanel(session) {
                 id: "events",
                 panelId: "parent-events-block",
                 label: "Event Choices",
-                meta: nEvActive > 0 ? String(nEvActive) : "",
+                meta: "",
                 title: "",
             },
         ];
@@ -5754,7 +5522,8 @@ function renderParentPanel(session) {
             tab.classList.toggle("is-active", isAct);
             tab.setAttribute("aria-selected", String(isAct));
             tab.tabIndex = isAct ? 0 : -1;
-            tab.title = f.title || "";
+            if (f.title) tab.setAttribute("aria-description", f.title);
+            else tab.removeAttribute("aria-description");
             const metaSpan = tab.querySelector(".parent-folio-meta");
             if (metaSpan) {
                 metaSpan.hidden = !f.meta;
@@ -5786,7 +5555,7 @@ function renderParentPanel(session) {
     }
     if (!isScore && activeFolio === "events") {
         renderParentEventsBlock(session, cfg, locked);
-    } else if (!isScore && nEvActive > 0 && !state.parentEventsCatalog && !state.parentEventsError) {
+    } else if (!isScore && hasEventSettings && !state.parentEventsCatalog && !state.parentEventsError) {
         ensureParentEventsCatalog();
     }
     syncPlannerScrollState();
@@ -6429,19 +6198,13 @@ function renderParentEventsBlock(session, cfg, running) {
 
     const nSkills = targetSkills.length;
     const nLocks = Object.keys(sortedLocks).length;
-    const statsEl = $("parent-ev-stats");
-    if (statsEl) {
-        const bits = [];
-        if (nSkills > 0) bits.push(`${nSkills} skill${nSkills === 1 ? "" : "s"}`);
-        if (nLocks > 0) bits.push(`${nLocks} pinned`);
-        statsEl.textContent = bits.join(" · ");
-    }
+    $("parent-target-count").textContent = nSkills ? "(" + nSkills + ")" : "";
     if (clearBtn) {
         clearBtn.hidden = nSkills === 0;
         clearBtn.disabled = running || nSkills === 0;
         setInlineConfirmLabels(
             clearBtn,
-            "Clear skills",
+            "Clear",
             `Clear ${nSkills}?`,
             `Clear ${nSkills} target skill${nSkills === 1 ? "" : "s"}`,
             `Confirm clearing ${nSkills} target skill${nSkills === 1 ? "" : "s"}`
@@ -6453,7 +6216,7 @@ function renderParentEventsBlock(session, cfg, running) {
         unpinAllBtn.disabled = running || nLocks === 0;
         setInlineConfirmLabels(
             unpinAllBtn,
-            "Unpin all",
+            "Unpin all (" + nLocks + ")",
             `Unpin ${nLocks}?`,
             `Unpin all ${nLocks} pinned event choice${nLocks === 1 ? "" : "s"}`,
             `Confirm unpinning ${nLocks} event choice${nLocks === 1 ? "" : "s"}`
@@ -6853,7 +6616,6 @@ function renderParentEventsBlock(session, cfg, running) {
             if (!t) return;
             const isAct = activeTab === t.id;
             btn.disabled = Boolean(t.disabled);
-            btn.title = t.disabled ? "Start a career to view deck events" : "";
             btn.classList.toggle("is-active", isAct);
             btn.setAttribute("aria-selected", String(isAct));
             btn.tabIndex = isAct ? 0 : -1;
@@ -6976,22 +6738,16 @@ function renderParentEventsBlock(session, cfg, running) {
         const choicesEl = make("div", "parent-ev-choices");
         if (!hasManual && skillFallback) {
             const autoLbl = make("span", "parent-ev-auto-lbl", "Auto");
-            autoLbl.setAttribute("aria-label", `Auto-picked for ${fbSkillName}`);
-            autoLbl.title = `Auto-picked for ${fbSkillName}`;
-            choicesEl.append(autoLbl);
-        } else {
-            const isBotActive = !hasManual && !skillFallback;
-            const botLabel = hasManual ? "Reset" : "Bot";
-            const botBtn = make("button", `parent-ev-ch-btn parent-ev-bot-btn${isBotActive ? " is-active" : ""}`, botLabel);
-            botBtn.type = "button";
-            botBtn.dataset.evAct = `${rec.key}:bot`;
-            botBtn.disabled = running || !hasManual;
-            botBtn.setAttribute("aria-pressed", String(isBotActive));
-            botBtn.title = hasManual
-                ? (skillFallback ? `Unpin (reverts to ${fbSkillName})` : "Return to bot")
-                : "Bot decides";
-            botBtn.addEventListener("click", () => {
-                if (running || !hasManual) return;
+            autoLbl.setAttribute("aria-label", "Auto-picked for " + fbSkillName);
+            headEl.append(autoLbl);
+        } else if (hasManual) {
+            const unpinBtn = make("button", "text-btn parent-ev-unpin", running ? "Pinned" : "Unpin");
+            unpinBtn.type = "button";
+            unpinBtn.dataset.evAct = rec.key + ":bot";
+            unpinBtn.disabled = running;
+            unpinBtn.setAttribute("aria-label", running ? "Pinned" : skillFallback ? "Unpin and use " + fbSkillName : "Unpin choice");
+            unpinBtn.addEventListener("click", () => {
+                if (running) return;
                 const liveLocks = { ...(getParentConfig(state.session).event_locks || {}) };
                 delete liveLocks[rec.key];
                 if (rec.key.includes(":") || hasBasePin) {
@@ -6999,7 +6755,7 @@ function renderParentEventsBlock(session, cfg, running) {
                 }
                 saveParentConfig({ event_locks: liveLocks });
             });
-            choicesEl.append(botBtn);
+            headEl.append(unpinBtn);
         }
 
         const chList = ev.ch || [];
@@ -7017,7 +6773,6 @@ function renderParentEventsBlock(session, cfg, running) {
             chBtn.dataset.evAct = `${rec.key}:${ci}`;
             chBtn.disabled = running;
             const chText = sanitizeText((ch && ch.s) || `Choice ${ci + 1}`);
-            chBtn.title = isPinCh ? "Unpin" : `Pin choice ${ci + 1}`;
             chBtn.setAttribute("aria-pressed", String(isPinCh));
             if (isPinCh) {
                 chBtn.setAttribute("aria-label", `Choice ${ci + 1}, pinned: ${chText}`);
@@ -7065,7 +6820,7 @@ function renderParentEventsBlock(session, cfg, running) {
                 : (activeTab === "locked" ? "No active locks." : "No matching events.");
             emptyWrap.append(make("span", "", emptyMsg));
             if (hiddenBySkillOnly > 0) {
-                const showAllBtn = make("button", "text-btn btn-sm", `Show all (${hiddenBySkillOnly} hidden)`);
+                const showAllBtn = make("button", "text-btn btn-sm", "Show " + hiddenBySkillOnly + " without skills");
                 showAllBtn.type = "button";
                 showAllBtn.addEventListener("click", () => {
                     state.parentEvSkillOnly = false;
@@ -7077,8 +6832,7 @@ function renderParentEventsBlock(session, cfg, running) {
         } else {
             const makeHiddenNoteRow = () => {
                 const noteRow = make("div", "parent-ev-more-row");
-                noteRow.append(make("span", "parent-ev-count-note", `${hiddenBySkillOnly} non-skill event${hiddenBySkillOnly === 1 ? "" : "s"} hidden`));
-                const showAllBtn = make("button", "text-btn btn-sm", "Show all");
+                const showAllBtn = make("button", "text-btn btn-sm", "Show " + hiddenBySkillOnly + " more without skills");
                 showAllBtn.type = "button";
                 showAllBtn.addEventListener("click", () => {
                     state.parentEvSkillOnly = false;
@@ -7475,6 +7229,7 @@ function getScenarioMeta(scenarioId, session) {
 }
 
 function getModelMeta(scenarioId, modeId, session) {
+    if (modeId === "ace_factory") return null;
     const scen = getScenarioMeta(scenarioId, session);
     const models = (scen && scen.models) || [];
     return models.find((m) => m.id === modeId) || models[0] || null;
@@ -7770,6 +7525,8 @@ function paintElapsedClock() {
     const activeOrRan = state.runIsActive || secs > 0 || runner.finished === true || runner.stopped === true;
     const elapsedText = activeOrRan ? formatElapsedSec(secs) : "-";
     setFolioText("folio-elapsed-val", elapsedText);
+    const elapsed = $("folio-elapsed-val");
+    if (elapsed) elapsed.parentElement.hidden = !activeOrRan;
     if (state.runIsActive && !state.disconnected && window.innerWidth <= 960) {
         const dockBadge = $("dock-runner-badge");
         if (dockBadge) {
@@ -7800,6 +7557,7 @@ function syncElapsedClock(runner) {
     if (failNode) {
         const failed = Math.max(0, Math.floor(Number(pick(runner && runner.trainings_failed, 0))));
         failNode.textContent = String(failed);
+        failNode.parentElement.hidden = !failed;
         failNode.classList.toggle("is-warn", failed > 0);
     }
 }
@@ -8000,7 +7758,7 @@ function syncScenarioArt(scenarioId) {
         renderAptSub(career.aptitudes || runner.aptitudes, "act");
     } else if (unsupported) {
         const uTurn = Number(career.turn || 0);
-        setFolioText("folio-kicker", uTurn > 0 ? `Unsupported · Turn ${uTurn}` : "Unsupported scenario");
+        setFolioText("folio-kicker", uTurn > 0 ? "Turn " + uTurn : "");
         if (sub && state.lastCharaSubSig !== "empty") {
             state.lastCharaSubSig = "empty";
             sub.textContent = "";
@@ -8106,7 +7864,6 @@ function renderGrimoireNav(session) {
             btn.setAttribute("aria-selected", String(spec.active));
             btn.tabIndex = spec.active ? 0 : -1;
             btn.disabled = spec.disabled;
-            btn.title = spec.disabled ? "Locked to active career" : "";
             const titleEl = btn.querySelector(".chapter-title");
             if (titleEl && titleEl.textContent !== spec.label) {
                 titleEl.textContent = spec.label;
@@ -8115,7 +7872,7 @@ function renderGrimoireNav(session) {
     }
 
     const currentScen = getScenarioMeta(state.selectedScenario, session);
-    const models = (currentScen && currentScen.models) || [];
+    const models = (currentScen?.models || []).filter(model => model.id !== "ace_factory");
     const folioHost = $("model-tabs");
     if (folioHost) {
         const existingModels = Array.from(folioHost.children);
@@ -8126,7 +7883,7 @@ function renderGrimoireNav(session) {
                 const btn = make("button", "folio-tab");
                 btn.type = "button";
                 btn.setAttribute("role", "tab");
-                btn.setAttribute("aria-controls", model.id === "parent_farmer" ? "parent-panel" : (model.id === "ace_factory" ? "cm-panel" : "dashboard-book"));
+                btn.setAttribute("aria-controls", model.id === "parent_farmer" ? "parent-panel" : "dashboard-book");
                 btn.dataset.modeId = model.id;
                 btn.append(make("span", "folio-name", model.label || model.id));
                 btn.addEventListener("click", (event) => {
@@ -8151,12 +7908,10 @@ function renderGrimoireNav(session) {
                 btn.disabled = true;
                 btn.setAttribute("aria-disabled", "true");
                 btn.tabIndex = -1;
-                btn.title = "Coming soon";
             } else {
                 btn.removeAttribute("aria-disabled");
                 btn.disabled = running && !active;
                 btn.tabIndex = active ? 0 : -1;
-                btn.title = running && !active ? "Locked while running" : "";
             }
         });
     }
@@ -8170,16 +7925,16 @@ async function persistModeSelection(scenarioId, modeId, prevMode) {
             scenario_id: Number(scenarioId),
             mode: String(modeId),
         });
-        if (seq !== state.modeSeq) {
-            return;
-        }
         if (res && res.selection && state.session) {
             state.session.selection = res.selection;
         }
     } catch (error) {
         if (seq === state.modeSeq) {
-            if (prevMode && prevMode !== state.selectedMode) {
-                state.selectedMode = prevMode;
+            const savedMode = state.session?.selection?.mode;
+            const model = savedMode && getModelMeta(state.selectedScenario, savedMode, state.session);
+            const rollback = model?.unlocked ? model.id : prevMode;
+            if (rollback && rollback !== state.selectedMode) {
+                state.selectedMode = rollback;
                 if (document.body) {
                     document.body.dataset.mode = String(state.selectedMode || "scoremaxxer");
                 }
@@ -8625,9 +8380,6 @@ function renderTrainerIdentity(session) {
             if (!state.topbarCopyTimer && topBtn.textContent !== label) {
                 topBtn.textContent = label;
             }
-            topBtn.title = hasVid
-                ? ((trainerName ? trainerName + " · " : "") + "ID " + formattedVid + " (click to copy)")
-                : trainerName;
             topBtn.setAttribute("aria-label", hasVid
                 ? ("Copy Viewer ID " + formattedVid + (trainerName ? " for " + trainerName : ""))
                 : trainerName);
@@ -8661,7 +8413,6 @@ function renderTrainerIdentity(session) {
                 if (!state.utilCopyTimer && utilIdBtn.textContent !== idLabel) {
                     utilIdBtn.textContent = idLabel;
                 }
-                utilIdBtn.title = hasVid ? ("Copy Viewer ID " + formattedVid) : "";
                 utilIdBtn.setAttribute("aria-label", hasVid ? ("Copy Viewer ID " + formattedVid) : "");
             }
         }
@@ -8796,7 +8547,6 @@ function renderKeyStatus(session) {
         if (brain.api_url) {
             const host = String(brain.api_url).replace(/^https?:\/\//, "");
             link.href = brain.api_url;
-            link.title = `${hasKey ? "Manage" : "Get"} key on ${host}`;
         }
     }
     const inp = $("key-input");
@@ -8842,15 +8592,8 @@ function renderKeyStatus(session) {
                     ? (compactPhone ? "BAD KEY" : "INVALID KEY")
                     : (compactPhone ? "OFFLINE" : "BRAIN OFFLINE");
         badge.className = `status-mark status-trigger ${hasKey && online ? "is-ready" : (hasKey ? "is-offline" : "is-idle")}`;
-        if (!hasKey) {
-            badge.title = "Add API key";
-        } else if (isInvalidKey) {
-            badge.title = "Invalid or revoked API key";
-        } else if (!online) {
-            badge.title = "Brain unreachable · API key saved";
-        } else {
-            badge.title = "API key · Online";
-        }
+        badge.setAttribute("aria-label", !hasKey ? "Add API key"
+            : isInvalidKey ? "Invalid API key" : online ? "API key, online" : "API key, offline");
         badge.setAttribute("aria-expanded", String(isOpen));
     }
     if (state.savingKey) {
@@ -9599,7 +9342,6 @@ function renderUpdateUi() {
             badge.style.removeProperty("--update-pct");
         }
         badge.setAttribute("aria-label", ariaLabel);
-        badge.title = ariaLabel;
         badge.setAttribute("aria-expanded", String(showPopover));
         const icoUp = badge.querySelector(".update-ico-up");
         const icoBusy = badge.querySelector(".update-ico-busy");
@@ -10966,14 +10708,12 @@ function renderRunner(runner) {
         dockBadge.setAttribute("aria-label", dockInteractive ? ("Open turn log: " + dockLabel) : ("Career status: " + dockLabel));
     }
     const loopRunMeta = $("loop-run-meta");
-    const loopRunSep = $("loop-run-sep");
     const loopRunVal = $("hud-loop-run");
     const loopRunIdx = Math.max(1, Number(runner.loop_run_index || 1));
     const showLoopRun = Boolean(
         runner.running && (runner.loop_enabled || loopRunIdx > 1 || Number(runner.loop_runs_completed || 0) > 0)
     ) || Number(runner.loop_runs_completed || 0) > 1;
     if (loopRunMeta) loopRunMeta.hidden = !showLoopRun;
-    if (loopRunSep) loopRunSep.hidden = !showLoopRun;
     if (loopRunVal) loopRunVal.textContent = String(loopRunIdx);
     const loopLivePill = $("loop-live-pill");
     if (loopLivePill) {
@@ -10996,6 +10736,7 @@ function renderRunner(runner) {
     const clocks = $("hud-clocks-used");
     if (clocks) {
         clocks.textContent = String(pick(runner.clocks_used, 0));
+        clocks.parentElement.hidden = !(Number(runner.clocks_used) > 0);
     }
     const turn = $("hud-turn-val");
     if (turn) {
@@ -11136,7 +10877,6 @@ function updateCareerControls() {
         dailyRun.textContent = state.dailiesStarting
             ? "Starting..."
             : (selectedCount > 0 ? `Run ${selectedCount} ${selectedCount === 1 ? "task" : "tasks"}` : "Run tasks");
-        dailyRun.title = running ? "Unavailable while career runs" : (selectedCount === 0 ? "Select a task" : "");
     }
     const zeroHint = $("util-dailies-zero-hint");
     if (zeroHint) {
@@ -11151,11 +10891,6 @@ function updateCareerControls() {
         refreshBtn.textContent = state.careerRefreshing
             ? "Syncing..."
             : (cooldownSec > 0 ? ("Retry in " + cooldownSec + "s") : (state.careerRefreshFlashText || "Refresh"));
-        refreshBtn.title = running
-            ? "Disabled while running"
-            : (dailiesRunning
-                ? "Paused while Auto-Dailies is running"
-                : (cooldownSec > 0 ? ("Rate limited · retry in " + cooldownSec + "s") : (refreshBtn.dataset.refreshedTitle || "")));
     }
     const utilRefreshBtn = $("util-account-refresh-btn");
     if (utilRefreshBtn) {
@@ -11168,9 +10903,6 @@ function updateCareerControls() {
         } else if (!state.utilRefreshFlashTimer) {
             utilRefreshBtn.textContent = "Refresh";
         }
-        utilRefreshBtn.title = running
-            ? "Paused during career run"
-            : (dailiesRunning ? "Paused while Auto-Dailies is running" : (utilRefreshBtn.dataset.refreshedTitle || ""));
     }
     document.querySelectorAll(".util-offline-retry").forEach((btn) => {
         btn.disabled = Boolean(busy || running || !logged);
@@ -11191,27 +10923,6 @@ function updateCareerControls() {
             modeUnavailable || !careerMatches || mateBlocked || state.delayInvalid || state.loopInvalid
         );
         runBtn.textContent = state.careerStarting ? "Starting..." : "Resume";
-        let runTitle = "";
-        if (running) {
-            runTitle = "Running";
-        } else if (dailiesRunning) {
-            runTitle = "Paused while Auto-Dailies is running";
-        } else if (!hasKey) {
-            runTitle = "Add an API key to run";
-        } else if (isInvalidKey) {
-            runTitle = "Invalid or revoked API key";
-        } else if (!online) {
-            runTitle = "Brain unreachable";
-        } else if (state.selectedMode === "parent_farmer" && state.session && state.session.parent_enabled && !hasParentModelOnBrain(state.session)) {
-            runTitle = "Parent Farmer is unavailable on this server";
-        } else if (mateBlocked) {
-            runTitle = "Choose two different teammates for this support";
-        } else if (state.delayInvalid) {
-            runTitle = "Fix turn delay (0 to 60s)";
-        } else if (state.loopInvalid) {
-            runTitle = "Fix loop rest duration (0 to 120 min)";
-        }
-        runBtn.title = runTitle;
         if (runBtn.disabled && state.delayInvalid) {
             runBtn.setAttribute("aria-describedby", "delay-feedback");
         } else if (runBtn.disabled && state.loopInvalid) {
@@ -11344,8 +11055,7 @@ function renderGrandMastersOverview(gmData) {
             const slotLabel = num === 15
                 ? `Apex fragment (${goddessName})`
                 : `Fragment ${num} (${goddessName})`;
-            if (tile.title !== slotLabel) {
-                tile.title = slotLabel;
+            if (tile.getAttribute("aria-label") !== slotLabel) {
                 tile.setAttribute("aria-label", slotLabel);
             }
         }
@@ -11422,28 +11132,6 @@ function renderHistory(history) {
     if (wrap) {
         wrap.classList.toggle("is-empty", !history.length);
     }
-    const telemetry = document.querySelector("#turn-log-panel .log-telemetry");
-    if (telemetry) {
-        let countEl = $("hud-turn-count");
-        let sepEl = $("hud-turn-count-sep");
-        if (history.length > 0) {
-            if (!countEl) {
-                countEl = make("span", "sec-meta");
-                countEl.id = "hud-turn-count";
-                sepEl = make("span", "log-meta-sep", "·");
-                sepEl.id = "hud-turn-count-sep";
-                sepEl.setAttribute("aria-hidden", "true");
-                telemetry.prepend(countEl, sepEl);
-            }
-            const cntText = `${history.length} ${history.length === 1 ? "turn" : "turns"}`;
-            if (countEl.textContent !== cntText) countEl.textContent = cntText;
-            countEl.hidden = false;
-            if (sepEl) sepEl.hidden = false;
-        } else {
-            if (countEl) countEl.hidden = true;
-            if (sepEl) sepEl.hidden = true;
-        }
-    }
     const signature = history.map((entry) => `${entry.turn}|${entry.kind}|${entry.action}|${pick(entry.detail, "")}`).join("\n");
     if (signature === state.historySig) {
         return;
@@ -11456,7 +11144,7 @@ function renderHistory(history) {
     body.innerHTML = "";
     if (!history.length) {
         const row = make("tr", "log-empty-row");
-        const cell = make("td", null, "No turns recorded yet. Resume the career to log actions.");
+        const cell = make("td", null, "No turns recorded");
         cell.colSpan = 3;
         row.append(cell);
         body.append(row);
@@ -11479,7 +11167,6 @@ function renderHistory(history) {
         const detail = sanitizeText(pick(entry.detail, ""));
         const actionCell = make("td", "col-action", action);
         if (detail && detail !== "Turn " + entry.turn && detail !== "career_complete") {
-            actionCell.title = detail;
             if (!action || !action.includes(detail)) {
                 actionCell.append(make("span", "log-detail", detail));
             }
@@ -12654,6 +12341,12 @@ async function logout() {
         state.parentEventsLockedMemo = null;
         state.cmConfig = null;
         state.cmConfirmedConfig = null;
+        state.scoreConfig = null;
+        state.scoreConfirmedConfig = null;
+        state.scoreSaveError = "";
+        state.loopConfig = null;
+        state.loopConfirmedConfig = null;
+        clearLoopFeedback();
         state.pendingCmMode = null;
         state.mateQuery = "";
         state.utilitiesFolio = "ledger";
@@ -12662,6 +12355,7 @@ async function logout() {
         clearTimeout(state.utilRefreshFlashTimer);
         state.utilRefreshFlashTimer = null;
         state.dailiesUiError = "";
+        state.dailiesConfig = null;
         state.dailiesStarting = false;
         state.dailiesStopping = false;
         state.dailiesRunTotal = 0;
@@ -12670,8 +12364,6 @@ async function logout() {
         setBanner("util-dailies-error", "", "");
         const utilRefreshBtn = $("util-account-refresh-btn");
         if (utilRefreshBtn) {
-            delete utilRefreshBtn.dataset.refreshedTitle;
-            utilRefreshBtn.title = "";
             utilRefreshBtn.textContent = "Refresh";
             utilRefreshBtn.classList.remove("is-loading");
             utilRefreshBtn.removeAttribute("aria-busy");
@@ -12840,13 +12532,6 @@ async function recheckKeyStatus() {
     }
 }
 
-function formatHhMm(dateObj) {
-    const d = dateObj || new Date();
-    const hh = String(d.getHours()).padStart(2, "0");
-    const mm = String(d.getMinutes()).padStart(2, "0");
-    return `${hh}:${mm}`;
-}
-
 async function refreshCareer(opts) {
     const options = opts && typeof opts === "object" ? opts : {};
     const fallbackError = options.fallbackError || STATUS_REFRESH_FAILED;
@@ -12889,10 +12574,6 @@ async function refreshCareer(opts) {
         if (manual) {
             const nextCareer = activeCareerInfo(session);
             const nextKey = `${nextCareer ? nextCareer.single_mode_chara_id : ""}|${nextCareer ? nextCareer.turn : 0}|${session.runner ? session.runner.turn : 0}`;
-            const refreshBtn = $("refresh-career-btn");
-            if (refreshBtn) {
-                refreshBtn.dataset.refreshedTitle = `Refreshed ${formatHhMm()}`;
-            }
             state.careerRefreshFlashText = "Synced";
             clearTimeout(state.careerRefreshFlashTimer);
             state.careerRefreshFlashTimer = setTimeout(() => {
@@ -12957,11 +12638,6 @@ async function startCareer() {
             burn_clocks: false,
             loop_config: getLoopConfig(state.session),
         };
-        if (state.session.cm_enabled && state.selectedMode === "ace_factory") {
-            const cmCfg = normalizeCmConfigClient(getCmConfig(state.session), state.session, true);
-            payload.cm_mode = true;
-            payload.cm_config = cmCfg;
-        }
         if (state.session.parent_enabled && state.selectedMode === "parent_farmer") {
             payload.parent_config = getParentConfig(state.session);
         }
@@ -13151,13 +12827,13 @@ async function toggleTemptFate() {
     armSwitchConfirm(
         button,
         "Tempt fate",
-        "Confirm 140ms?",
+        "Use 140 ms?",
         isCoarsePointer() ? 4000 : 3000,
         () => {
             clearDelayFeedback();
             saveTurnDelay({ disabled: true });
         },
-        "Tap again to enable turbo pacing"
+        "140 ms minimum"
     );
 }
 
@@ -13168,9 +12844,9 @@ async function saveTurnDelay(body) {
     paintTemptFate(body.disabled);
     try {
         const saved = await saveSetting("/api/settings/turn-delay", body);
-        if (seq !== state.temptSeq) return;
         const delay = saved.turn_delay || saved;
         if (state.session) state.session.turn_delay = delay;
+        if (seq !== state.temptSeq) return;
         paintTemptFate(Boolean(delay.disabled));
         paintDelay(delay, true);
         clearDelayFeedback();
@@ -13232,13 +12908,7 @@ function paintLoopControls(loopCfg, forceValues) {
         btn.dataset.enabled = String(enabled);
         setToggle("loop-mode-btn", enabled);
         btn.disabled = Boolean(state.careerStarting);
-        btn.title = running && enabled
-            ? "Click to finish the current career without starting another"
-            : "Automatically finish each career, rest, and start the next run with the same setup";
-    }
-    const idleCap = $("loop-idle-caption");
-    if (idleCap) {
-        idleCap.hidden = enabled;
+        btn.setAttribute("aria-label", running && enabled ? "Auto-loop, turn off after this career" : "Auto-loop");
     }
     const restWrap = $("loop-rest-wrap");
     if (restWrap) {
@@ -13273,34 +12943,17 @@ function paintLoopControls(loopCfg, forceValues) {
         }
         const bottlesRaw = state.session && state.session.account_summary ? state.session.account_summary.toughness_30 : null;
         const hasBottlesCount = bottlesRaw !== null && bottlesRaw !== undefined && Number.isFinite(Number(bottlesRaw));
-        const bottlesPill = $("loop-bottles-pill");
-        if (bottlesPill) {
-            bottlesPill.hidden = !enabled || !hasBottlesCount;
-            bottlesPill.textContent = hasBottlesCount ? `${Number(bottlesRaw)} Toughness 30` : "";
-        }
         const tpNote = $("loop-tp-note");
         if (tpNote) {
-            const bottlesLbl = hasBottlesCount ? ` (${Number(bottlesRaw)} left)` : "";
-            let txt = "";
-            let tone = "";
-            if (curTp === "stop") {
-                txt = "Pauses loop when TP drops below 30";
-            } else if (curTp === "wait") {
-                txt = "Waits for natural TP recovery to 30";
-            } else if (curTp === "bottles") {
-                txt = `Toughness 30 only${bottlesLbl} · Chocolates never used`;
-                tone = "is-safe";
-            } else if (curTp === "bottles_carats") {
-                txt = `Toughness 30${bottlesLbl}, then 10 Carats · Chocolates never used`;
-                tone = "is-warn";
-            } else if (curTp === "carats") {
-                txt = "Refills 30 TP for 10 Carats · Chocolates never used";
-                tone = "is-warn";
-            }
-            tpNote.textContent = txt;
-            tpNote.hidden = !enabled || !txt;
-            tpNote.classList.toggle("is-safe", tone === "is-safe");
-            tpNote.classList.toggle("is-warn", tone === "is-warn");
+            const bottles = hasBottlesCount ? Number(bottlesRaw) + " × Toughness 30" : "Toughness 30";
+            const notes = {
+                bottles,
+                bottles_carats: bottles + ", then 10 Carats per refill",
+                carats: "10 Carats per refill",
+            };
+            tpNote.textContent = notes[curTp] || "";
+            tpNote.hidden = !enabled || !notes[curTp];
+            tpNote.classList.toggle("is-warn", curTp === "carats" || curTp === "bottles_carats");
         }
     }
 }
@@ -13314,21 +12967,23 @@ async function saveLoopConfig(patch) {
     const seq = ++state.loopSeq;
     state.loopConfig = next;
     if (state.session) state.session.loop_config = next;
-    paintLoopControls(next, true);
+    paintLoopControls(next, !state.loopInvalid);
     try {
         const res = await saveSetting("/api/settings/loop", next);
+        const confirmed = normalizeLoopConfig(res?.loop_config || next);
+        state.loopConfirmedConfig = confirmed;
         if (seq !== state.loopSeq) return;
-        const confirmed = getLoopConfig({ loop_config: (res && res.loop_config) || next });
         state.loopConfig = confirmed;
         if (state.session) state.session.loop_config = confirmed;
-        clearLoopFeedback();
-        paintLoopControls(confirmed, true);
+        if (!state.loopInvalid) clearLoopFeedback();
+        paintLoopControls(confirmed, !state.loopInvalid);
         updateCareerControls();
     } catch (error) {
         if (seq === state.loopSeq) {
-            state.loopConfig = prev;
-            if (state.session) state.session.loop_config = prev;
-            paintLoopControls(prev, true);
+            const rollback = state.loopConfirmedConfig || prev;
+            state.loopConfig = rollback;
+            if (state.session) state.session.loop_config = rollback;
+            paintLoopControls(rollback, !state.loopInvalid);
             setLoopFeedback(`Loop save failed: ${sanitizeText((error && error.message) || "Could not save.")}`);
         }
     }
@@ -13433,17 +13088,9 @@ function applySession(session) {
         state.scoreConfig = session.score_config;
         state.scoreConfirmedConfig = cloneScoreConfig(session.score_config);
     }
-    if (session.loop_config) {
+    if (session.loop_config && !state.settingWrites.has("/api/settings/loop")) {
         state.loopConfig = session.loop_config;
-    }
-    if (session.account_summary && session.account_refreshed !== false) {
-        const utilRefreshBtn = $("util-account-refresh-btn");
-        if (utilRefreshBtn) {
-            utilRefreshBtn.dataset.refreshedTitle = `Refreshed ${formatHhMm()}`;
-        }
-    }
-    if (state.pendingTempt !== null && session.turn_delay) {
-        session.turn_delay.disabled = state.pendingTempt;
+        state.loopConfirmedConfig = normalizeLoopConfig(session.loop_config);
     }
     if (session.dailies_config && !state.dailiesSave) {
         state.dailiesConfig = session.dailies_config;
@@ -13878,20 +13525,12 @@ function updatePlannerShortcut() {
     if (!button) return;
     if (button.hasAttribute("data-back")) {
         button.textContent = "↑ Career";
-        button.title = "Return to Career overview";
         return;
     }
     if (state.selectedMode === "parent_farmer") {
         const split = countParentOptionalRacesSplit(state.session);
         const shortLabel = window.innerWidth <= 390 ? "Plan" : "Planner";
         button.textContent = split.upcoming > 0 ? `${shortLabel} (${split.upcoming}) ↓` : `${shortLabel} ↓`;
-        if (split.upcoming > 0 && split.past > 0) {
-            button.title = `${split.upcoming} upcoming · ${split.past} completed optional races`;
-        } else if (split.past > 0 && split.upcoming === 0) {
-            button.title = `0 upcoming · ${split.past} completed optional races`;
-        } else {
-            button.title = "Jump to Parent Farmer";
-        }
         return;
     }
     if (state.selectedMode === "scoremaxxer") {
@@ -13904,11 +13543,9 @@ function updatePlannerShortcut() {
         } else {
             button.textContent = "Skills ↓";
         }
-        button.title = summarizeScoreSkillConfig(scfg, narrowed);
         return;
     }
     button.textContent = "Setup ↓";
-    button.title = "Jump to setup";
 }
 
 function syncPlannerScrollState() {
@@ -14548,20 +14185,24 @@ function bindStatic() {
         state.parentAutoNote = "";
         saveParentConfig({ race_schedule: nextSched, schedule_preset: "none" });
     });
-    const parentStatsBtn = $("parent-sched-stats");
-    if (parentStatsBtn) {
-        parentStatsBtn.addEventListener("click", () => {
-            const firstStreakTurn = Number(parentStatsBtn.dataset.firstStreakTurn || 0);
-            if (!firstStreakTurn) return;
-            const targetYear = firstStreakTurn <= 24 ? "junior" : (firstStreakTurn <= 48 ? "classic" : "senior");
-            if (state.parentYearView !== "planned" && state.parentYearView !== targetYear) {
+    const setupToggle = $("parent-setup-toggle");
+    setupToggle.addEventListener("click", () => {
+        setupToggle.setAttribute("aria-expanded", String(setupToggle.getAttribute("aria-expanded") !== "true"));
+    });
+    for (const button of [$("parent-current-turn"), $("parent-sched-stats")]) {
+        const current = button.id === "parent-current-turn";
+        button.addEventListener("click", () => {
+            const turn = current ? getParentCurrentTurn(state.session) : Number(button.dataset.firstStreakTurn);
+            if (!turn) return;
+            const targetYear = turn <= 24 ? "junior" : (turn <= 48 ? "classic" : "senior");
+            if ((current || state.parentYearView !== "planned") && state.parentYearView !== targetYear) {
                 state.userPickedParentYear = true;
                 state.parentYearView = targetYear;
                 state.parentCalRenderSig = "";
                 renderParentPanel(state.session);
             }
             const grid = $("parent-calendar-grid");
-            let el = grid && grid.querySelector(`[data-turn="${firstStreakTurn}"]:not(:disabled)`);
+            let el = grid && grid.querySelector(`[data-turn="${turn}"]`);
             if (!el && state.parentCalSearch) {
                 state.parentCalSearch = "";
                 const searchInp = $("parent-race-search");
@@ -14570,16 +14211,16 @@ function bindStatic() {
                 if (searchReset) searchReset.hidden = true;
                 state.parentCalRenderSig = "";
                 renderParentPanel(state.session);
-                el = grid && grid.querySelector(`[data-turn="${firstStreakTurn}"]:not(:disabled)`);
+                el = grid && grid.querySelector(`[data-turn="${turn}"]`);
             }
             if (el) {
                 el.scrollIntoView({ behavior: scrollBehaviorMode(), block: "center" });
-                el.focus({ preventScroll: true });
+                if (!el.disabled) el.focus({ preventScroll: true });
             }
         });
     }
     bindParentShop();
-    bindInlineConfirm($("parent-filter-reset-btn"), "All Any", "Set all Any?", 3000, () => {
+    bindInlineConfirm($("parent-filter-reset-btn"), "Reset", "Reset all?", 3000, () => {
         saveActiveSkillConfig({ filter_masks: [...PARENT_FULL_MASKS], filter_preset: "all" });
         const matchBtn = $("parent-filter-match-uma-btn");
         const nextFocus = (matchBtn && !matchBtn.disabled)
@@ -14836,7 +14477,12 @@ function bindStatic() {
             renderParentEventsNow();
         });
     }
-    bindInlineConfirm($("parent-ev-clear-btn"), "Clear skills", "Clear?", 3000, () => {
+    const targetToggle = $("parent-target-toggle");
+    targetToggle.setAttribute("aria-expanded", String(!window.matchMedia("(max-width: 767px)").matches));
+    targetToggle.addEventListener("click", () => {
+        targetToggle.setAttribute("aria-expanded", String(targetToggle.getAttribute("aria-expanded") !== "true"));
+    });
+    bindInlineConfirm($("parent-ev-clear-btn"), "Clear", "Clear?", 3000, () => {
         state.suppressNextSkillSuggest = true;
         closeParentSkillSuggest(false);
         saveParentConfig({ target_skills: [] });
@@ -15328,7 +14974,7 @@ function syncUtilitiesTopbarStatus(session) {
             }
             if (badge.textContent !== text) badge.textContent = text;
             badge.className = "status-mark is-running";
-        } else if (hasDailyErr) {
+        } else if (isDailies && hasDailyErr) {
             badge.hidden = false;
             const errText = failedCount > 0 ? `${failedCount} FAILED` : "ERROR";
             if (badge.textContent !== errText) badge.textContent = errText;
@@ -15343,6 +14989,11 @@ function renderUtilitiesPanel(session) {
     const panel = $("utilities-panel");
     if (!panel) {
         return;
+    }
+    const careerRunning = Boolean(session?.runner?.running || state.careerStarting || state.careerStopping);
+    if (careerRunning && state.utilitiesFolio === "dailies") {
+        closeUtilitiesPicker();
+        state.utilitiesFolio = "ledger";
     }
     const isVeterans = state.utilitiesFolio === "veterans";
     const isDailies = state.utilitiesFolio === "dailies";
@@ -15398,8 +15049,7 @@ function renderUtilitiesPanel(session) {
             btn.classList.toggle("is-active", active);
             btn.setAttribute("aria-selected", String(active));
             btn.tabIndex = active ? 0 : -1;
-            btn.disabled = false;
-            btn.title = "";
+            btn.disabled = f.id === "dailies" && careerRunning;
         });
     }
     const ledgerView = $("utilities-left-ledger");
@@ -15496,9 +15146,6 @@ function patchUtilLedger(dl, rows) {
             noteEl.hidden = !cleanNote;
             if (noteEl.textContent !== cleanNote) {
                 noteEl.textContent = cleanNote;
-            }
-            if (noteEl.title !== cleanNote) {
-                noteEl.title = cleanNote;
             }
         }
         const dd = row.querySelector("dd");
@@ -15688,14 +15335,6 @@ function paintDailiesHumanize(on) {
     const enabled = Boolean(on);
     btn.setAttribute("aria-checked", String(enabled));
     btn.classList.toggle("is-on", enabled);
-    let stateNode = btn.querySelector(".toggle-state");
-    if (!stateNode) {
-        stateNode = make("span", "toggle-state", enabled ? "On" : "Off");
-        stateNode.setAttribute("aria-hidden", "true");
-        btn.append(stateNode);
-    } else {
-        stateNode.textContent = enabled ? "On" : "Off";
-    }
 }
 
 const DAILY_STEPS = {
@@ -15842,15 +15481,6 @@ function renderUtilitiesDailies(session) {
                 legend.add(new Option(sanitizeText(race.name), String(race.id)));
             }
         }
-        for (let i = 0; i < races.length && i < legend.options.length; i += 1) {
-            const dist = Number(races[i] && races[i].distance);
-            if (Number.isFinite(dist) && dist > 0) {
-                const bracket = dist < 1600 ? "Sprint" : (dist < 2000 ? "Mile" : (dist < 2500 ? "Medium" : "Long"));
-                legend.options[i].dataset.pickerDetail = `${bracket} ${dist}m`;
-            } else {
-                legend.options[i].dataset.pickerDetail = "";
-            }
-        }
         legend.value = String(cfg.daily_legend_race_id || 10026);
         if (legend.selectedIndex < 0) legend.value = "10026";
         if (legend.selectedIndex < 0 && legend.options.length > 0) legend.selectedIndex = 0;
@@ -15883,7 +15513,6 @@ function renderUtilitiesDailies(session) {
             label.append(quantity);
         }
         quantity.textContent = amount + (key === "team_stadium" ? " RP" : " left");
-        quantity.title = key === "team_stadium" ? "RP left" : "Tickets left";
         quantity.classList.toggle("is-empty", Number(amount) <= 0);
     }
     const clubInp = document.querySelector('[data-daily-task="club"]');
@@ -15897,15 +15526,13 @@ function renderUtilitiesDailies(session) {
             }
             clubBal.textContent = "No club";
             clubBal.classList.add("is-empty");
-            clubBal.title = "Not in a club";
         } else if (clubId !== undefined && clubId !== null && Number(clubId) > 0) {
             if (!clubBal) {
                 clubBal = make("small", "daily-balance");
                 clubLabel.append(clubBal);
             }
-            clubBal.textContent = "Donates all";
+            clubBal.textContent = "Up to 10/day";
             clubBal.classList.remove("is-empty");
-            clubBal.title = "Collects received shoes, donates all shoe types (up to 10/day), and requests selected shoe";
         } else if (clubBal) {
             clubBal.remove();
         }
@@ -15940,23 +15567,9 @@ function renderUtilitiesDailies(session) {
                 : clockStr;
             summaryMeta.classList.remove("is-err");
         } else if (resCount > 0) {
-            const failCount = failedEntries.length;
-            const okCount = resCount - failCount;
-            const dur = d.elapsed_sec ? formatDailyDuration(d.elapsed_sec) : "";
-            const stLower = String(d.status || "").toLowerCase();
-            summaryMeta.classList.toggle("is-err", failCount > 0);
-            if (failCount > 0) {
-                const bits = [];
-                if (stLower === "stopped") bits.push("Stopped");
-                if (okCount > 0) bits.push(`${okCount} ok`);
-                bits.push(`${failCount} failed`);
-                if (dur) bits.push(dur);
-                summaryMeta.textContent = bits.join(" · ");
-            } else {
-                const pfx = stLower === "stopped" ? "Stopped · " : "";
-                const cWord = resCount === 1 ? "task" : "tasks";
-                summaryMeta.textContent = dur ? `${pfx}${resCount} ${cWord} · ${dur}` : `${pfx}${resCount} ${cWord}`;
-            }
+            const stopped = String(d.status || "").toLowerCase() === "stopped";
+            summaryMeta.classList.remove("is-err");
+            summaryMeta.textContent = [stopped && "Stopped", d.elapsed_sec && formatDailyDuration(d.elapsed_sec)].filter(Boolean).join(" · ");
         } else {
             summaryMeta.textContent = "";
             summaryMeta.classList.remove("is-err");
@@ -15964,42 +15577,16 @@ function renderUtilitiesDailies(session) {
     }
 
     const rawDailyErr = d.error ? sanitizeText(d.error) : "";
-    let matchedFailTask = "";
-    if (rawDailyErr && failedEntries.length > 0) {
-        const errLower = rawDailyErr.toLowerCase();
-        for (const [task, info] of failedEntries) {
-            const sum = sanitizeText((info && info.summary) || "");
-            const lbl = String(DAILY_TASK_LABELS[task] || "").toLowerCase();
-            if (
-                (sum && (sum === rawDailyErr || rawDailyErr.includes(sum) || sum.includes(rawDailyErr))) ||
-                (lbl && errLower.includes(lbl))
-            ) {
-                matchedFailTask = task;
-                break;
-            }
-        }
-        if (!matchedFailTask && failedEntries.length === 1 && String(d.status || "").toLowerCase() === "error") {
-            const [onlyTask, onlyInfo] = failedEntries[0];
-            const sumWords = sanitizeText((onlyInfo && onlyInfo.summary) || "").toLowerCase().match(/[a-z0-9]{4,}/g) || [];
-            if (sumWords.some((w) => errLower.includes(w))) {
-                matchedFailTask = onlyTask;
-            }
-        }
-    }
-    const diagMatch = matchedFailTask ? rawDailyErr.match(/\((?:HTTP\s*\d+|\d+)\)/i) : null;
-    const diagCode = diagMatch ? diagMatch[0] : "";
-    let bannerText = state.dailiesUiError || rawDailyErr;
-    if (!bannerText && failedEntries.length > 0) {
-        if (failedEntries.length === 1) {
-            const [failTask, failInfo] = failedEntries[0];
-            const taskLbl = DAILY_TASK_LABELS[failTask] || failTask;
-            const failSum = sanitizeText((failInfo && failInfo.summary) || "");
-            bannerText = failSum ? `${taskLbl} failed: ${failSum}` : `${taskLbl} failed.`;
-        } else {
-            const names = failedEntries.map(([t]) => DAILY_TASK_LABELS[t] || t).join(", ");
-            bannerText = `${failedEntries.length} daily tasks failed (${names}).`;
-        }
-    }
+    const matchedFailTask = rawDailyErr && failedEntries.find(([task, info]) => {
+        const err = rawDailyErr.toLowerCase();
+        const summary = sanitizeText(info?.summary || "").toLowerCase();
+        if (summary && (err.includes(summary) || summary.includes(err))) return true;
+        if (!err.includes(DAILY_TASK_LABELS[task].toLowerCase())) return false;
+        if (!summary) return true;
+        const terms = (summary.match(/[a-z0-9]+/g) || []).filter(word => word !== "request");
+        return terms.length > 0 && terms.every(word => err.includes(word));
+    })?.[0];
+    const bannerText = state.dailiesUiError || (matchedFailTask ? "" : rawDailyErr);
     setBanner("util-dailies-error", bannerText, "error");
     const dailyErrNode = $("util-dailies-error");
     if (dailyErrNode) {
@@ -16032,8 +15619,13 @@ function renderUtilitiesDailies(session) {
                     sumText = sumText ? sumText + " · Best " + fmtNum(bestScore) : "Best " + fmtNum(bestScore);
                 }
             }
-            if (isFail && diagCode && task === matchedFailTask && !sumText.toLowerCase().includes(diagCode.toLowerCase())) {
-                sumText = sumText ? `${sumText} ${diagCode}` : diagCode;
+            if (isFail && task === matchedFailTask) {
+                const taskName = DAILY_TASK_LABELS[task];
+                const detail = rawDailyErr.toLowerCase().startsWith(taskName.toLowerCase() + " ")
+                    ? rawDailyErr.slice(taskName.length).trim() : rawDailyErr;
+                if (!sumText.toLowerCase().includes(detail.toLowerCase()) || sumText === rawDailyErr) {
+                    sumText = detail.charAt(0).toUpperCase() + detail.slice(1);
+                }
             }
             const isSettled = /^(?:settled|finished)\b/i.test(sumText);
             const isNoopText = /^(?:closed|no tickets|no rp left|no cleared race|not in a club|selected race not cleared|selected legend unavailable|weekly tally)/i.test(sumText);
@@ -16053,8 +15645,8 @@ function renderUtilitiesDailies(session) {
             const sumEl = make("span", "util-result-summary");
             if (isFail) {
                 const detailTxt = sumText.replace(/^failed\s*(?:[:·-]\s*)?/i, "").trim();
-                sumEl.append(make("span", "util-result-status", "Failed"));
-                if (detailTxt) sumEl.append(" · ", document.createTextNode(detailTxt));
+                if (detailTxt) sumEl.append(make("span", "sr-only", "Failed. "), document.createTextNode(detailTxt));
+                else sumEl.textContent = "Failed";
             } else {
                 sumEl.textContent = sumText;
             }
@@ -16167,31 +15759,30 @@ function stopDailiesPolling() {
 }
 
 async function saveDailiesConfigPatch(patch) {
-    const prevCfg = Object.assign(
-        {},
-        state.dailiesConfig || (state.dailies && state.dailies.config) || (state.session && state.session.dailies_config) || {}
-    );
     const cfg = Object.assign(readDailiesConfigForm(), patch || {});
     state.dailiesConfig = cfg;
     renderUtilitiesDailies(state.session);
     const save = (state.dailiesSave || Promise.resolve()).then(async () => {
-        if (cfg !== state.dailiesConfig) return;
+        if (cfg !== state.dailiesConfig) return false;
         try {
             const res = await api("/api/utilities/dailies/config", "POST", { config: cfg });
-            if (cfg === state.dailiesConfig && res.dailies_config) {
+            const confirmed = res.dailies_config || cfg;
+            if (state.session) state.session.dailies_config = confirmed;
+            if (cfg === state.dailiesConfig) {
                 if (state.dailiesUiError && state.dailiesUiError.startsWith("Config save failed:")) {
                     state.dailiesUiError = "";
                 }
-                state.dailiesConfig = res.dailies_config;
-                if (state.session) state.session.dailies_config = res.dailies_config;
+                state.dailiesConfig = confirmed;
                 renderUtilitiesDailies(state.session);
             }
+            return true;
         } catch (error) {
             if (cfg === state.dailiesConfig) {
-                state.dailiesConfig = prevCfg;
+                state.dailiesConfig = state.session?.dailies_config || state.dailies?.config || {};
                 state.dailiesUiError = `Config save failed: ${sanitizeText((error && error.message) || "Could not save.")}`;
                 renderUtilitiesDailies(state.session);
             }
+            return false;
         }
     });
     state.dailiesSave = save;
@@ -16237,7 +15828,17 @@ async function sendDailiesCommand(command, payload) {
     state.dailiesUiError = "";
     renderUtilitiesDailies(state.session);
     try {
-        if (command === "run" && state.dailiesSave) await state.dailiesSave;
+        if (command === "run" && state.dailiesSave) {
+            const saved = await state.dailiesSave;
+            if (!saved) {
+                state.dailiesPending = false;
+                state.dailiesStarting = false;
+                state.dailiesRunTotal = 0;
+                renderUtilitiesDailies(state.session);
+                return;
+            }
+            payload.config = readDailiesConfigForm();
+        }
         if (!state.session || !state.session.logged_in) {
             state.dailiesPending = false;
             state.dailiesStarting = false;
@@ -16366,7 +15967,8 @@ function bindUtilitiesPicker() {
 
         list.style.maxHeight = "";
         const isSheetViewport = viewW <= 600 || viewH <= 500;
-        if (isSheetViewport) {
+        const anchorSpace = Math.max(viewBottom - rect.bottom - padB, rect.top - safeTop);
+        if (isSheetViewport && (anchorSpace < 200 || rect.top < safeTop || rect.bottom > viewBottom)) {
             dialog.classList.add("is-sheet");
             if (searchWrap) searchWrap.hidden = false;
             const tbPos = topbar ? window.getComputedStyle(topbar).position : "";
@@ -16393,7 +15995,7 @@ function bindUtilitiesPicker() {
         }
 
         dialog.classList.remove("is-sheet");
-        if (searchWrap) searchWrap.hidden = search.hidden;
+        if (searchWrap) searchWrap.hidden = search.hidden && !isSheetViewport;
         const pane = anchor.closest(".util-pane");
         const hasDetail = Boolean(list.querySelector("small"));
         const minWidth = search.hidden ? (hasDetail ? 196 : 176) : (pane ? 284 : 292);
@@ -16412,9 +16014,7 @@ function bindUtilitiesPicker() {
         const headerH = searchWrap && !searchWrap.hidden ? searchWrap.offsetHeight : 0;
         const firstRow = list.querySelector(".daily-choice:not([hidden])");
         const rowH = firstRow ? Math.ceil(firstRow.getBoundingClientRect().height) : 36;
-        const desiredListH = search.hidden
-            ? Math.max(304, rowH * 8 + 4)
-            : Math.max(352, rowH * 8 + 4);
+        const desiredListH = isSheetViewport ? rowH * 6 : Math.max(search.hidden ? 304 : 352, rowH * 8 + 4);
         const neededH = headerH + Math.min(list.scrollHeight + 4, desiredListH);
         const availBelow = Math.max(0, viewBottom - rect.bottom - Math.max(12, padB));
         const availAbove = Math.max(0, rect.top - safeTop - 4);
@@ -16847,8 +16447,6 @@ function bindUtilitiesEvents() {
     const refreshBtn = $("util-account-refresh-btn");
     if (refreshBtn) {
         const flashUpdated = (folio) => {
-            refreshBtn.dataset.refreshedTitle = `Refreshed ${formatHhMm()}`;
-            refreshBtn.title = refreshBtn.dataset.refreshedTitle;
             refreshBtn.textContent = "Updated";
             const live = $("util-refresh-live");
             if (live) {

@@ -223,18 +223,6 @@ const veteranDesk = (() => {
             sheet.removeAttribute("tabindex");
         }
     }
-    function syncCodePlaceholder() {
-        const code = get("code");
-        if (!code) return;
-        const w = code.clientWidth;
-        if (w === 0 && !narrowPhone.matches) return;
-        const next = (w > 0 && w < 260)
-            ? "e.g. rod + gw, 2+ accel"
-            : (narrowPhone.matches || (w > 0 && w < 580))
-            ? "e.g. rod + gw, 2+ late accel"
-            : "Main parent with rod and gw, full tree has at least 2 late game accel";
-        if (code.placeholder !== next) code.placeholder = next;
-    }
     function disconnectCleanupObserver() {
         if (cleanupObserver) {
             cleanupObserver.disconnect();
@@ -274,10 +262,9 @@ const veteranDesk = (() => {
         const show = Boolean(uqlOn && !reviewing && count > 0 && !uqlBusy);
         savedBtn.hidden = !show;
         savedBtn.disabled = !show;
-        savedBtn.textContent = count > 0 ? "Library (" + count + ")" : "Library";
+        savedBtn.textContent = count > 0 ? "Saved (" + count + ")" : "Saved";
         const hints = get("hints");
         savedBtn.setAttribute("aria-expanded", String(Boolean(show && hints && !hints.hidden)));
-        syncCodePlaceholder();
     }
     function syncEditorControls(uqlOn, activeAi, typedVal, compiledLocally) {
         const promptUnchanged = Boolean(activeAi && typedVal === activeAi.prompt && !activeAi.refusal);
@@ -288,7 +275,6 @@ const veteranDesk = (() => {
         }
         syncAskButton(uqlOn, typedVal, compiledLocally, promptUnchanged);
         syncSavedButton(uqlOn);
-        syncCodePlaceholder();
         resizePromptBox();
     }
     function startUqlCooldown(secs) {
@@ -442,7 +428,7 @@ const veteranDesk = (() => {
         }
         if (tweakBtn) {
             tweakBtn.hidden = !hasAi;
-            tweakBtn.textContent = "Tweak";
+            tweakBtn.textContent = hasAi && ai.tweakOpen ? "Done" : "Edit";
             tweakBtn.classList.toggle("is-active", Boolean(hasAi && ai.tweakOpen));
             tweakBtn.setAttribute("aria-expanded", String(Boolean(hasAi && ai.tweakOpen)));
             tweakBtn.disabled = !hasAi;
@@ -454,9 +440,9 @@ const veteranDesk = (() => {
         if (pinBtn) {
             const saved = Boolean(hasLiveUql && isCurrentSaved());
             pinBtn.disabled = !hasLiveUql || Boolean(compileErr);
-            pinBtn.textContent = saved ? "Pinned" : "Pin";
+            pinBtn.textContent = saved ? "Unsave" : "Save";
+            pinBtn.setAttribute("aria-label", saved ? "Remove saved query" : "Save query");
             pinBtn.setAttribute("aria-pressed", String(saved));
-            pinBtn.title = saved ? "Remove from query library" : "Pin to query library";
         }
     }
     function renderUqlBar(compileErr, compiledLocally = false, localUqlText = "") {
@@ -521,7 +507,6 @@ const veteranDesk = (() => {
             if (hasAiQuery) {
                 if (previewEl && !ai.tweakOpen && ai.uql) {
                     previewEl.textContent = ai.uql;
-                    previewEl.title = "Edit UQL: " + ai.uql;
                     previewEl.hidden = false;
                 }
                 actionsEl.hidden = false;
@@ -568,7 +553,6 @@ const veteranDesk = (() => {
             }
             if (previewEl && !ai.tweakOpen && ai.uql) {
                 previewEl.textContent = ai.uql;
-                previewEl.title = "Edit UQL: " + ai.uql;
                 previewEl.hidden = false;
             }
             actionsEl.hidden = false;
@@ -904,7 +888,6 @@ const veteranDesk = (() => {
         if (v.protected) nameEl.append(make("small", "vet-tag-prot", v.protected));
         if (v.mark) nameEl.append(make("small", "vet-tag-mark", v.mark));
         if (v.outfit) nameEl.append(make("small", "vet-outfit", v.outfit));
-        nameEl.title = [v.name, v.outfit, v.protected, v.mark].filter(Boolean).join(" · ");
     }
 
     function makeNameNode(v) {
@@ -1129,7 +1112,9 @@ const veteranDesk = (() => {
             const label = select.getAttribute("aria-label") || parentText;
             const rawValue = opt.textContent;
             const isTarget = select.id === "vet-target";
-            const displayText = isTarget && !select.value && narrowPhone.matches ? "Trainee: Any" : rawValue;
+            const defaultSort = select.id === "vet-sort" && !cleanup && select.value === "rating";
+            const displayText = isTarget && !select.value && narrowPhone.matches ? "Trainee"
+                : defaultSort && narrowPhone.matches ? "Sort" : rawValue;
             const hasAvatar = isTarget && select.value && db && db.avatars && db.avatars[charaId(select.value)] ? "1" : "0";
             const stamp = select.value + "|" + displayText + "|" + hasAvatar;
             trigger.setAttribute("aria-label", label + ", " + rawValue);
@@ -1257,8 +1242,8 @@ const veteranDesk = (() => {
                 ? cleanupRows.length + " of " + cleanupEligibleCount + " eligible"
                 : cleanupEligibleCount + " eligible",
         ];
-        if (gameProtected) parts.push(gameProtected + " game-protected");
-        if (localKeep > 0) parts.push(localKeep + " local Keep");
+        if (gameProtected) parts.push(gameProtected + " protected");
+        if (localKeep > 0) parts.push(localKeep + " kept");
         if (pinnedCount > 0) parts.push(pinnedCount + " pinned");
         eligibleEl.textContent = parts.join(" · ");
     }
@@ -1354,7 +1339,6 @@ const veteranDesk = (() => {
         });
         b.dataset.focusKey = key + "-" + v.tid;
         b.setAttribute("aria-pressed", String(v.mark === key));
-        b.title = "Saved locally";
         return b;
     }
     function dockSheet() {
@@ -1603,10 +1587,9 @@ const veteranDesk = (() => {
             prev.setAttribute("aria-label", "Previous copy");
             next.setAttribute("aria-label", "Next copy");
             alternate.append(prev, open, next);
-        } else alternate.append(make("span", "", "Other 1 / 1"));
+        } else alternate.hidden = true;
         title.append(alternate);
         const changesHead = make("div", "vet-changes-head");
-        changesHead.append(make("h4", "vet-changes-title", "Spark differences"));
         const seg = make("div", "vet-seg");
         seg.setAttribute("role", "group");
         seg.setAttribute("aria-label", "Comparison scope");
@@ -1615,8 +1598,10 @@ const veteranDesk = (() => {
         seg.append(line, own);
         changesHead.append(seg);
         const table = make("table", "vet-changes");
+        table.setAttribute("aria-label", "Spark differences");
         const races = make("div", "vet-race-changes");
-        wrap.append(title, picker, heads, changesHead, table, races);
+        title.insertBefore(changesHead, alternate);
+        wrap.append(title, picker, table, heads, races);
         function showChanges(main) {
             mainOnly = main;
             if (!cleanup) compareMain = main;
@@ -1661,7 +1646,7 @@ const veteranDesk = (() => {
             }
         }
         function renderComparison() {
-            if (choices.length > 1) open.textContent = "Other " + (index + 1) + " / " + choices.length;
+            if (choices.length > 1) open.textContent = "Copy " + (index + 1) + " of " + choices.length;
             heads.replaceChildren();
             for (const x of [v, other]) {
                 const col = make("div", "vet-side");
@@ -1670,8 +1655,7 @@ const veteranDesk = (() => {
                 if (x.protected) facts.push(x.protected);
                 const affinity = !cleanup && branchScore(x, charaId(targetValue()));
                 if (affinity) facts.push(affinity.total + " affinity");
-                const labelPrefix = x === v ? "This · " : "";
-                const ratingHead = make("strong", "", labelPrefix + runLabel(x));
+                const ratingHead = make("strong", "", runLabel(x));
                 if (x.rank) ratingHead.append(" ", make("span", "vet-rank-badge", x.rank));
                 col.append(ratingHead, mainSparks(x), make("span", "vet-facts", facts.join(" · ")));
                 const branchEl = make("div", "vet-branch");
@@ -1682,7 +1666,7 @@ const veteranDesk = (() => {
                 if (!cleanup) {
                     tags.append(mark(x, "Keep"), mark(x, "Review"));
                     if (x === other) {
-                        const inspectBtn = button("Inspect", () => {
+                        const inspectBtn = button("Open", () => {
                             comparing = null;
                             selected = other;
                             if (compact.matches) expanded = String(other.tid);
@@ -1854,7 +1838,7 @@ const veteranDesk = (() => {
             const pScore = pair ? pairScore(pinned, v) : null;
             const caption = pair
                 ? pinned.name + " + " + v.name + (pScore != null ? " · " + pScore : "")
-                : lead[0].name + " · " + runLabel(lead[0]) + (lead[0].rank ? " " + lead[0].rank : "");
+                : lead[0].name + " · " + runLabel(lead[0]);
             exitBar.append(exitBtn, make("span", "vet-sheet-exit-meta", caption));
             host.append(exitBar);
         }
@@ -1901,7 +1885,7 @@ const veteranDesk = (() => {
                     tags.append(pin);
                 }
                 if (copies.length) {
-                    const toggle = button("Compare (" + (copies.length + 1) + ")", () => {
+                    const toggle = button("Compare (" + copies.length + ")", () => {
                         compareMain = false;
                         comparing = v.better || copies[0];
                         renderSheet();
@@ -2105,8 +2089,8 @@ const veteranDesk = (() => {
             get("list").scrollTop = 0;
             render();
         });
+        bestBtn.setAttribute("aria-label", "Best result for each pair");
         bestBtn.setAttribute("aria-pressed", String(!allCopies));
-        bestBtn.title = "Best copy per outfit pair";
         const allBtn = button("All copies", () => {
             if (allCopies) return;
             expanded = null;
@@ -2350,7 +2334,7 @@ const veteranDesk = (() => {
         }
         if (lastSparkGroups.size) {
             const items = [...lastSparkGroups.values()].sort((a, b) => a.localeCompare(b));
-            warnings.push({kind: "spark", tone: "danger", title: "Last spark source", items});
+            warnings.push({kind: "spark", tone: "danger", title: "Last source of a spark", items});
         }
         const riskCount = warnings.length + (threeStarMainTids.size > 0 ? 1 : 0) + (highLineTids.size > 0 ? 1 : 0);
         const hasRisk = riskCount > 0;
@@ -2405,13 +2389,14 @@ const veteranDesk = (() => {
         transferBtn.disabled = !count || busy || loading || sending || !rosterSession || armed;
         transferBtn.classList.toggle("is-armed", confirming);
         transferBtn.classList.toggle("is-arming", Boolean(armed && count > 0 && !busy && !loading && !sending && rosterSession));
-        transferBtn.title = lockMsg;
+        if (lockMsg) transferBtn.setAttribute("aria-description", lockMsg);
+        else transferBtn.removeAttribute("aria-description");
         if (sending) {
             transferBtn.textContent = "Transferring...";
         } else if (armed && count > 0 && !busy && !loading && rosterSession) {
             transferBtn.textContent = "Wait " + armRem + "s...";
         } else if (confirming) {
-            transferBtn.textContent = "Confirm transfer " + count;
+            transferBtn.textContent = "Confirm transfer (" + count + ")";
         } else {
             transferBtn.textContent = "Transfer " + count;
         }
@@ -2433,8 +2418,10 @@ const veteranDesk = (() => {
             lockNoteEl.hidden = !showLockNote;
             lockNoteEl.textContent = showLockNote ? lockMsg : "";
         }
+        const filterPending = uqlBusy || rawDebounceTimer !== null || Boolean(lastAiCompileErr) || !get("error").hidden;
         const batch = get("batch");
         if (batch) {
+            batch.disabled = filterPending;
             const shownCount = cleanupRows.length;
             const allShownChecked = shownCount > 0 && cleanupRows.every(v => checked.has(v));
             const isFiltered = shownCount < cleanupEligibleCount;
@@ -2473,8 +2460,8 @@ const veteranDesk = (() => {
         const risk = analyzeTransferRisk();
         const alerts = risk.warnings;
         const hvParts = [];
-        if (risk.threeStarMainCount) hvParts.push(risk.threeStarMainCount + " with 3★ main");
-        if (risk.highLineCount) hvParts.push(risk.highLineCount + " with 8-9★ line");
+        if (risk.threeStarMainCount) hvParts.push(risk.threeStarMainCount + " with a 3★ main spark");
+        if (risk.highLineCount) hvParts.push(risk.highLineCount + " with an 8-9★ line");
         const space = get("space");
         if (space) {
             const showSpace = Boolean(reviewing && count && (alerts.length || hvParts.length));
@@ -2492,14 +2479,8 @@ const veteranDesk = (() => {
                         const details = make("details", "vet-loss-detail");
                         details.dataset.lossKind = alert.kind;
                         if (openKinds.has(alert.kind)) details.open = true;
-                        const preview = alert.items.slice(0, 3).join(", ") + (alert.items.length > 3 ? " +" + (alert.items.length - 3) : "");
                         const summary = make("summary", "vet-loss-summary");
-                        const previewEl = make("span", "vet-loss-preview", preview);
-                        previewEl.hidden = details.open;
-                        details.ontoggle = () => {
-                            previewEl.hidden = details.open;
-                        };
-                        summary.append(make("strong", "", alert.title + " (" + alert.items.length + ")"), previewEl);
+                        summary.append(make("strong", "", alert.title + " (" + alert.items.length + ")"));
                         const body = make("div", "vet-loss-list", alert.items.join(", "));
                         details.append(summary, body);
                         space.append(details);
@@ -2521,8 +2502,8 @@ const veteranDesk = (() => {
             warningEl.textContent = !reviewing
                 ? ""
                 : count === 0
-                ? "No veterans selected. Re-check items below or go back."
-                : "Permanent transfer · " + count + (count === 1 ? " veteran" : " veterans") + " · Cannot be undone";
+                ? "No veterans selected"
+                : "Transfer " + count + (count === 1 ? " veteran?" : " veterans?");
         }
         if (reviewing) {
             updateCleanupEligibleText();
@@ -2544,8 +2525,9 @@ const veteranDesk = (() => {
         }
         if (reviewBtn) {
             reviewBtn.hidden = reviewing || !count;
-            reviewBtn.disabled = !count || busy || !rosterSession || loading;
-            reviewBtn.title = lockMsg;
+            reviewBtn.disabled = !count || busy || !rosterSession || loading || filterPending;
+            if (lockMsg) reviewBtn.setAttribute("aria-description", lockMsg);
+            else reviewBtn.removeAttribute("aria-description");
             reviewBtn.textContent = "Review transfer (" + count + ")";
         }
         syncTransferButton(transferBtn, count, busy, risk);
@@ -2591,7 +2573,7 @@ const veteranDesk = (() => {
             const metaLine = make("small", "vet-extra-meta", metaParts.join(" · "));
             if (v.better) {
                 if (metaParts.length) metaLine.append(" · ");
-                metaLine.append(make("span", "vet-better-note", "Better copy: " + runLabel(v.better)));
+                metaLine.append(make("span", "vet-better-note", "Higher rated copy · " + runLabel(v.better)));
             }
             extra.append(metaLine);
         }
@@ -2639,7 +2621,7 @@ const veteranDesk = (() => {
             if (cues.length) metaEl.append(make("span", "vet-risk-cue", " · " + cues.join(" · ")));
         } else if (!reviewing) {
             if (v.better) {
-                metaEl.append(make("span", "vet-outclassed-cue", " · Outclassed"));
+                metaEl.append(make("span", "vet-outclassed-cue", " · Other copy +" + fmtNum(v.better.score - v.score)));
             } else {
                 const cue = v.copies === 1 ? "Only copy"
                     : (v.stat === 3 || v.apt === 3) ? "3★ main"
@@ -2733,7 +2715,7 @@ const veteranDesk = (() => {
             for (const v of reviewRows) {
                 if (eligibleForTransfer(v)) rows.push(v);
             }
-        } else {
+        } else if (!aiCompileErr && get("error").hidden) {
             for (const v of eligible) {
                 if (status === "copies" && v.copies < 2) continue;
                 if (status === "review" && v.mark !== "review") continue;
@@ -2992,17 +2974,14 @@ const veteranDesk = (() => {
         const uqlOn = uqlEnabled();
         const editor = get("editor");
         const code = get("code");
-        const sealedTag = get("sealed-tag");
         if (editor && code) {
-            editor.hidden = reviewing;
-            editor.classList.toggle("is-sealed", !uqlOn);
+            editor.hidden = reviewing || !uqlOn;
             editor.setAttribute("aria-disabled", String(!uqlOn));
             editor.setAttribute("aria-busy", String(Boolean(uqlBusy)));
             code.disabled = !uqlOn;
             code.readOnly = uqlBusy || !uqlOn;
             code.tabIndex = uqlOn ? 0 : -1;
             code.setAttribute("aria-disabled", String(!uqlOn));
-            if (sealedTag) sealedTag.hidden = uqlOn;
             if (!uqlOn) {
                 abortUqlRequest();
                 clearRawDebounce();
@@ -3024,7 +3003,6 @@ const veteranDesk = (() => {
         if (plan) plan.hidden = cleanup && !planRevealedForPairs;
         if (desk) desk.hidden = cleanup;
         if (tools) tools.hidden = cleanup && reviewing;
-        syncCodePlaceholder();
         if (get("cleanup")) get("cleanup").hidden = !cleanup;
         if (get("filter")) get("filter").hidden = cleanup && reviewing;
         if (cleanup) {
@@ -3077,7 +3055,7 @@ const veteranDesk = (() => {
         const targetButton = targetInput ? targetInput.nextElementSibling : null;
         if (targetButton) {
             targetButton.disabled = false;
-            targetButton.title = "";
+            targetButton.removeAttribute("aria-description");
         }
         const activeMode = modeName();
         const activeAi = aiStates[activeMode];
@@ -3126,7 +3104,7 @@ const veteranDesk = (() => {
             targetButton.replaceChildren(make("span", "vet-picker-text", cleanText(db.base[query.target] || db.names[query.target])));
             addIcon(targetButton, query.target);
             targetButton.disabled = true;
-            targetButton.title = "Set by active query";
+            targetButton.setAttribute("aria-description", "Set by active query");
         }
         const targetClear = get("target-clear");
         if (targetClear) {
@@ -3283,7 +3261,9 @@ const veteranDesk = (() => {
             return dir * (b.score - a.score);
         });
         if (!visible.includes(selected)) { selected = visible[0]; comparing = null; }
-        get("count").textContent = visible.length === roster.length ? roster.length + " veterans" : visible.length + " of " + roster.length;
+        get("count").textContent = visible.length === roster.length
+            ? (capacity() ? "Veteran" : roster.length + (roster.length === 1 ? " veteran" : " veterans"))
+            : visible.length + " of " + roster.length;
         const rosterFilterKey = [target, sort, sortDir, sortByWhitesCount ? "1" : "0", status, scope, min, spark, fixed?.tid || "", queries.roster, aiStates.roster?.uql || ""].join("|");
         const sameRosterView = rosterFilterKey === lastRosterFilterKey;
         if (!sameRosterView) {
@@ -3292,11 +3272,7 @@ const veteranDesk = (() => {
         }
         clearListMore();
         if (!visible.length && get("error").hidden && !aiCompileErr) {
-            const emptyMsg = !roster.length
-                ? "No veterans. Refresh to sync."
-                : (activeAi && activeAi.uql)
-                ? "No matching veterans. Tweak to relax or adjust filters."
-                : "No matches. Try fewer filters.";
+            const emptyMsg = !roster.length ? "No veterans. Try Refresh." : "No matching veterans.";
             list.append(make("p", "vet-empty", emptyMsg));
         } else {
             let shown = 0;
@@ -3767,7 +3743,6 @@ const veteranDesk = (() => {
             if (!uqlEnabled() || !uql || uqlBusy) return;
             if (!forceShow && (document.activeElement !== code || code.value.trim())) return;
             if (!savedQueries.length) return;
-            hints.append(make("div", "vet-hint-group", "Saved queries"));
             for (const item of savedQueries) {
                 const option = button(item.text, () => applySavedItem(item));
                 option.tabIndex = -1;
@@ -4029,6 +4004,10 @@ const veteranDesk = (() => {
                     if (get("removals")) get("removals").scrollTop = 0;
                     render();
                 }, 150);
+                if (cleanup) {
+                    get("review").disabled = true;
+                    get("batch").disabled = true;
+                }
             };
             rawEl.onkeydown = e => {
                 if (e.isComposing) return;
@@ -4215,7 +4194,6 @@ const veteranDesk = (() => {
         });
         narrowPhone.addEventListener("change", () => {
             updatePickers();
-            syncCodePlaceholder();
         });
         stackedPair.addEventListener("change", () => {
             const sheet = get("sheet");
@@ -4226,7 +4204,6 @@ const veteranDesk = (() => {
         });
         window.addEventListener("resize", () => {
             syncScrollbar();
-            syncCodePlaceholder();
             resizePromptBox();
             const curAi = aiStates[modeName()];
             if (curAi && curAi.tweakOpen) resizeUqlRaw();
@@ -4325,7 +4302,7 @@ const veteranDesk = (() => {
                 }
             });
         }
-        if (get("uql-pin-btn")) get("uql-pin-btn").textContent = "Pin";
+        if (get("uql-pin-btn")) get("uql-pin-btn").textContent = "Save";
         render();
         if (get("filter")) get("filter").onclick = () => filters(get("filters").hidden);
         if (get("reset")) get("reset").onclick = () => reset(false);
@@ -4599,7 +4576,6 @@ const veteranDesk = (() => {
         const stamp = summaryStamp();
         if (roster && !fresh && lastSummaryStamp === stamp) {
             if (cleanup) updateTransferButtons();
-            syncCodePlaceholder();
             syncScrollbar();
             return {ok: true};
         }

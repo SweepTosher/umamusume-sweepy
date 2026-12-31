@@ -147,6 +147,7 @@ def _unwrap_envelope(resp: Any) -> dict[str, Any]:
         or "single_mode_start_common" in inner
         or "single_mode_load_common" in inner
         or "single_mode_factor_select_common" in inner
+        or "single_mode_factor_lottery_common" in inner
         or "single_mode_finish_common" in inner
         or "race_start_info" in inner
         or "race_reward_info" in inner
@@ -184,6 +185,8 @@ def _normalize_career_state(raw: dict[str, Any]) -> dict[str, Any]:
                 "venus_data_set",
                 "succession_trained_chara_data",
                 "single_mode_factor_select_common",
+                "single_mode_factor_lottery_common",
+                "resume_factor_select",
             ):
                 if state.get(lift_key) is None and lift_key in common:
                     state[lift_key] = common[lift_key]
@@ -207,6 +210,8 @@ def _merge_career_state(state: dict[str, Any], update_raw: dict[str, Any], *, cl
         "single_mode_finish_common",
         "succession_trained_chara_data",
         "single_mode_factor_select_common",
+        "single_mode_factor_lottery_common",
+        "resume_factor_select",
     ):
         val = update.get(key)
         if isinstance(val, dict):
@@ -363,6 +368,7 @@ class MacroCareerRunner:
         self._archive_replays: list[dict[str, Any]] = []
         self._archive_replay_keys: set[tuple[int, int, int, str]] = set()
         self._terminal_skills_bought: bool = False
+        self._career_failed_this_run: bool = False
 
         self._viewer_id_hash: str = ""
         self._pending_drained_stories: list[int] = []
@@ -833,6 +839,7 @@ class MacroCareerRunner:
         self._archive_replays = []
         self._archive_replay_keys = set()
         self._terminal_skills_bought = False
+        self._career_failed_this_run = False
         self._pending_drained_stories = []
         self._pending_settled_races = []
         self._last_command = None
@@ -2567,6 +2574,7 @@ class MacroCareerRunner:
             self._master_square_streak = 0
             req_turn = int(payload.get("current_turn") or turn)
             skill_ids = payload.get("skill_id_array")
+            career_failed = bool(payload.get("career_failed"))
             self._sleep_endpoint_pacing(endpoint)
             try:
                 if callable(getattr(self.client, "factor_select", None)):
@@ -2577,28 +2585,39 @@ class MacroCareerRunner:
             except _state_recovery_error_cls() as exc:
                 if not _is_action_rejection(exc):
                     raise
-                if isinstance(skill_ids, list) and len(skill_ids) > 1 and callable(getattr(self.client, "factor_select", None)):
+                if isinstance(skill_ids, list) and len(skill_ids) > 0 and callable(getattr(self.client, "factor_select", None)):
                     res = None
-                    for cand_sid in skill_ids:
-                        try:
-                            self._before_game_call()
-                            res = self.client.factor_select(skill_id_array=[cand_sid], current_turn=req_turn)
-                            skill_ids = [cand_sid]
-                            break
-                        except _state_recovery_error_cls() as rejected:
-                            if not _is_action_rejection(rejected):
-                                raise
+                    if len(skill_ids) > 1:
+                        for cand_sid in skill_ids:
+                            try:
+                                self._before_game_call()
+                                res = self.client.factor_select(skill_id_array=[cand_sid], current_turn=req_turn)
+                                skill_ids = [cand_sid]
+                                break
+                            except _state_recovery_error_cls() as rejected:
+                                if not _is_action_rejection(rejected):
+                                    raise
                     if res is None:
                         skill_ids = None
                         self._before_game_call()
                         res = self.client.factor_select(skill_id_array=None, current_turn=req_turn)
                 else:
                     self._reload_career_state(state)
-                    return
+                    if (
+                        isinstance(state.get("single_mode_factor_select_common"), dict)
+                        or isinstance(state.get("single_mode_factor_lottery_common"), dict)
+                        or isinstance(state.get("resume_factor_select"), dict)
+                        or self._is_career_settled(state)
+                    ):
+                        return
+                    raise
             _merge_career_state(state, _unwrap_envelope(res))
             self._update_telemetry(state)
-            ev_cnt = len(skill_ids) if isinstance(skill_ids, list) else 0
-            self._record_history(turn, "Evolution", f"Evolved {ev_cnt} skill(s)", f"Turn {turn}")
+            if career_failed:
+                self._record_history(turn, "Finish", "Career failed · rolling sparks", f"Turn {turn}")
+            else:
+                ev_cnt = len(skill_ids) if isinstance(skill_ids, list) else 0
+                self._record_history(turn, "Evolution", f"Evolved {ev_cnt} skill(s)", f"Turn {turn}")
             return
 
         if endpoint.endswith("/finish"):
@@ -2606,6 +2625,7 @@ class MacroCareerRunner:
             self._master_square_streak = 0
             req_turn = int(payload.get("current_turn") or turn)
             lottery_id = int(payload.get("factor_lottery_id") or 1)
+            career_failed = bool(payload.get("career_failed"))
             self._sleep_endpoint_pacing(endpoint)
             if callable(getattr(self.client, "finish_career", None)):
                 self._before_game_call()
@@ -2617,7 +2637,12 @@ class MacroCareerRunner:
                 )
             _merge_career_state(state, _unwrap_envelope(res))
             self._update_telemetry(state)
-            self._record_history(turn, "Finish", "Settled career", f"Turn {turn}")
+            self._record_history(
+                turn,
+                "Finish",
+                "Settled failed career" if career_failed else "Settled career",
+                f"Turn {turn}",
+            )
             return
 
         if endpoint.endswith("/gain_skills"):
@@ -3082,6 +3107,7 @@ class MacroCareerRunner:
 
     def _reset_per_career_state(self) -> None:
         self._terminal_skills_bought = False
+        self._career_failed_this_run = False
         self._terminal_evo_sig = None
         self._pending_drained_stories = []
         self._pending_settled_races = []
@@ -3106,6 +3132,14 @@ class MacroCareerRunner:
         self._archive_replays = []
         self._archive_replay_keys = set()
 
+    def _is_career_settled(self, state: dict[str, Any]) -> bool:
+        if isinstance(state.get("single_mode_finish_common"), dict):
+            return True
+        chara = state.get("chara_info") if isinstance(state.get("chara_info"), dict) else {}
+        career_st = int(chara.get("state") or 0)
+        turn = int(chara.get("turn") or 0)
+        return career_st == 4 or turn > FINAL_CAREER_TURN
+
     def _maybe_handle_terminal_state(
         self,
         state: dict[str, Any],
@@ -3123,19 +3157,28 @@ class MacroCareerRunner:
         ps = int(chara.get("playing_state") or 0)
         career_st = int(chara.get("state") or 0)
 
-        if (
-            isinstance(state.get("single_mode_finish_common"), dict)
-            or career_st == 2
-            or turn > FINAL_CAREER_TURN
-        ):
+        if self._is_career_settled(state):
             self._close_brain_career(brain)
             return "career_done"
 
+        if career_st in (1, 2):
+            self._career_failed_this_run = True
+
         factor_common = state.get("single_mode_factor_select_common")
-        if isinstance(factor_common, dict):
+        if not isinstance(factor_common, dict):
+            factor_common = state.get("single_mode_factor_lottery_common")
+        if not isinstance(factor_common, dict):
+            resume_fs = state.get("resume_factor_select")
+            if isinstance(resume_fs, dict) and (
+                isinstance(resume_fs.get("factor_select_info_array"), list)
+                or int(resume_fs.get("select_lottery_id") or 0) > 0
+                or ps in (11, 20)
+            ):
+                factor_common = resume_fs
+        if isinstance(factor_common, dict) or ps == 20:
             if self._model_mode == "scoremaxxer" or self._is_loop_enabled():
-                entries = factor_common.get("factor_select_info_array") or []
-                lottery_id = int(factor_common.get("select_lottery_id") or 0)
+                entries = (factor_common.get("factor_select_info_array") if isinstance(factor_common, dict) else None) or []
+                lottery_id = int((factor_common.get("select_lottery_id") if isinstance(factor_common, dict) else 0) or 0)
                 if lottery_id <= 0:
                     lottery_id = next(
                         (
@@ -3151,6 +3194,7 @@ class MacroCareerRunner:
                         "payload": {
                             "current_turn": max(1, turn),
                             "factor_lottery_id": lottery_id,
+                            "career_failed": self._career_failed_this_run,
                         },
                     },
                     state,
@@ -3160,60 +3204,102 @@ class MacroCareerRunner:
             self._close_brain_career(brain)
             return "career_done"
 
-        at_terminal = (ps == 5 and turn >= FINAL_CAREER_TURN) or career_st == 3
+        if ps in (2, 3, 4, 12, 13, 14, 15):
+            return "delegate"
+
+        career_failed = career_st in (1, 2)
+        at_factor_select = ps == 11
+        at_terminal = career_failed or at_factor_select or (ps == 5 and turn >= FINAL_CAREER_TURN) or career_st == 3
         if not at_terminal:
             return "delegate"
 
         opts = self._skill_options if isinstance(self._skill_options, dict) else build_terminal_skill_options(None)
         purchase_mode = str(opts.get("purchase_mode") or "auto").strip().lower()
-        if purchase_mode == "manual":
-            self._close_brain_career(brain)
-            with self._lock:
-                self._finished = True
-                self._status = "finished"
-                self._error = None
-                self._loop_phase = ""
-                self._result = {
-                    "reason": "manual_skills_ready",
-                    "turn": turn,
-                    "runs_completed": int(self._loop_runs_completed),
-                }
-                self._last_action = "FINISHED: manual skill purchase (buy in-game)"
-            self._record_history(
-                turn,
-                "Finish",
-                "Paused for manual skill purchase",
-                "Buy skills in-game",
-            )
-            return "stop_loop_done"
 
-        if not self._terminal_skills_bought:
-            bundle = terminal_skill_bundle(
-                chara,
-                purchase_mode=purchase_mode,
-                filter_masks=opts.get("filter_masks"),
-                skill_whitelist=opts.get("skill_whitelist"),
-                skill_priorities=opts.get("skill_priorities"),
-                skill_blacklist=opts.get("skill_blacklist"),
-                fallback_scoremax=bool(opts.get("fallback_scoremax", True)),
-                rejected_skills=self._rejected_skills,
+        if career_failed:
+            settle_failed = self._is_loop_enabled() or (self._model_mode == "scoremaxxer" and purchase_mode != "manual")
+            if not settle_failed:
+                self._close_brain_career(brain)
+                with self._lock:
+                    self._finished = True
+                    self._status = "finished"
+                    self._error = None
+                    self._loop_phase = ""
+                    self._result = {
+                        "reason": "career_failed",
+                        "turn": turn,
+                        "runs_completed": int(self._loop_runs_completed),
+                    }
+                    self._last_action = f"FINISHED: career failed on turn {turn}"
+                self._record_history(
+                    turn,
+                    "Finish",
+                    "Career failed",
+                    f"Turn {turn}",
+                )
+                return "stop_loop_done"
+            self._execute_rpc_step(
+                {
+                    "endpoint": self._scenario_ep("factor_select"),
+                    "payload": {
+                        "skill_id_array": None,
+                        "current_turn": max(1, turn),
+                        "career_failed": True,
+                    },
+                },
+                state,
             )
-            if bundle:
-                for start_i in range(0, len(bundle), 64):
-                    chunk = bundle[start_i : start_i + 64]
-                    self._execute_rpc_step(
-                        {
-                            "endpoint": self._scenario_ep("gain_skills"),
-                            "payload": {
-                                "gain_skill_info_array": chunk,
-                                "current_turn": max(1, turn),
+            return "continue"
+
+        if not at_factor_select:
+            if purchase_mode == "manual":
+                self._close_brain_career(brain)
+                with self._lock:
+                    self._finished = True
+                    self._status = "finished"
+                    self._error = None
+                    self._loop_phase = ""
+                    self._result = {
+                        "reason": "manual_skills_ready",
+                        "turn": turn,
+                        "runs_completed": int(self._loop_runs_completed),
+                    }
+                    self._last_action = "FINISHED: manual skill purchase (buy in-game)"
+                self._record_history(
+                    turn,
+                    "Finish",
+                    "Paused for manual skill purchase",
+                    "Buy skills in-game",
+                )
+                return "stop_loop_done"
+
+            if not self._terminal_skills_bought:
+                bundle = terminal_skill_bundle(
+                    chara,
+                    purchase_mode=purchase_mode,
+                    filter_masks=opts.get("filter_masks"),
+                    skill_whitelist=opts.get("skill_whitelist"),
+                    skill_priorities=opts.get("skill_priorities"),
+                    skill_blacklist=opts.get("skill_blacklist"),
+                    fallback_scoremax=bool(opts.get("fallback_scoremax", True)),
+                    rejected_skills=self._rejected_skills,
+                )
+                if bundle:
+                    for start_i in range(0, len(bundle), 64):
+                        chunk = bundle[start_i : start_i + 64]
+                        self._execute_rpc_step(
+                            {
+                                "endpoint": self._scenario_ep("gain_skills"),
+                                "payload": {
+                                    "gain_skill_info_array": chunk,
+                                    "current_turn": max(1, turn),
+                                },
                             },
-                        },
-                        state,
-                    )
+                            state,
+                        )
+                    self._terminal_skills_bought = True
+                    return "continue"
                 self._terminal_skills_bought = True
-                return "continue"
-            self._terminal_skills_bought = True
 
         if self._model_mode == "scoremaxxer" or self._is_loop_enabled():
             fresh_chara = state.get("chara_info") if isinstance(state.get("chara_info"), dict) else chara
@@ -3510,7 +3596,7 @@ class MacroCareerRunner:
             p2_row = _resolve(int(rental_tid))
         return calc_succession_rank_point(int(card_id), p1_row, p2_row)
 
-    def _start_next_loop_career(self) -> tuple[dict[str, Any] | None, str | None]:
+    def _start_next_loop_career(self, *, previous_chara_id: int = 0) -> tuple[dict[str, Any] | None, str | None]:
         next_run = self._loop_run_index + 1
         blueprint = dict(self._loop_blueprint or {})
         if not blueprint or int(blueprint.get("card_id") or 0) <= 0:
@@ -3554,6 +3640,9 @@ class MacroCareerRunner:
 
             active_light = acct.get("single_mode_chara_light") or acct.get("single_mode_chara")
             if isinstance(active_light, dict) and int(active_light.get("single_mode_chara_id") or 0) > 0:
+                active_cid = int(active_light.get("single_mode_chara_id") or 0)
+                if previous_chara_id > 0 and active_cid == previous_chara_id:
+                    return None, "Loop paused: previous career is still active on server"
                 loaded = self._load_career(active_light)
                 self._reset_per_career_state()
                 with self._lock:
@@ -3828,6 +3917,7 @@ class MacroCareerRunner:
                 repeated_reject_key: tuple[str, int | None] | None = None
                 repeated_reject_count = 0
                 career_completed_this_run = False
+                run_chara_id = int((state.get("chara_info") or {}).get("single_mode_chara_id") or 0)
 
                 for _step in range(max_steps):
                     self._check_stop()
@@ -3995,28 +4085,60 @@ class MacroCareerRunner:
                     break
 
                 if career_completed_this_run:
-                    with self._lock:
-                        self._loop_runs_completed += 1
-                        done_count = self._loop_runs_completed
+                    finished_chara_id = int((state.get("chara_info") or {}).get("single_mode_chara_id") or 0) or run_chara_id
                     if not self._is_loop_enabled():
                         with self._lock:
+                            self._loop_runs_completed += 1
+                            done_count = self._loop_runs_completed
+                            reason = "career_failed" if self._career_failed_this_run else "career_complete"
                             self._finished = True
                             self._status = "finished"
                             self._error = None
                             self._loop_phase = ""
                             self._result = {
-                                "reason": "career_complete",
+                                "reason": reason,
                                 "turn": self._telemetry_turn,
                                 "runs_completed": done_count,
                             }
-                            self._last_action = "FINISHED: career_complete"
+                            self._last_action = (
+                                f"FINISHED: career failed on turn {self._telemetry_turn}"
+                                if self._career_failed_this_run
+                                else "FINISHED: career_complete"
+                            )
                         self._record_history(
                             self._telemetry_turn,
                             "Finish",
-                            "career complete",
-                            "career_complete",
+                            "Career failed" if self._career_failed_this_run else "career complete",
+                            f"Turn {self._telemetry_turn}" if self._career_failed_this_run else "career_complete",
                         )
                         break
+
+                    if not self._is_career_settled(state):
+                        stop_reason = "Loop paused: career ended without settling on server"
+                        with self._lock:
+                            done_count = self._loop_runs_completed
+                            self._finished = True
+                            self._status = "finished"
+                            self._error = None
+                            self._loop_phase = ""
+                            self._result = {
+                                "reason": "loop_paused",
+                                "detail": stop_reason,
+                                "turn": self._telemetry_turn,
+                                "runs_completed": done_count,
+                            }
+                            self._last_action = f"FINISHED: {stop_reason}"
+                        self._record_history(
+                            self._telemetry_turn,
+                            "Loop",
+                            stop_reason,
+                            f"Completed: {done_count}",
+                        )
+                        break
+
+                    with self._lock:
+                        self._loop_runs_completed += 1
+                        done_count = self._loop_runs_completed
 
                     if not self._wait_loop_rest(self._loop_run_index + 1):
                         with self._lock:
@@ -4038,7 +4160,7 @@ class MacroCareerRunner:
                         )
                         break
 
-                    next_state, stop_reason = self._start_next_loop_career()
+                    next_state, stop_reason = self._start_next_loop_career(previous_chara_id=finished_chara_id)
                     if next_state is None:
                         with self._lock:
                             self._finished = True

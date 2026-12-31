@@ -60,6 +60,7 @@ class CareerRunner(
     private var _latestAccountDataVersion: Int = 0
     private var _finalTurnPayload: LinkedHashMap<String, Any?>? = null
     private var _terminalSkillsBought: Boolean = false
+    private var _careerFailedThisRun: Boolean = false
 
     private var viewerIdHash: String = ""
     private val pendingDrainedStories = mutableListOf<Int>()
@@ -463,6 +464,7 @@ class CareerRunner(
         _latestAccountData = null
         _finalTurnPayload = null
         _terminalSkillsBought = false
+        _careerFailedThisRun = false
         pendingDrainedStories.clear()
         pendingSettledRaces.clear()
         lastCommand = null
@@ -2279,6 +2281,7 @@ class CareerRunner(
             val reqTurn = JsonCodec.asInt(payload["current_turn"], turn)
             val rawSkillIds = JsonCodec.asList(payload["skill_id_array"])
             val skillIds = rawSkillIds?.mapNotNull { JsonCodec.asLongOrNull(it)?.toInt() }
+            val careerFailed = JsonCodec.asBool(payload["career_failed"], false)
             var evCnt = skillIds?.size ?: 0
             val c = client ?: throw IllegalStateException("Client not initialized")
             sleepEndpointPacing(endpoint)
@@ -2288,17 +2291,19 @@ class CareerRunner(
                 c.factorSelect(skillIdArray = skillIds, currentTurn = reqTurn)
             } catch (exc: StateRecoveryException) {
                 if (!exc.isActionRejection()) throw exc
-                if (skillIds != null && skillIds.size > 1) {
+                if (!skillIds.isNullOrEmpty()) {
                     var fallbackRes: LinkedHashMap<String, Any?>? = null
-                    for (candSid in skillIds) {
-                        try {
-                            checkStop()
-                            lock.withLock { apiCalls += 1 }
-                            fallbackRes = c.factorSelect(skillIdArray = listOf(candSid), currentTurn = reqTurn)
-                            evCnt = 1
-                            break
-                        } catch (rejected: StateRecoveryException) {
-                            if (!rejected.isActionRejection()) throw rejected
+                    if (skillIds.size > 1) {
+                        for (candSid in skillIds) {
+                            try {
+                                checkStop()
+                                lock.withLock { apiCalls += 1 }
+                                fallbackRes = c.factorSelect(skillIdArray = listOf(candSid), currentTurn = reqTurn)
+                                evCnt = 1
+                                break
+                            } catch (rejected: StateRecoveryException) {
+                                if (!rejected.isActionRejection()) throw rejected
+                            }
                         }
                     }
                     fallbackRes ?: run {
@@ -2309,12 +2314,24 @@ class CareerRunner(
                     }
                 } else {
                     reloadCareerState(state)
-                    return
+                    if (
+                        JsonCodec.asMap(state["single_mode_factor_select_common"]) != null ||
+                        JsonCodec.asMap(state["single_mode_factor_lottery_common"]) != null ||
+                        JsonCodec.asMap(state["resume_factor_select"]) != null ||
+                        isCareerSettled(state)
+                    ) {
+                        return
+                    }
+                    throw exc
                 }
             }
             mergeCareerState(state, unwrapEnvelope(res))
             updateTelemetry(state)
-            recordHistory(turn, "Evolution", "Evolved $evCnt skill(s)", "Turn $turn")
+            if (careerFailed) {
+                recordHistory(turn, "Finish", "Career failed · rolling sparks", "Turn $turn")
+            } else {
+                recordHistory(turn, "Evolution", "Evolved $evCnt skill(s)", "Turn $turn")
+            }
             return
         }
 
@@ -2323,6 +2340,7 @@ class CareerRunner(
             masterSquareStreak = 0
             val reqTurn = JsonCodec.asInt(payload["current_turn"], turn)
             val lotteryId = JsonCodec.asInt(payload["factor_lottery_id"], 1)
+            val careerFailed = JsonCodec.asBool(payload["career_failed"], false)
             val c = client ?: throw IllegalStateException("Client not initialized")
             sleepEndpointPacing(endpoint)
             checkStop()
@@ -2330,7 +2348,12 @@ class CareerRunner(
             val res = c.finishCareer(currentTurn = reqTurn, factorLotteryId = lotteryId)
             mergeCareerState(state, unwrapEnvelope(res))
             updateTelemetry(state)
-            recordHistory(turn, "Finish", "Settled career", "Turn $turn")
+            recordHistory(
+                turn,
+                "Finish",
+                if (careerFailed) "Settled failed career" else "Settled career",
+                "Turn $turn",
+            )
             return
         }
 
@@ -2817,6 +2840,7 @@ class CareerRunner(
 
     private fun resetPerCareerState() {
         _terminalSkillsBought = false
+        _careerFailedThisRun = false
         terminalEvoSig = null
         pendingDrainedStories.clear()
         pendingSettledRaces.clear()
@@ -2839,6 +2863,14 @@ class CareerRunner(
         }
     }
 
+    private fun isCareerSettled(state: Map<String, Any?>): Boolean {
+        if (JsonCodec.asMap(state["single_mode_finish_common"]) != null) return true
+        val chara = JsonCodec.asMap(state["chara_info"]) ?: emptyMap()
+        val careerSt = JsonCodec.asInt(chara["state"], 0)
+        val turn = JsonCodec.asInt(chara["turn"], 0)
+        return careerSt == 4 || turn > UmaDumpExport.FINAL_CAREER_TURN
+    }
+
     private fun maybeHandleTerminalState(
         state: LinkedHashMap<String, Any?>,
         brain: BrainClient,
@@ -2859,20 +2891,29 @@ class CareerRunner(
         val ps = JsonCodec.asInt(chara["playing_state"], 0)
         val careerSt = JsonCodec.asInt(chara["state"], 0)
 
-        if (
-            JsonCodec.asMap(state["single_mode_finish_common"]) != null ||
-            careerSt == 2 ||
-            turn > UmaDumpExport.FINAL_CAREER_TURN
-        ) {
+        if (isCareerSettled(state)) {
             closeBrainCareer(brain)
             return "career_done"
         }
 
+        if (careerSt == 1 || careerSt == 2) {
+            _careerFailedThisRun = true
+        }
+
+        val resumeFsRaw = JsonCodec.asMap(state["resume_factor_select"])
+        val resumeFsAsFactorCommon = resumeFsRaw?.takeIf {
+            JsonCodec.asList(it["factor_select_info_array"]) != null ||
+                JsonCodec.asInt(it["select_lottery_id"], 0) > 0 ||
+                ps == 11 ||
+                ps == 20
+        }
         val factorCommon = JsonCodec.asMap(state["single_mode_factor_select_common"])
-        if (factorCommon != null) {
+            ?: JsonCodec.asMap(state["single_mode_factor_lottery_common"])
+            ?: resumeFsAsFactorCommon
+        if (factorCommon != null || ps == 20) {
             if (modelMode == "scoremaxxer" || isLoopEnabled()) {
-                val entries = JsonCodec.asList(factorCommon["factor_select_info_array"]) ?: emptyList()
-                var lotteryId = JsonCodec.asInt(factorCommon["select_lottery_id"], 0)
+                val entries = JsonCodec.asList(factorCommon?.get("factor_select_info_array")) ?: emptyList()
+                var lotteryId = JsonCodec.asInt(factorCommon?.get("select_lottery_id"), 0)
                 if (lotteryId <= 0) {
                     lotteryId = entries.mapNotNull { JsonCodec.asMap(it) }
                         .map { JsonCodec.asInt(it["lottery_id"], 0) }
@@ -2884,6 +2925,7 @@ class CareerRunner(
                         "payload" to linkedMapOf(
                             "current_turn" to maxOf(1, turn),
                             "factor_lottery_id" to lotteryId,
+                            "career_failed" to _careerFailedThisRun,
                         ),
                     ),
                     state,
@@ -2895,65 +2937,105 @@ class CareerRunner(
             return "career_done"
         }
 
-        val atTerminal = (ps == 5 && turn >= UmaDumpExport.FINAL_CAREER_TURN) || careerSt == 3
+        if (ps in setOf(2, 3, 4, 12, 13, 14, 15)) return "delegate"
+
+        val careerFailed = careerSt == 1 || careerSt == 2
+        val atFactorSelect = ps == 11
+        val atTerminal = careerFailed || atFactorSelect || (ps == 5 && turn >= UmaDumpExport.FINAL_CAREER_TURN) || careerSt == 3
         if (!atTerminal) return "delegate"
 
         val opts = activeSkillOpts ?: buildTerminalSkillOptions(null)
         val purchaseMode = (opts["purchase_mode"] ?: "auto").toString().trim().lowercase()
-        if (purchaseMode == "manual") {
-            closeBrainCareer(brain)
-            lock.withLock {
-                _finished = true
-                _status = "finished"
-                _error = null
-                loopPhase = ""
-                _result = linkedMapOf(
-                    "reason" to "manual_skills_ready",
-                    "turn" to turn,
-                    "runs_completed" to loopRunsCompleted,
-                )
-                lastAction = "FINISHED: manual skill purchase (buy in-game)"
+
+        if (careerFailed) {
+            val settleFailed = isLoopEnabled() || (modelMode == "scoremaxxer" && purchaseMode != "manual")
+            if (!settleFailed) {
+                closeBrainCareer(brain)
+                lock.withLock {
+                    _finished = true
+                    _status = "finished"
+                    _error = null
+                    loopPhase = ""
+                    _result = linkedMapOf(
+                        "reason" to "career_failed",
+                        "turn" to turn,
+                        "runs_completed" to loopRunsCompleted,
+                    )
+                    lastAction = "FINISHED: career failed on turn $turn"
+                }
+                recordHistory(turn, "Finish", "Career failed", "Turn $turn")
+                return "stop_loop_done"
             }
-            recordHistory(turn, "Finish", "Paused for manual skill purchase", "Buy skills in-game")
-            return "stop_loop_done"
+            executeRpcStep(
+                linkedMapOf(
+                    "endpoint" to scenarioEp("factor_select"),
+                    "payload" to linkedMapOf(
+                        "skill_id_array" to null,
+                        "current_turn" to maxOf(1, turn),
+                        "career_failed" to true,
+                    ),
+                ),
+                state,
+            )
+            return "continue"
         }
 
-        if (!_terminalSkillsBought) {
-            @Suppress("UNCHECKED_CAST")
-            val filterMasks = opts["filter_masks"] as? List<Int>
-            @Suppress("UNCHECKED_CAST")
-            val skillWhitelist = opts["skill_whitelist"] as? List<Int>
-            val skillPriorities = JsonCodec.asMap(opts["skill_priorities"])
-            @Suppress("UNCHECKED_CAST")
-            val skillBlacklist = opts["skill_blacklist"] as? List<Int>
-            val fallbackScoremax = JsonCodec.asBool(opts["fallback_scoremax"], true)
-            val bundle = terminalSkillBundle(
-                chara,
-                purchaseMode = purchaseMode,
-                filterMasks = filterMasks,
-                skillWhitelist = skillWhitelist,
-                skillPriorities = skillPriorities,
-                skillBlacklist = skillBlacklist,
-                fallbackScoremax = fallbackScoremax,
-                rejectedSkills = rejectedSkills,
-            )
-            if (bundle.isNotEmpty()) {
-                for (chunk in bundle.chunked(64)) {
-                    executeRpcStep(
-                        linkedMapOf(
-                            "endpoint" to scenarioEp("gain_skills"),
-                            "payload" to linkedMapOf(
-                                "gain_skill_info_array" to chunk,
-                                "current_turn" to maxOf(1, turn),
-                            ),
-                        ),
-                        state,
+        if (!atFactorSelect) {
+            if (purchaseMode == "manual") {
+                closeBrainCareer(brain)
+                lock.withLock {
+                    _finished = true
+                    _status = "finished"
+                    _error = null
+                    loopPhase = ""
+                    _result = linkedMapOf(
+                        "reason" to "manual_skills_ready",
+                        "turn" to turn,
+                        "runs_completed" to loopRunsCompleted,
                     )
+                    lastAction = "FINISHED: manual skill purchase (buy in-game)"
+                }
+                recordHistory(turn, "Finish", "Paused for manual skill purchase", "Buy skills in-game")
+                return "stop_loop_done"
+            }
+
+            if (!_terminalSkillsBought) {
+                @Suppress("UNCHECKED_CAST")
+                val filterMasks = opts["filter_masks"] as? List<Int>
+                @Suppress("UNCHECKED_CAST")
+                val skillWhitelist = opts["skill_whitelist"] as? List<Int>
+                val skillPriorities = JsonCodec.asMap(opts["skill_priorities"])
+                @Suppress("UNCHECKED_CAST")
+                val skillBlacklist = opts["skill_blacklist"] as? List<Int>
+                val fallbackScoremax = JsonCodec.asBool(opts["fallback_scoremax"], true)
+                val bundle = terminalSkillBundle(
+                    chara,
+                    purchaseMode = purchaseMode,
+                    filterMasks = filterMasks,
+                    skillWhitelist = skillWhitelist,
+                    skillPriorities = skillPriorities,
+                    skillBlacklist = skillBlacklist,
+                    fallbackScoremax = fallbackScoremax,
+                    rejectedSkills = rejectedSkills,
+                )
+                if (bundle.isNotEmpty()) {
+                    for (chunk in bundle.chunked(64)) {
+                        executeRpcStep(
+                            linkedMapOf(
+                                "endpoint" to scenarioEp("gain_skills"),
+                                "payload" to linkedMapOf(
+                                    "gain_skill_info_array" to chunk,
+                                    "current_turn" to maxOf(1, turn),
+                                ),
+                            ),
+                            state,
+                        )
+                    }
+                    _terminalSkillsBought = true
+                    return "continue"
                 }
                 _terminalSkillsBought = true
-                return "continue"
             }
-            _terminalSkillsBought = true
         }
 
         if (modelMode == "scoremaxxer" || isLoopEnabled()) {
@@ -3275,7 +3357,7 @@ class CareerRunner(
         return catalog?.calcSuccessionRankPoint(cardId, p1Row, p2Row) ?: 0
     }
 
-    private fun startNextLoopCareer(): Pair<LinkedHashMap<String, Any?>?, String?> {
+    private fun startNextLoopCareer(previousCharaId: Long = 0L): Pair<LinkedHashMap<String, Any?>?, String?> {
         val nextRun = lock.withLock { loopRunIndex + 1 }
         val blueprint = loopBlueprint?.let { LinkedHashMap(it) }
         val cardId = JsonCodec.asInt(blueprint?.get("card_id"), 0)
@@ -3324,6 +3406,10 @@ class CareerRunner(
 
             val activeLight = JsonCodec.asMap(acct["single_mode_chara_light"] ?: acct["single_mode_chara"])
             if (activeLight != null && JsonCodec.asLong(activeLight["single_mode_chara_id"], 0L) > 0L) {
+                val activeCid = JsonCodec.asLong(activeLight["single_mode_chara_id"], 0L)
+                if (previousCharaId > 0L && activeCid == previousCharaId) {
+                    return null to "Loop paused: previous career is still active on server"
+                }
                 val loaded = loadCareer(activeLight)
                 resetPerCareerState()
                 lock.withLock {
@@ -3585,6 +3671,7 @@ class CareerRunner(
                 var repeatedRejectCount = 0
                 var careerCompletedThisRun = false
                 var exhaustedMaxSteps = true
+                val runCharaId = JsonCodec.asLong(JsonCodec.asMap(state["chara_info"])?.get("single_mode_chara_id"), 0L)
 
                 for (step in 0 until maxSteps) {
                     checkStop()
@@ -3760,26 +3847,61 @@ class CareerRunner(
                 if (lock.withLock { _finished }) break
 
                 if (careerCompletedThisRun) {
-                    val doneCount = lock.withLock {
-                        loopRunsCompleted += 1
-                        loopRunsCompleted
-                    }
+                    val finishedCharaId = JsonCodec.asLong(JsonCodec.asMap(state["chara_info"])?.get("single_mode_chara_id"), 0L)
+                        .takeIf { it > 0L } ?: runCharaId
                     if (!isLoopEnabled()) {
-                        val turnNow = lock.withLock {
+                        val failedRun = _careerFailedThisRun
+                        val (doneCount, turnNow) = lock.withLock {
+                            loopRunsCompleted += 1
+                            val reason = if (failedRun) "career_failed" else "career_complete"
                             _finished = true
                             _status = "finished"
                             _error = null
                             loopPhase = ""
                             _result = linkedMapOf(
-                                "reason" to "career_complete",
+                                "reason" to reason,
                                 "turn" to telemetryTurn,
-                                "runs_completed" to doneCount,
+                                "runs_completed" to loopRunsCompleted,
                             )
-                            lastAction = "FINISHED: career_complete"
-                            telemetryTurn
+                            lastAction = if (failedRun) {
+                                "FINISHED: career failed on turn $telemetryTurn"
+                            } else {
+                                "FINISHED: career_complete"
+                            }
+                            loopRunsCompleted to telemetryTurn
                         }
-                        recordHistory(turnNow, "Finish", "career complete", "career_complete")
+                        recordHistory(
+                            turnNow,
+                            "Finish",
+                            if (failedRun) "Career failed" else "career complete",
+                            if (failedRun) "Turn $turnNow" else "career_complete",
+                        )
                         break
+                    }
+
+                    if (!isCareerSettled(state)) {
+                        val detail = "Loop paused: career ended without settling on server"
+                        val (doneCount, turnNow) = lock.withLock {
+                            _finished = true
+                            _status = "finished"
+                            _error = null
+                            loopPhase = ""
+                            _result = linkedMapOf(
+                                "reason" to "loop_paused",
+                                "detail" to detail,
+                                "turn" to telemetryTurn,
+                                "runs_completed" to loopRunsCompleted,
+                            )
+                            lastAction = "FINISHED: $detail"
+                            loopRunsCompleted to telemetryTurn
+                        }
+                        recordHistory(turnNow, "Loop", detail, "Completed: $doneCount")
+                        break
+                    }
+
+                    val doneCount = lock.withLock {
+                        loopRunsCompleted += 1
+                        loopRunsCompleted
                     }
 
                     val nextRunNum = lock.withLock { loopRunIndex + 1 }
@@ -3801,7 +3923,7 @@ class CareerRunner(
                         break
                     }
 
-                    val (nextState, stopReason) = startNextLoopCareer()
+                    val (nextState, stopReason) = startNextLoopCareer(previousCharaId = finishedCharaId)
                     if (nextState == null) {
                         val detail = stopReason ?: "Loop paused"
                         val turnNow = lock.withLock {
@@ -3889,6 +4011,7 @@ class CareerRunner(
             "single_mode_start_common",
             "single_mode_load_common",
             "single_mode_factor_select_common",
+            "single_mode_factor_lottery_common",
             "single_mode_finish_common",
             "race_start_info",
             "race_reward_info",
@@ -3914,6 +4037,8 @@ class CareerRunner(
             "venus_data_set",
             "succession_trained_chara_data",
             "single_mode_factor_select_common",
+            "single_mode_factor_lottery_common",
+            "resume_factor_select",
         )
         private val MERGE_DICT_KEYS = listOf(
             "chara_info",
@@ -3925,6 +4050,8 @@ class CareerRunner(
             "single_mode_finish_common",
             "succession_trained_chara_data",
             "single_mode_factor_select_common",
+            "single_mode_factor_lottery_common",
+            "resume_factor_select",
         )
 
         private val COMMAND_LABELS = mapOf(

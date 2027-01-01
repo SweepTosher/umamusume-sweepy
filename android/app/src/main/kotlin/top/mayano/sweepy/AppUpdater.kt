@@ -8,25 +8,20 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
-import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.os.StatFs
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
-import androidx.core.content.pm.PackageInfoCompat
 import okhttp3.Call
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
 import top.mayano.sweepy.core.AppBuildInfo
 import top.mayano.sweepy.core.JsonCodec
-import top.mayano.sweepy.core.LatestReleaseRedirectResult
 import top.mayano.sweepy.core.PrivateFiles
 import top.mayano.sweepy.core.ReleaseVersion
 import top.mayano.sweepy.core.SweepyEngine
@@ -37,21 +32,12 @@ import top.mayano.sweepy.core.UpdateService
 import top.mayano.sweepy.core.buildCanonicalUpdateSnapshot
 import top.mayano.sweepy.core.buildSafeReleaseUrl
 import top.mayano.sweepy.core.bytesToHex
-import top.mayano.sweepy.core.findSha256SumsAsset
 import top.mayano.sweepy.core.hexToBytes
-import top.mayano.sweepy.core.parseLatestReleaseRedirect
-import top.mayano.sweepy.core.parseSha256Sums
 import top.mayano.sweepy.core.sanitizeReleaseNotes
-import top.mayano.sweepy.core.selectBestApkAsset
 import top.mayano.sweepy.core.validateGitHubAssetUrl
-import top.mayano.sweepy.core.validateRedirectUrl
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
-import java.io.IOException
-import java.io.RandomAccessFile
 import java.lang.ref.WeakReference
-import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -59,32 +45,8 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.locks.ReentrantLock
-import kotlin.concurrent.withLock
 import kotlin.random.Random
-
-fun readAppBuildInfo(context: Context): AppBuildInfo {
-    val pm = context.packageManager
-    val pkgInfo = runCatching {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0L))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.getPackageInfo(context.packageName, 0)
-        }
-    }.getOrNull()
-    val rawName = pkgInfo?.versionName?.trim()?.takeIf { it.isNotEmpty() } ?: "8"
-    val code = pkgInfo?.let { PackageInfoCompat.getLongVersionCode(it) } ?: 80000L
-    val debuggable = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-    return AppBuildInfo(
-        versionName = rawName,
-        versionCode = code,
-        isDebuggable = debuggable,
-        platform = "android",
-    )
-}
 
 class UpdateInstallReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
@@ -114,7 +76,7 @@ class UpdateInstallReceiver : BroadcastReceiver() {
         }
         val timeoutTask = Runnable { finishOnce() }
         fallbackHandler.postDelayed(timeoutTask, 8000L)
-        SweepyApplication.withRuntime(context) { rt ->
+        SweepyApplication.withRuntime(context, onFailure = finishOnce) { rt ->
             try {
                 rt.updater.onInstallStatusReceived(context, copyIntent, fromColdStart = true)
             } finally {
@@ -133,9 +95,20 @@ class AndroidAppUpdater(
     context: Context,
     private val runtimeDir: Path,
     baseHttp: OkHttpClient,
-    private val ioExecutor: ExecutorService,
-    override val buildInfo: AppBuildInfo = readAppBuildInfo(context),
 ) : UpdateService {
+    override val buildInfo: AppBuildInfo = context.run {
+        val info = if (Build.VERSION.SDK_INT >= 33) {
+            packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0)
+        }
+        AppBuildInfo(
+            versionName = requireNotNull(info.versionName),
+            versionCode = PackageInfoCompat.getLongVersionCode(info),
+            isDebuggable = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0,
+        )
+    }
     private val appContext: Context = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private val cacheFile: Path = runtimeDir.resolve("update_cache.json")
@@ -143,27 +116,10 @@ class AndroidAppUpdater(
     private val partFile: File = File(updatesDir, "pending.apk.part")
     private val verifiedFile: File = File(updatesDir, "pending.apk")
 
-    private val downloadHttp: OkHttpClient = baseHttp.newBuilder()
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .callTimeout(0, TimeUnit.SECONDS)
-        .build()
-
-    private val metadataHttp: OkHttpClient = baseHttp.newBuilder()
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .callTimeout(20, TimeUnit.SECONDS)
-        .build()
+    private val installs = InstallStore(appContext)
+    private val transfer = ReleaseTransfer(appContext, buildInfo, baseHttp, partFile, ::updateDownloadProgress)
 
     private val updateStateLock = Any()
-    private val checkIdleLock = ReentrantLock()
-    private val checkIdleCond = checkIdleLock.newCondition()
     private val updaterExecutor: ExecutorService = Executors.newSingleThreadExecutor { task ->
         Thread(task, "sweepy-updater").apply { isDaemon = true }
     }
@@ -171,8 +127,6 @@ class AndroidAppUpdater(
     @Volatile private var boundEngine: SweepyEngine? = null
     @Volatile private var currentState: String = "idle"
     @Volatile private var closed: Boolean = false
-    @Volatile private var cancelRequested: Boolean = false
-    @Volatile private var activeCall: Call? = null
     @Volatile private var startupCheckScheduled: Boolean = false
 
     private var currentStage: String = ""
@@ -209,43 +163,6 @@ class AndroidAppUpdater(
     private var pendingConfirmIntent: Intent? = null
     private var foregroundActivityRef: WeakReference<Activity>? = null
 
-    private data class VerifiedApkResult(
-        val sha256: ByteArray,
-        val versionCode: Long,
-    )
-
-    private data class CachedReleaseMeta(
-        val tag: String,
-        val releaseUrl: String,
-        val releaseNotes: String,
-        val publishedAt: String,
-        val apkName: String,
-        val apkUrl: String,
-        val apkSize: Long,
-        val apkSha256: String?,
-        val sha256SumsUrl: String?,
-        val sha256SumsSize: Long,
-        val rateLimitedMeta: Boolean,
-    )
-
-    private data class PendingUpdateMarker(
-        val awaitingPermission: Boolean,
-        val tag: String,
-        val versionCode: Long,
-        val apkPath: String,
-        val sha256: String,
-        val createdAtMs: Long,
-    )
-
-    private class UpdateStageException(
-        val code: String,
-        val userDetail: String,
-        val canRetry: Boolean = true,
-        val releasesFallback: Boolean = false,
-    ) : RuntimeException(userDetail)
-
-    private class DownloadCanceledException : RuntimeException("canceled")
-
     init {
         loadCacheFromDisk()
     }
@@ -264,19 +181,19 @@ class AndroidAppUpdater(
         latestMeta?.tag?.takeIf { UpdateConstants.SAFE_TAG_RE.matches(it) }
     }
 
-    fun scheduleStartupCheck(bootId: String) {
+    fun scheduleStartupCheck() {
         if (closed || isUpdateCheckDisabledByEnv()) return
         if (startupCheckScheduled) return
         startupCheckScheduled = true
         mainHandler.postDelayed({
             if (closed) return@postDelayed
-            triggerBackgroundCheckIfDue(bootId)
+            triggerBackgroundCheckIfDue()
         }, STARTUP_CHECK_DELAY_MS)
     }
 
     fun cleanupStartupStorage(protectedSessionIds: Set<Int> = emptySet()) {
-        val pending = readPendingMarker()
-        val persistedSession = readPersistedInstallSession()
+        val pending = installs.pending()
+        val persistedSession = installs.session()
         val nowMs = System.currentTimeMillis()
         val pendingValid = pending != null &&
             pending.awaitingPermission &&
@@ -284,12 +201,12 @@ class AndroidAppUpdater(
             (pending.versionCode > buildInfo.versionCode ||
                 (pending.tag.isNotEmpty() && ReleaseVersion.isNewer(pending.tag, buildInfo.normalizedVersion)))
         if (pending != null && !pendingValid) {
-            clearPendingMarker()
+            installs.clearPending()
         }
         val persistedSessionValid = persistedSession != null &&
             (nowMs - persistedSession.second) in 0L..ACTIVE_SESSION_RECOVERY_TTL_MS
         if (persistedSession != null && !persistedSessionValid) {
-            clearPersistedInstallSession()
+            installs.clearSession()
         }
         val keepSessions = HashSet<Int>(protectedSessionIds)
         if (persistedSessionValid) {
@@ -325,7 +242,7 @@ class AndroidAppUpdater(
         val tag = meta?.tag ?: ""
         val existingVerifiedPath = if (verifiedFile.isFile) verifiedFile.absolutePath else ""
         if (tag.isEmpty() && verCode <= buildInfo.versionCode) return
-        writePendingMarkerAsync(
+        installs.save(
             PendingUpdateMarker(
                 awaitingPermission = true,
                 tag = tag,
@@ -338,7 +255,7 @@ class AndroidAppUpdater(
     }
 
     fun rollbackPendingPermissionGrant() {
-        clearPendingMarkerAsync()
+        installs.clearPending()
         synchronized(updateStateLock) {
             if (currentStage == "awaiting_permission") {
                 currentStage = ""
@@ -431,7 +348,7 @@ class AndroidAppUpdater(
             armSilentCancelWatchdog(checkWatchdogSessionId)
         }
 
-        val pending = readPendingMarker()
+        val pending = installs.pending()
         if (pending != null && pending.awaitingPermission) {
             val ageMs = System.currentTimeMillis() - pending.createdAtMs
             val fresh = ageMs in 0L..PENDING_UPDATE_TTL_MS
@@ -439,9 +356,9 @@ class AndroidAppUpdater(
                 (pending.tag.isNotEmpty() && ReleaseVersion.isNewer(pending.tag, buildInfo.normalizedVersion)) ||
                 (pending.tag.isEmpty() && pending.versionCode == 0L)
             if (!fresh || !stillNewer) {
-                updaterExecutor.execute { clearPendingMarker() }
+                updaterExecutor.execute { installs.clearPending() }
             } else if (!canInstallPackages()) {
-                updaterExecutor.execute { clearPendingMarker() }
+                updaterExecutor.execute { installs.clearPending() }
                 synchronized(updateStateLock) {
                     if (currentState == "available") {
                         currentStage = "awaiting_permission"
@@ -451,63 +368,14 @@ class AndroidAppUpdater(
                     }
                 }
             } else {
-                var warmMeta: CachedReleaseMeta? = null
-                val shouldProceed = synchronized(updateStateLock) {
-                    if (pendingResumeInFlight || currentState in UpdateConstants.APPLY_ACTIVE_STATES) {
-                        false
-                    } else {
-                        pendingResumeInFlight = true
-                        val cur = latestMeta
-                        if (
-                            cur != null &&
-                            (pending.tag.isEmpty() || cur.tag == pending.tag) &&
-                            currentState in setOf("available", "error") &&
-                            !buildInfo.isDebuggable &&
-                            !signatureMismatchLocked &&
-                            !cur.rateLimitedMeta &&
-                            cur.apkUrl.isNotEmpty()
-                        ) {
-                            warmMeta = cur
-                        }
-                        true
-                    }
+                val engine = boundEngine ?: return
+                synchronized(updateStateLock) {
+                    if (pendingResumeInFlight || currentState in UpdateConstants.APPLY_ACTIVE_STATES) return
+                    pendingResumeInFlight = true
+                    seq++
                 }
-                if (!shouldProceed) return
-                val engine = boundEngine
-                val immediateTarget = warmMeta
-                if (engine != null && engine.isLoggedIn() && immediateTarget != null) {
-                    val res = engine.applyUpdate(expectedTarget = immediateTarget.tag)
-                    if (res.status == 202) {
-                        synchronized(updateStateLock) { pendingResumeInFlight = false }
-                        updaterExecutor.execute { clearPendingMarker() }
-                    } else if (res.status == 409 && res.payload["error"] == "auth_in_progress") {
-                        synchronized(updateStateLock) {
-                            if (currentState !in UpdateConstants.APPLY_ACTIVE_STATES && currentState != "checking") {
-                                currentState = "checking"
-                                currentStage = ""
-                                currentStageLabel = "Resuming update"
-                                userInitiated = true
-                                seq += 1
-                            }
-                        }
-                        ioExecutor.execute { resumeAfterPermissionGranted(pending) }
-                    } else {
-                        synchronized(updateStateLock) { pendingResumeInFlight = false }
-                        if (res.payload["error"] != "permission_required") {
-                            updaterExecutor.execute { clearPendingMarker() }
-                        }
-                    }
-                } else {
-                    synchronized(updateStateLock) {
-                        if (currentState !in UpdateConstants.APPLY_ACTIVE_STATES && currentState != "checking") {
-                            currentState = "checking"
-                            currentStage = ""
-                            currentStageLabel = "Resuming update"
-                            userInitiated = true
-                            seq += 1
-                        }
-                    }
-                    ioExecutor.execute { resumeAfterPermissionGranted(pending) }
+                engine.afterInitialAuth {
+                    if (!closed) updaterExecutor.execute { resumeAfterPermissionGranted(pending, engine) }
                 }
             }
         }
@@ -527,7 +395,7 @@ class AndroidAppUpdater(
         triggerBackgroundCheck: Boolean,
     ): LinkedHashMap<String, Any?> {
         if (triggerBackgroundCheck && !isUpdateCheckDisabledByEnv()) {
-            triggerBackgroundCheckIfDue(bootId)
+            triggerBackgroundCheckIfDue()
         }
         val canInstallPerm = canInstallPackages()
         return synchronized(updateStateLock) {
@@ -544,44 +412,15 @@ class AndroidAppUpdater(
         val nowMono = SystemClock.elapsedRealtime()
         val nowSec = nowEpochSec()
         val canInstallPerm = canInstallPackages()
-        val shouldSpawn = synchronized(updateStateLock) {
-            if (pendingResumeInFlight || currentState == "checking" || currentState in UpdateConstants.APPLY_ACTIVE_STATES) {
-                return UpdateActionResponse(200, linkedMapOf("ok" to true, "update" to snapshotLocked(bootId, liveBlocker, canInstallPerm)))
-            }
-            if (force && userInitiated && currentState != "error" && lastManualCheckMonoMs > 0L) {
-                val elapsedMs = nowMono - lastManualCheckMonoMs
-                if (elapsedMs in 0L until MANUAL_COOLDOWN_MS) {
-                    return UpdateActionResponse(200, linkedMapOf("ok" to true, "update" to snapshotLocked(bootId, liveBlocker, canInstallPerm)))
-                }
-            }
-            if (!force && nextCheckAtSec != null && nowSec < nextCheckAtSec!! && currentState != "idle") {
-                return UpdateActionResponse(200, linkedMapOf("ok" to true, "update" to snapshotLocked(bootId, liveBlocker, canInstallPerm)))
-            }
-            if (checkInFlight) {
-                return UpdateActionResponse(200, linkedMapOf("ok" to true, "update" to snapshotLocked(bootId, liveBlocker, canInstallPerm)))
-            }
-            checkInFlight = true
-            if (force && userInitiated) {
-                lastManualCheckMonoMs = nowMono
-            }
-            currentState = "checking"
-            currentStage = ""
-            currentStageLabel = "Checking for updates"
-            this.userInitiated = userInitiated
-            errorCode = null
-            errorDetail = ""
-            retryable = false
-            notice = ""
-            seq += 1
-            true
+        synchronized(updateStateLock) {
+            val coolingDown = force && userInitiated && currentState != "error" && lastManualCheckMonoMs > 0L &&
+                nowMono - lastManualCheckMonoMs in 0L until MANUAL_COOLDOWN_MS
+            val recent = !force && currentState != "idle" && nextCheckAtSec?.let { nowSec < it } == true
+            val queued = !coolingDown && !recent && scheduleCheck(force, userInitiated)
+            if (queued && force && userInitiated) lastManualCheckMonoMs = nowMono
+            val snap = snapshotLocked(bootId, liveBlocker, canInstallPerm)
+            return UpdateActionResponse(if (queued) 202 else 200, linkedMapOf("ok" to true, "update" to snap))
         }
-        if (shouldSpawn) {
-            updaterExecutor.execute {
-                runCheckWorker(force = force, userInitiated = userInitiated)
-            }
-        }
-        val snap = synchronized(updateStateLock) { snapshotLocked(bootId, liveBlocker, canInstallPerm) }
-        return UpdateActionResponse(202, linkedMapOf("ok" to true, "update" to snap))
     }
 
     override fun apply(
@@ -600,7 +439,7 @@ class AndroidAppUpdater(
             )
         }
 
-        val availBytes = availableCacheBytes()
+        val availBytes = transfer.availableCacheBytes()
 
         var targetToRun: CachedReleaseMeta? = null
         var pendingMarkerToWrite: PendingUpdateMarker? = null
@@ -702,7 +541,7 @@ class AndroidAppUpdater(
                     linkedMapOf(
                         "ok" to false,
                         "error" to "insufficient_storage",
-                        "detail" to formatRequiredMbMessage(requiredBytes),
+                        "detail" to transfer.formatRequiredMbMessage(requiredBytes),
                         "update" to snapshotLocked(bootId, null, canInstall),
                     ),
                 )
@@ -711,7 +550,7 @@ class AndroidAppUpdater(
             currentStage = ""
             currentStageLabel = "Downloading update"
             userInitiated = true
-            cancelRequested = false
+            transfer.begin()
             bytesDownloaded = 0L
             bytesTotal = meta.apkSize
             progressPercent = if (meta.apkSize > 0L) 0 else null
@@ -726,7 +565,7 @@ class AndroidAppUpdater(
         if (delegateToRetryCheck) {
             return check(bootId = bootId, force = true, userInitiated = true, liveBlocker = null)
         }
-        pendingMarkerToWrite?.let { writePendingMarkerAsync(it) }
+        pendingMarkerToWrite?.let { installs.save(it) }
         if (earlyResponse != null) return earlyResponse
 
         val meta = targetToRun!!
@@ -780,8 +619,7 @@ class AndroidAppUpdater(
                     ),
                 )
             }
-            cancelRequested = true
-            callToCancel = activeCall
+            callToCancel = transfer.cancel()
             null
         }
         if (response != null) return response
@@ -793,11 +631,7 @@ class AndroidAppUpdater(
     override fun close() {
         val callToCancel = synchronized(updateStateLock) {
             closed = true
-            cancelRequested = true
-            activeCall
-        }
-        checkIdleLock.withLock {
-            checkIdleCond.signalAll()
+            transfer.cancel()
         }
         cancelWatchdogTasks()
         unregisterActiveSessionCallback()
@@ -810,7 +644,7 @@ class AndroidAppUpdater(
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
         val sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
         if (sessionId < 0) return
-        val persistedMatch = readPersistedInstallSession()?.first == sessionId
+        val persistedMatch = installs.session()?.first == sessionId
         val (accepted, adoptedColdStart) = synchronized(updateStateLock) {
             if (sessionId in abandonedSessionIds) {
                 false to false
@@ -844,7 +678,7 @@ class AndroidAppUpdater(
                 if (confirmIntent == null) {
                     cancelWatchdogTasks()
                     unregisterActiveSessionCallback()
-                    clearPersistedInstallSessionAsync()
+                    installs.clearSession()
                     updaterExecutor.execute { cleanupStagedApks() }
                     transitionToError(
                         code = "install_failed",
@@ -914,9 +748,9 @@ class AndroidAppUpdater(
             PackageInstaller.STATUS_SUCCESS -> {
                 cancelWatchdogTasks()
                 unregisterActiveSessionCallback()
-                clearPersistedInstallSessionAsync()
+                installs.clearSession()
                 updaterExecutor.execute {
-                    clearPendingMarker()
+                    installs.clearPending()
                     cleanupStagedApks()
                 }
                 cancelUpdateNotification()
@@ -938,7 +772,7 @@ class AndroidAppUpdater(
             PackageInstaller.STATUS_FAILURE_ABORTED -> {
                 cancelWatchdogTasks()
                 unregisterActiveSessionCallback()
-                clearPersistedInstallSessionAsync()
+                installs.clearSession()
                 synchronized(updateStateLock) {
                     recordAbandonedSessionLocked(sessionId)
                     pendingConfirmIntent = null
@@ -966,7 +800,7 @@ class AndroidAppUpdater(
             PackageInstaller.STATUS_FAILURE_STORAGE -> {
                 cancelWatchdogTasks()
                 unregisterActiveSessionCallback()
-                clearPersistedInstallSessionAsync()
+                installs.clearSession()
                 updaterExecutor.execute { cleanupStagedApks() }
                 cancelUpdateNotification()
                 transitionToError(
@@ -978,7 +812,7 @@ class AndroidAppUpdater(
             PackageInstaller.STATUS_FAILURE_CONFLICT -> {
                 cancelWatchdogTasks()
                 unregisterActiveSessionCallback()
-                clearPersistedInstallSessionAsync()
+                installs.clearSession()
                 updaterExecutor.execute { cleanupStagedApks() }
                 cancelUpdateNotification()
                 transitionToError(
@@ -991,7 +825,7 @@ class AndroidAppUpdater(
             PackageInstaller.STATUS_FAILURE_INCOMPATIBLE -> {
                 cancelWatchdogTasks()
                 unregisterActiveSessionCallback()
-                clearPersistedInstallSessionAsync()
+                installs.clearSession()
                 updaterExecutor.execute { cleanupStagedApks() }
                 cancelUpdateNotification()
                 transitionToError(
@@ -1004,7 +838,7 @@ class AndroidAppUpdater(
             else -> {
                 cancelWatchdogTasks()
                 unregisterActiveSessionCallback()
-                clearPersistedInstallSessionAsync()
+                installs.clearSession()
                 updaterExecutor.execute { cleanupStagedApks() }
                 cancelUpdateNotification()
                 transitionToError(
@@ -1146,7 +980,7 @@ class AndroidAppUpdater(
         if (!shouldRecover) return
         cancelWatchdogTasks()
         unregisterActiveSessionCallback()
-        clearPersistedInstallSessionAsync()
+        installs.clearSession()
         cancelUpdateNotification()
         runCatching { appContext.packageManager.packageInstaller.abandonSession(expectedSessionId) }
         updaterExecutor.execute { cleanupStagedApks() }
@@ -1226,515 +1060,115 @@ class AndroidAppUpdater(
         abandonedSessionIds.add(sessionId)
     }
 
-    private fun awaitCheckIdle(timeoutMs: Long) {
-        val deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L
-        checkIdleLock.withLock {
-            while (!closed && synchronized(updateStateLock) { checkInFlight }) {
-                val remNs = deadlineNs - System.nanoTime()
-                if (remNs <= 0L) break
-                try {
-                    checkIdleCond.awaitNanos(remNs)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    break
-                }
-            }
-        }
-    }
-
-    private fun resumeAfterPermissionGranted(pending: PendingUpdateMarker) {
+    private fun resumeAfterPermissionGranted(pending: PendingUpdateMarker, engine: SweepyEngine) {
         try {
-            val engine = boundEngine ?: return
-            if (closed) return
-            engine.awaitInitialAuthSettled(initialWaitMs = 3000L, totalWaitMs = 15000L)
-            if (closed) return
-
-            awaitCheckIdle(15_000L)
-            if (closed) return
-
+            if (closed || installs.pending() != pending) return
             val needsCheck = synchronized(updateStateLock) {
-                val currentMeta = latestMeta
-                val missing = currentMeta == null ||
-                    (pending.tag.isNotEmpty() && currentMeta.tag != pending.tag) ||
-                    currentMeta.apkUrl.isEmpty() ||
-                    currentMeta.rateLimitedMeta
-                if (missing && !checkInFlight) {
-                    checkInFlight = true
-                    currentState = "checking"
-                    currentStage = ""
-                    currentStageLabel = "Checking for updates"
-                    userInitiated = true
-                    seq += 1
-                    true
-                } else {
-                    false
-                }
+                if (currentState in UpdateConstants.APPLY_ACTIVE_STATES) return
+                val meta = latestMeta
+                meta == null || meta.apkUrl.isEmpty() || meta.rateLimitedMeta ||
+                    (pending.tag.isNotEmpty() && meta.tag != pending.tag)
             }
-            if (needsCheck) {
-                updaterExecutor.execute {
-                    runCheckWorker(force = true, userInitiated = true)
-                }
-                awaitCheckIdle(25_000L)
-            }
-            if (closed) return
-
-            val readyMeta = synchronized(updateStateLock) {
-                val m = latestMeta
-                if (m != null && currentState == "checking" && !checkInFlight) {
-                    currentState = "available"
-                    currentStage = ""
-                    currentStageLabel = ""
-                    seq += 1
-                }
-                m
-            }
-            if (readyMeta == null || !ReleaseVersion.isNewer(readyMeta.tag, buildInfo.normalizedVersion)) {
-                updaterExecutor.execute { clearPendingMarker() }
+            if (needsCheck) runCheckWorker(force = true, userInitiated = true)
+            if (closed || installs.pending() != pending) return
+            val target = synchronized(updateStateLock) { latestMeta }
+            if (target == null || target.rateLimitedMeta || target.apkUrl.isEmpty() ||
+                (pending.tag.isNotEmpty() && target.tag != pending.tag) ||
+                !ReleaseVersion.isNewer(target.tag, buildInfo.normalizedVersion)
+            ) {
+                installs.clearPending()
                 return
             }
-            if (pending.tag.isNotEmpty() && readyMeta.tag != pending.tag && !ReleaseVersion.isNewer(readyMeta.tag, buildInfo.normalizedVersion)) {
-                updaterExecutor.execute { clearPendingMarker() }
-                return
-            }
-
-            val retryDeadlineNs = System.nanoTime() + 15_000_000_000L
-            while (!closed) {
-                val res = engine.applyUpdate(expectedTarget = readyMeta.tag)
-                if (res.status == 202) {
-                    updaterExecutor.execute { clearPendingMarker() }
-                    return
-                }
-                if (res.status == 409 && res.payload["error"] == "auth_in_progress") {
-                    if (System.nanoTime() >= retryDeadlineNs) {
-                        updaterExecutor.execute { clearPendingMarker() }
-                        return
-                    }
-                    try {
-                        Thread.sleep(250L)
-                    } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        return
-                    }
-                    continue
-                }
-                if (res.payload["error"] != "permission_required") {
-                    updaterExecutor.execute { clearPendingMarker() }
-                }
-                return
-            }
+            val result = engine.applyUpdate(expectedTarget = target.tag, waitForSession = true)
+            if (result.payload["error"] != "permission_required") installs.clearPending()
         } finally {
             synchronized(updateStateLock) {
                 pendingResumeInFlight = false
-                if (currentState == "checking" && !checkInFlight) {
-                    currentState = if (latestMeta != null) "available" else "idle"
-                    currentStage = ""
-                    currentStageLabel = ""
-                    seq += 1
-                }
+                seq++
             }
         }
     }
 
-    private fun triggerBackgroundCheckIfDue(bootId: String) {
+    private fun triggerBackgroundCheckIfDue() {
         if (closed) return
-        val nowSec = nowEpochSec()
-        val shouldStart = synchronized(updateStateLock) {
-            if (pendingResumeInFlight || checkInFlight || currentState == "checking" || currentState in UpdateConstants.APPLY_ACTIVE_STATES) {
-                return@synchronized false
-            }
-            if (nextCheckAtSec != null && nowSec < nextCheckAtSec!!) {
-                return@synchronized false
-            }
-            checkInFlight = true
-            currentState = "checking"
-            currentStage = ""
-            currentStageLabel = "Checking for updates"
-            userInitiated = false
-            seq += 1
-            true
+        synchronized(updateStateLock) {
+            if (nextCheckAtSec?.let { nowEpochSec() < it } == true) return
+            scheduleCheck(force = false, userInitiated = false)
         }
-        if (shouldStart) {
-            updaterExecutor.execute {
-                runCheckWorker(force = false, userInitiated = false)
-            }
-        }
+    }
+
+    private fun scheduleCheck(force: Boolean, userInitiated: Boolean): Boolean {
+        if (closed || pendingResumeInFlight || checkInFlight || currentState in UpdateConstants.APPLY_ACTIVE_STATES) return false
+        checkInFlight = true
+        this.userInitiated = userInitiated
+        transition("checking", label = "Checking for updates")
+        updaterExecutor.execute { runCheckWorker(force, userInitiated) }
+        return true
     }
 
     private fun runCheckWorker(force: Boolean, userInitiated: Boolean) {
+        val now = nowEpochSec()
         try {
-            val nowSec = nowEpochSec()
-            val remoteTag = fetchLatestReleaseTagStage1()
-            if (remoteTag == null || !ReleaseVersion.isNewer(remoteTag, buildInfo.normalizedVersion)) {
-                val jitter = Random.nextLong(0L, CHECK_JITTER_SECONDS)
-                val cachePayload = synchronized(updateStateLock) {
-                    latestMeta = null
-                    currentState = "up_to_date"
-                    currentStage = ""
-                    currentStageLabel = ""
-                    checkedAtSec = nowSec
-                    nextCheckAtSec = nowSec + CHECK_TTL_SECONDS + jitter
-                    failStreak = 0
-                    errorCode = null
-                    errorDetail = ""
-                    retryable = false
-                    notice = ""
-                    seq += 1
-                    buildCachePayloadLocked()
-                }
-                writeCachePayload(cachePayload)
-                return
+            val tag = transfer.latestTag()?.takeIf { ReleaseVersion.isNewer(it, buildInfo.normalizedVersion) }
+            val cached = synchronized(updateStateLock) {
+                latestMeta?.takeIf { it.tag == tag && !force && !it.rateLimitedMeta && it.apkUrl.isNotEmpty() }
             }
-
-            val cachedSame = synchronized(updateStateLock) {
-                val existing = latestMeta
-                if (
-                    existing != null &&
-                    existing.tag == remoteTag &&
-                    !force &&
-                    !existing.rateLimitedMeta &&
-                    existing.apkUrl.isNotEmpty()
-                ) {
-                    existing
-                } else {
-                    null
-                }
+            val limitedUntil = synchronized(updateStateLock) { rateLimitedUntilSec }
+            val result = when {
+                tag == null -> null
+                cached != null -> ReleaseTransfer.Metadata.Ready(cached)
+                !force && now < limitedUntil -> ReleaseTransfer.Metadata.RateLimited(limitedUntil)
+                else -> transfer.metadata(tag, now)
             }
-            if (cachedSame != null) {
-                val jitter = Random.nextLong(0L, CHECK_JITTER_SECONDS)
-                val cachePayload = synchronized(updateStateLock) {
-                    currentState = "available"
-                    currentStage = ""
-                    currentStageLabel = ""
-                    checkedAtSec = nowSec
-                    nextCheckAtSec = nowSec + CHECK_TTL_SECONDS + jitter
-                    failStreak = 0
-                    errorCode = null
-                    errorDetail = ""
-                    retryable = false
-                    seq += 1
-                    buildCachePayloadLocked()
+            val payload = synchronized(updateStateLock) {
+                val cooldown = (result as? ReleaseTransfer.Metadata.RateLimited)?.resetAtSec
+                latestMeta = when (result) {
+                    is ReleaseTransfer.Metadata.Ready -> result.meta
+                    is ReleaseTransfer.Metadata.RateLimited -> CachedReleaseMeta(
+                        requireNotNull(tag), buildSafeReleaseUrl(tag), "", "", "", "", 0L, null, null, 0L, true,
+                    )
+                    else -> null
                 }
-                writeCachePayload(cachePayload)
-                return
+                if (result is ReleaseTransfer.Metadata.Ready && cached == null) signatureMismatchLocked = false
+                rateLimitedUntilSec = cooldown ?: 0L
+                checkedAtSec = now
+                nextCheckAtSec = when {
+                    cooldown != null -> maxOf(cooldown, now + 60L)
+                    result is ReleaseTransfer.Metadata.NoApkYet -> now + MISSING_APK_RETRY_SECONDS
+                    else -> now + CHECK_TTL_SECONDS + Random.nextLong(CHECK_JITTER_SECONDS)
+                }
+                failStreak = 0
+                transition(if (latestMeta == null) "up_to_date" else "available")
+                buildCachePayloadLocked()
             }
-
-            val rateLimitedActive = synchronized(updateStateLock) { nowSec < rateLimitedUntilSec }
-            if (rateLimitedActive && !force) {
-                applyRateLimitedFallback(remoteTag, nowSec, synchronized(updateStateLock) { rateLimitedUntilSec })
-                return
-            }
-
-            val stage2 = fetchReleaseTagMetadataStage2(remoteTag, nowSec)
-            when (stage2) {
-                is Stage2Result.Ready -> {
-                    val jitter = Random.nextLong(0L, CHECK_JITTER_SECONDS)
-                    val cachePayload = synchronized(updateStateLock) {
-                        latestMeta = stage2.meta
-                        signatureMismatchLocked = false
-                        currentState = "available"
-                        currentStage = ""
-                        currentStageLabel = ""
-                        checkedAtSec = nowSec
-                        nextCheckAtSec = nowSec + CHECK_TTL_SECONDS + jitter
-                        failStreak = 0
-                        rateLimitedUntilSec = 0L
-                        errorCode = null
-                        errorDetail = ""
-                        retryable = false
-                        notice = ""
-                        seq += 1
-                        buildCachePayloadLocked()
-                    }
-                    writeCachePayload(cachePayload)
-                }
-                is Stage2Result.NoApkYet -> {
-                    val cachePayload = synchronized(updateStateLock) {
-                        latestMeta = null
-                        currentState = "up_to_date"
-                        currentStage = ""
-                        currentStageLabel = ""
-                        checkedAtSec = nowSec
-                        nextCheckAtSec = nowSec + MISSING_APK_RETRY_SECONDS
-                        failStreak = 0
-                        errorCode = null
-                        errorDetail = ""
-                        retryable = false
-                        notice = ""
-                        seq += 1
-                        buildCachePayloadLocked()
-                    }
-                    writeCachePayload(cachePayload)
-                }
-                is Stage2Result.RateLimited -> {
-                    applyRateLimitedFallback(remoteTag, nowSec, stage2.resetAtSec)
-                }
-            }
+            writeCachePayload(payload)
         } catch (exc: Exception) {
-            val nowSec = nowEpochSec()
             val cachePayload = synchronized(updateStateLock) {
-                failStreak += 1
-                val shift = minOf(failStreak - 1, 5)
-                val backoff = minOf(CHECK_TTL_SECONDS, OFFLINE_BACKOFF_BASE_SECONDS * (1L shl shift))
-                checkedAtSec = nowSec
-                nextCheckAtSec = nowSec + backoff
+                val backoff = minOf(CHECK_TTL_SECONDS, OFFLINE_BACKOFF_BASE_SECONDS * (1L shl minOf(failStreak++, 5)))
+                checkedAtSec = now
+                nextCheckAtSec = now + backoff
                 this.userInitiated = userInitiated
-                currentState = "error"
-                currentStage = ""
-                currentStageLabel = ""
-                errorCode = if (exc is UpdateStageException) exc.code else "network_error"
-                errorDetail = if (exc is UpdateStageException) exc.userDetail else "Could not check for updates. Check your connection and retry."
+                transition("error")
+                errorCode = (exc as? UpdateStageException)?.code ?: "network_error"
+                errorDetail = (exc as? UpdateStageException)?.userDetail ?: "Could not check for updates. Check your connection and retry."
                 retryable = true
-                seq += 1
                 buildCachePayloadLocked()
             }
             writeCachePayload(cachePayload)
         } finally {
-            synchronized(updateStateLock) {
-                checkInFlight = false
-            }
-            checkIdleLock.withLock {
-                checkIdleCond.signalAll()
-            }
+            synchronized(updateStateLock) { checkInFlight = false }
         }
     }
 
-    private fun applyRateLimitedFallback(remoteTag: String, nowSec: Long, resetAtSec: Long) {
-        val fallbackMeta = CachedReleaseMeta(
-            tag = remoteTag,
-            releaseUrl = buildSafeReleaseUrl(remoteTag),
-            releaseNotes = "",
-            publishedAt = "",
-            apkName = "",
-            apkUrl = "",
-            apkSize = 0L,
-            apkSha256 = null,
-            sha256SumsUrl = null,
-            sha256SumsSize = 0L,
-            rateLimitedMeta = true,
-        )
-        val cachePayload = synchronized(updateStateLock) {
-            latestMeta = fallbackMeta
-            rateLimitedUntilSec = resetAtSec
-            checkedAtSec = nowSec
-            nextCheckAtSec = maxOf(resetAtSec, nowSec + 60L)
-            failStreak = 0
-            currentState = "available"
-            currentStage = ""
-            currentStageLabel = ""
-            errorCode = null
-            errorDetail = ""
-            retryable = false
-            seq += 1
-            buildCachePayloadLocked()
-        }
-        writeCachePayload(cachePayload)
-    }
-
-    private sealed class Stage2Result {
-        data class Ready(val meta: CachedReleaseMeta) : Stage2Result()
-        object NoApkYet : Stage2Result()
-        data class RateLimited(val resetAtSec: Long) : Stage2Result()
-    }
-
-    private fun resolveStage1RedirectLocation(location: String?): String? =
-        when (val parsed = parseLatestReleaseRedirect(location)) {
-            is LatestReleaseRedirectResult.Tag -> parsed.tag
-            LatestReleaseRedirectResult.NoReleases -> null
-            LatestReleaseRedirectResult.Blocked -> throw UpdateStageException(
-                "redirect_blocked",
-                "Unexpected update redirect destination.",
-            )
-        }
-
-    private fun fetchLatestReleaseTagStage1(): String? {
-        val headReq = Request.Builder()
-            .url(UpdateConstants.RELEASES_LATEST_URL)
-            .head()
-            .header("User-Agent", UpdateConstants.USER_AGENT)
-            .build()
-        val resp = metadataHttp.newCall(headReq).execute()
-        val statusCode: Int
-        val location: String?
-        resp.use { r ->
-            statusCode = r.code
-            location = r.header("Location")
-        }
-        if (statusCode == 405) {
-            val getReq = Request.Builder()
-                .url(UpdateConstants.RELEASES_LATEST_URL)
-                .get()
-                .header("User-Agent", UpdateConstants.USER_AGENT)
-                .build()
-            metadataHttp.newCall(getReq).execute().use { r ->
-                if (r.code in 301..308) {
-                    return resolveStage1RedirectLocation(r.header("Location"))
-                }
-                if (r.code == 404) return null
-                throw UpdateStageException("network_error", "Could not check GitHub Releases.")
-            }
-        }
-        if (statusCode in 301..308) {
-            return resolveStage1RedirectLocation(location)
-        }
-        if (statusCode == 404) return null
-        throw UpdateStageException("network_error", "Could not check GitHub Releases.")
-    }
-
-    private fun fetchReleaseTagMetadataStage2(tag: String, nowSec: Long): Stage2Result {
-        val initialUrl = "${UpdateConstants.API_RELEASE_TAG_URL_PREFIX}$tag"
-        val response = executePinnedRequest(
-            client = metadataHttp,
-            initialUrl = initialUrl,
-            allowedHosts = UpdateConstants.ALLOWED_API_HOSTS,
-            maxHops = UpdateConstants.MAX_API_REDIRECT_HOPS,
-            requiredPathPrefix = UpdateConstants.API_RELEASE_PATH_PREFIX,
-            headers = mapOf(
-                "User-Agent" to UpdateConstants.USER_AGENT,
-                "Accept" to "application/vnd.github+json",
-                "X-GitHub-Api-Version" to "2022-11-28",
-            ),
-        )
-        response.use { resp ->
-            val code = resp.code
-            if (code == 429 || (code == 403 && resp.header("X-RateLimit-Remaining") == "0")) {
-                val resetSec = computeRateLimitResetSec(resp, nowSec)
-                return Stage2Result.RateLimited(resetSec)
-            }
-            if (code == 403) {
-                return Stage2Result.RateLimited(nowSec + 300L)
-            }
-            if (code == 404) {
-                return Stage2Result.NoApkYet
-            }
-            if (!resp.isSuccessful) {
-                throw UpdateStageException("network_error", "Could not load release metadata from GitHub.")
-            }
-            val rawBytes = readBodyCapped(resp, UpdateConstants.MAX_METADATA_BYTES)
-            val parsed = runCatching { JsonCodec.decodeMap(rawBytes.toString(Charsets.UTF_8)) }.getOrNull()
-                ?: throw UpdateStageException("invalid_release", "Release metadata was malformed.")
-            if (parsed["draft"] == true || parsed["prerelease"] == true) {
-                return Stage2Result.NoApkYet
-            }
-            val assetsRaw = JsonCodec.asList(parsed["assets"]).orEmpty().mapNotNull(JsonCodec::asMap)
-            val bestApk = selectBestApkAsset(
-                assets = assetsRaw,
-                supportedAbis = Build.SUPPORTED_ABIS?.toList().orEmpty(),
-                tag = tag,
-            ) ?: return Stage2Result.NoApkYet
-
-            val shaSums = findSha256SumsAsset(assetsRaw)
-            val notes = sanitizeReleaseNotes(parsed["body"] as? String, 1000)
-            val publishedAt = (parsed["published_at"] as? String)?.trim().orEmpty().take(64)
-            return Stage2Result.Ready(
-                CachedReleaseMeta(
-                    tag = tag,
-                    releaseUrl = buildSafeReleaseUrl(tag),
-                    releaseNotes = notes,
-                    publishedAt = publishedAt,
-                    apkName = bestApk.name,
-                    apkUrl = bestApk.downloadUrl,
-                    apkSize = bestApk.size,
-                    apkSha256 = bestApk.sha256Hex,
-                    sha256SumsUrl = shaSums?.first,
-                    sha256SumsSize = shaSums?.second ?: 0L,
-                    rateLimitedMeta = false,
-                )
-            )
-        }
-    }
-
-    private fun computeRateLimitResetSec(resp: Response, nowSec: Long): Long {
-        val retryAfter = resp.header("Retry-After")?.trim()?.toLongOrNull()
-        val delta = if (retryAfter != null && retryAfter > 0L) {
-            retryAfter
-        } else {
-            val resetEpoch = resp.header("X-RateLimit-Reset")?.trim()?.toLongOrNull()
-            if (resetEpoch != null && resetEpoch > nowSec) resetEpoch - nowSec else 600L
-        }
-        return nowSec + delta.coerceIn(60L, 3600L)
-    }
-
-    private fun executePinnedRequest(
-        client: OkHttpClient,
-        initialUrl: String,
-        allowedHosts: Set<String>,
-        maxHops: Int,
-        requiredPathPrefix: String? = null,
-        headers: Map<String, String> = emptyMap(),
-        trackActiveCall: Boolean = false,
-    ): Response {
-        var currentUrl = validateRedirectUrl(initialUrl, initialUrl, allowedHosts)
-            ?: throw UpdateStageException("redirect_blocked", "Update URL failed host security validation.", canRetry = false)
-        if (requiredPathPrefix != null) {
-            val p = runCatching { URI(currentUrl).rawPath }.getOrNull().orEmpty()
-            if (!p.startsWith(requiredPathPrefix)) {
-                throw UpdateStageException("redirect_blocked", "Update URL path failed validation.", canRetry = false)
-            }
-        }
-        for (hop in 0..maxHops) {
-            val reqBuilder = Request.Builder().url(currentUrl).get()
-            for ((k, v) in headers) {
-                reqBuilder.header(k, v)
-            }
-            val call = client.newCall(reqBuilder.build())
-            if (trackActiveCall) {
-                synchronized(updateStateLock) {
-                    if (cancelRequested || closed) throw DownloadCanceledException()
-                    activeCall = call
-                }
-            }
-            val resp = try {
-                call.execute()
-            } catch (t: Throwable) {
-                if (trackActiveCall) {
-                    synchronized(updateStateLock) {
-                        if (activeCall === call) activeCall = null
-                    }
-                }
-                throw t
-            }
-            if (resp.code in setOf(301, 302, 303, 307, 308)) {
-                val loc = resp.header("Location").orEmpty()
-                resp.close()
-                if (trackActiveCall) {
-                    synchronized(updateStateLock) {
-                        if (activeCall === call) activeCall = null
-                    }
-                }
-                if (hop >= maxHops) {
-                    throw UpdateStageException("redirect_blocked", "Too many redirects while contacting GitHub.")
-                }
-                val nextUrl = validateRedirectUrl(currentUrl, loc, allowedHosts)
-                    ?: throw UpdateStageException("redirect_blocked", "Blocked untrusted redirect during update.", canRetry = false)
-                if (requiredPathPrefix != null) {
-                    val p = runCatching { URI(nextUrl).rawPath }.getOrNull().orEmpty()
-                    if (!p.startsWith(requiredPathPrefix)) {
-                        throw UpdateStageException("redirect_blocked", "Blocked unexpected API redirect path.", canRetry = false)
-                    }
-                }
-                currentUrl = nextUrl
-                continue
-            }
-            return resp
-        }
-        throw UpdateStageException("redirect_blocked", "Too many redirects while contacting GitHub.")
-    }
-
-    private fun readBodyCapped(resp: Response, maxBytes: Int): ByteArray {
-        val stream = resp.body.byteStream()
-        val out = ByteArrayOutputStream()
-        val buf = ByteArray(8192)
-        var total = 0
-        while (true) {
-            val n = stream.read(buf)
-            if (n < 0) break
-            total += n
-            if (total > maxBytes) {
-                throw UpdateStageException("invalid_release", "Release metadata exceeded size limit.")
-            }
-            out.write(buf, 0, n)
-        }
-        return out.toByteArray()
+    private fun transition(state: String, stage: String = "", label: String = "") {
+        currentState = state
+        currentStage = stage
+        currentStageLabel = label
+        errorCode = null
+        errorDetail = ""
+        retryable = false
+        notice = ""
+        seq++
     }
 
     private fun runApplyWorker(
@@ -1761,11 +1195,11 @@ class AndroidAppUpdater(
                         seq += 1
                     }
                     verified = runCatching {
-                        verifyApkFile(verifiedFile, meta, expectedSize = cachedSize, checkCancel = true)
+                        transfer.verifyApkFile(verifiedFile, meta, expectedSize = cachedSize, checkCancel = true)
                     }.getOrNull()
                 }
                 if (verified == null) {
-                    if (cancelRequested || closed) throw DownloadCanceledException()
+                    if (transfer.cancelled || closed) throw DownloadCanceledException()
                     runCatching { verifiedFile.delete() }
                     synchronized(updateStateLock) {
                         currentState = "downloading"
@@ -1780,8 +1214,8 @@ class AndroidAppUpdater(
             }
 
             if (verified == null) {
-                val downloadedSize = downloadApkWithRetry(meta)
-                if (cancelRequested || closed) throw DownloadCanceledException()
+                val downloadedSize = transfer.downloadApkWithRetry(meta)
+                if (transfer.cancelled || closed) throw DownloadCanceledException()
 
                 synchronized(updateStateLock) {
                     currentState = "verifying"
@@ -1791,8 +1225,8 @@ class AndroidAppUpdater(
                     seq += 1
                 }
 
-                verified = verifyApkFile(partFile, meta, expectedSize = downloadedSize, checkCancel = true)
-                if (cancelRequested || closed) throw DownloadCanceledException()
+                verified = transfer.verifyApkFile(partFile, meta, expectedSize = downloadedSize, checkCancel = true)
+                if (transfer.cancelled || closed) throw DownloadCanceledException()
 
                 try {
                     Files.move(
@@ -1834,7 +1268,7 @@ class AndroidAppUpdater(
             }
 
             if (!canInstallPackages()) {
-                writePendingMarkerSync(
+                installs.save(
                     PendingUpdateMarker(
                         awaitingPermission = true,
                         tag = meta.tag,
@@ -1842,7 +1276,7 @@ class AndroidAppUpdater(
                         apkPath = verifiedFile.absolutePath,
                         sha256 = bytesToHex(verified.sha256),
                         createdAtMs = System.currentTimeMillis(),
-                    )
+                    ), sync = true,
                 )
                 synchronized(updateStateLock) {
                     currentState = "available"
@@ -1856,7 +1290,7 @@ class AndroidAppUpdater(
                 return
             }
 
-            if (cancelRequested || closed) throw DownloadCanceledException()
+            if (transfer.cancelled || closed) throw DownloadCanceledException()
 
             synchronized(updateStateLock) {
                 currentState = "installing"
@@ -1908,176 +1342,6 @@ class AndroidAppUpdater(
         }
     }
 
-    private fun clearActiveCall() {
-        synchronized(updateStateLock) {
-            activeCall = null
-        }
-    }
-
-    private fun downloadApkWithRetry(meta: CachedReleaseMeta): Long {
-        val safeDownloadUrl = validateGitHubAssetUrl(meta.apkUrl)
-            ?: throw UpdateStageException("redirect_blocked", "Update download URL failed host security validation.", canRetry = false)
-        runCatching { partFile.delete() }
-        var offset = 0L
-        var expectedTotal = meta.apkSize
-        var lastEtag: String? = null
-        val retryDelaysMs = longArrayOf(1000L, 3000L)
-
-        for (attempt in 0..retryDelaysMs.size) {
-            if (cancelRequested || closed) throw DownloadCanceledException()
-            if (offset in 1L..3L) {
-                offset = 0L
-                runCatching { partFile.delete() }
-            }
-            val reqHeaders = LinkedHashMap<String, String>()
-            reqHeaders["User-Agent"] = UpdateConstants.USER_AGENT
-            reqHeaders["Accept"] = "application/octet-stream"
-            if (offset >= 4L) {
-                reqHeaders["Range"] = "bytes=$offset-"
-                val etag = lastEtag
-                if (!etag.isNullOrBlank()) {
-                    reqHeaders["If-Range"] = etag
-                }
-            }
-            try {
-                try {
-                    executePinnedRequest(
-                        client = downloadHttp,
-                        initialUrl = safeDownloadUrl,
-                        allowedHosts = UpdateConstants.ALLOWED_REDIRECT_HOSTS,
-                        maxHops = UpdateConstants.MAX_REDIRECT_HOPS,
-                        headers = reqHeaders,
-                        trackActiveCall = true,
-                    ).use { resp ->
-                        if (resp.code == 416 && offset > 0L) {
-                            offset = 0L
-                            runCatching { partFile.delete() }
-                            throw IOException("Range reset")
-                        }
-                        if (resp.code != 200 && resp.code != 206) {
-                            throw UpdateStageException("network_error", "Download failed (HTTP ${resp.code}). Check connection and retry.")
-                        }
-                        if (resp.code == 206) {
-                            val contentRange = resp.header("Content-Range")?.trim().orEmpty()
-                            if (offset < 4L || !contentRange.startsWith("bytes $offset-")) {
-                                offset = 0L
-                                runCatching { partFile.delete() }
-                                throw IOException("Unexpected Content-Range header")
-                            }
-                            val slashIdx = contentRange.lastIndexOf('/')
-                            if (slashIdx > 0) {
-                                val rangeTotal = contentRange.substring(slashIdx + 1).trim().toLongOrNull()
-                                if (rangeTotal != null && meta.apkSize > 0L && rangeTotal != meta.apkSize) {
-                                    throw UpdateStageException("size_invalid", "Downloaded package size did not match release metadata.", canRetry = false)
-                                }
-                            }
-                        }
-                        if (resp.code == 200 && offset > 0L) {
-                            offset = 0L
-                            runCatching { partFile.delete() }
-                        }
-                        resp.header("ETag")?.trim()?.takeIf { it.isNotEmpty() }?.let { lastEtag = it }
-
-                        val contentLen = resp.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L
-                        val totalFromResp = when {
-                            resp.code == 206 && contentLen > 0L -> offset + contentLen
-                            resp.code == 200 && contentLen > 0L -> contentLen
-                            else -> expectedTotal
-                        }
-                        if (totalFromResp > 0L) {
-                            if (totalFromResp < UpdateConstants.MIN_APK_BYTES || totalFromResp > UpdateConstants.MAX_APK_BYTES) {
-                                throw UpdateStageException("size_invalid", "Downloaded package size is out of allowed bounds.", canRetry = false)
-                            }
-                            if (meta.apkSize > 0L && totalFromResp != meta.apkSize) {
-                                throw UpdateStageException("size_invalid", "Downloaded package size did not match release metadata.", canRetry = false)
-                            }
-                            val needed = maxOf(
-                                totalFromResp * 2L + UpdateConstants.FREE_SPACE_OVERHEAD_BYTES,
-                                UpdateConstants.MIN_FREE_SPACE_BYTES,
-                            )
-                            if (availableCacheBytes() < needed) {
-                                throw UpdateStageException("insufficient_storage", formatRequiredMbMessage(needed), canRetry = true)
-                            }
-                            expectedTotal = totalFromResp
-                        }
-
-                        RandomAccessFile(partFile, "rw").use { raf ->
-                            runCatching {
-                                Files.setPosixFilePermissions(partFile.toPath(), PosixFilePermissions.fromString("rw-------"))
-                            }
-                            if (offset == 0L) {
-                                raf.setLength(0L)
-                            }
-                            raf.seek(offset)
-                            val input = resp.body.byteStream()
-                            val buf = ByteArray(16 * 1024)
-                            var sinceProgress = 0L
-                            val headerBytes = ByteArray(4)
-                            var headerRead = if (offset >= 4L) 4 else 0
-                            while (true) {
-                                if (cancelRequested || closed) throw DownloadCanceledException()
-                                val n = input.read(buf)
-                                if (n < 0) break
-                                if (n == 0) continue
-                                if (headerRead < 4) {
-                                    val take = minOf(4 - headerRead, n)
-                                    System.arraycopy(buf, 0, headerBytes, headerRead, take)
-                                    headerRead += take
-                                    if (headerRead == 4) {
-                                        if (
-                                            headerBytes[0] != 0x50.toByte() ||
-                                            headerBytes[1] != 0x4B.toByte() ||
-                                            headerBytes[2] != 0x03.toByte() ||
-                                            headerBytes[3] != 0x04.toByte()
-                                        ) {
-                                            throw UpdateStageException(
-                                                "magic_invalid",
-                                                "Download interrupted by network. Check connection and retry.",
-                                                canRetry = true,
-                                            )
-                                        }
-                                    }
-                                }
-                                offset += n
-                                if (offset > UpdateConstants.MAX_APK_BYTES) {
-                                    throw UpdateStageException("size_invalid", "Downloaded package exceeded size limit.", canRetry = false)
-                                }
-                                raf.write(buf, 0, n)
-                                sinceProgress += n
-                                if (sinceProgress >= 64 * 1024L) {
-                                    sinceProgress = 0L
-                                    updateDownloadProgress(offset, expectedTotal)
-                                }
-                            }
-                            raf.fd.sync()
-                        }
-                        updateDownloadProgress(offset, expectedTotal)
-                        if (offset < UpdateConstants.MIN_APK_BYTES) {
-                            throw UpdateStageException("size_invalid", "Downloaded package was incomplete.", canRetry = true)
-                        }
-                        if (expectedTotal > 0L && offset != expectedTotal) {
-                            throw IOException("Truncated APK stream")
-                        }
-                        return offset
-                    }
-                } finally {
-                    clearActiveCall()
-                }
-            } catch (exc: DownloadCanceledException) {
-                throw exc
-            } catch (exc: UpdateStageException) {
-                throw exc
-            } catch (exc: IOException) {
-                if (cancelRequested || closed) throw DownloadCanceledException()
-                if (attempt >= retryDelaysMs.size) {
-                    throw UpdateStageException("network_error", "Download interrupted by network. Check connection and retry.", canRetry = true)
-                }
-                runCatching { Thread.sleep(retryDelaysMs[attempt]) }
-            }
-        }
-        throw UpdateStageException("network_error", "Download interrupted by network. Check connection and retry.", canRetry = true)
-    }
-
     private fun updateDownloadProgress(downloaded: Long, total: Long) {
         val pct = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else null
         synchronized(updateStateLock) {
@@ -2090,242 +1354,6 @@ class AndroidAppUpdater(
                 seq += 1
             }
         }
-    }
-
-    private fun verifyApkFile(
-        apkFile: File,
-        meta: CachedReleaseMeta,
-        expectedSize: Long,
-        checkCancel: Boolean,
-    ): VerifiedApkResult {
-        val actualSize = apkFile.length()
-        if (actualSize !in UpdateConstants.MIN_APK_BYTES..UpdateConstants.MAX_APK_BYTES || actualSize != expectedSize) {
-            throw UpdateStageException("size_invalid", "Downloaded package size verification failed.", canRetry = true)
-        }
-        val digest = MessageDigest.getInstance("SHA-256")
-        FileInputStream(apkFile).use { fis ->
-            val magic = ByteArray(4)
-            var mRead = 0
-            while (mRead < 4) {
-                val n = fis.read(magic, mRead, 4 - mRead)
-                if (n < 0) break
-                mRead += n
-            }
-            if (
-                mRead < 4 ||
-                magic[0] != 0x50.toByte() ||
-                magic[1] != 0x4B.toByte() ||
-                magic[2] != 0x03.toByte() ||
-                magic[3] != 0x04.toByte()
-            ) {
-                throw UpdateStageException("magic_invalid", "Downloaded file is not a valid Android APK.", canRetry = true)
-            }
-            digest.update(magic, 0, 4)
-            val buf = ByteArray(64 * 1024)
-            while (true) {
-                if (checkCancel && (cancelRequested || closed)) throw DownloadCanceledException()
-                val n = fis.read(buf)
-                if (n < 0) break
-                digest.update(buf, 0, n)
-            }
-        }
-        val actualSha256 = digest.digest()
-
-        if (!meta.apkSha256.isNullOrBlank()) {
-            val expectedBytes = hexToBytes(meta.apkSha256)
-                ?: throw UpdateStageException("digest_mismatch", "Release checksum metadata was invalid.", canRetry = false)
-            if (!MessageDigest.isEqual(actualSha256, expectedBytes)) {
-                throw UpdateStageException("digest_mismatch", "Downloaded package checksum mismatch.", canRetry = true)
-            }
-        }
-
-        if (!meta.sha256SumsUrl.isNullOrBlank()) {
-            val safeSumsUrl = validateGitHubAssetUrl(meta.sha256SumsUrl)
-                ?: throw UpdateStageException("redirect_blocked", "Release checksum URL failed host security validation.", canRetry = false)
-            val sumsText = try {
-                executePinnedRequest(
-                    client = metadataHttp,
-                    initialUrl = safeSumsUrl,
-                    allowedHosts = UpdateConstants.ALLOWED_REDIRECT_HOSTS,
-                    maxHops = UpdateConstants.MAX_REDIRECT_HOPS,
-                    headers = mapOf("User-Agent" to UpdateConstants.USER_AGENT),
-                    trackActiveCall = checkCancel,
-                ).use { resp ->
-                    if (!resp.isSuccessful) {
-                        throw UpdateStageException("digest_mismatch", "Could not verify release SHA256SUMS file.", canRetry = true)
-                    }
-                    readBodyCapped(resp, UpdateConstants.MAX_SHA256SUMS_BYTES).toString(Charsets.UTF_8)
-                }
-            } finally {
-                if (checkCancel) {
-                    clearActiveCall()
-                }
-            }
-            val expectedHex = parseSha256Sums(sumsText, meta.apkName)
-                ?: throw UpdateStageException("digest_mismatch", "Release SHA256SUMS did not list this APK.", canRetry = false)
-            val expectedBytes = hexToBytes(expectedHex)
-                ?: throw UpdateStageException("digest_mismatch", "Release SHA256SUMS entry was malformed.", canRetry = false)
-            if (!MessageDigest.isEqual(actualSha256, expectedBytes)) {
-                throw UpdateStageException("digest_mismatch", "Downloaded package checksum mismatch.", canRetry = true)
-            }
-        }
-
-        val pm = appContext.packageManager
-        val archiveInfo = readArchivePackageInfo(pm, apkFile.absolutePath)
-            ?: throw UpdateStageException("invalid_release", "Update package could not be parsed.", canRetry = true)
-        if (archiveInfo.packageName != appContext.packageName) {
-            throw UpdateStageException("package_mismatch", "Update package ID does not match Sweepy.", canRetry = false)
-        }
-        val archiveVersionCode = PackageInfoCompat.getLongVersionCode(archiveInfo)
-        if (archiveVersionCode <= buildInfo.versionCode) {
-            throw UpdateStageException("downgrade_blocked", "Update package version is not newer than the installed app.", canRetry = false)
-        }
-        val archiveAppInfo = archiveInfo.applicationInfo
-            ?: throw UpdateStageException("invalid_release", "Update package metadata is incomplete.", canRetry = false)
-        if ((archiveAppInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
-            throw UpdateStageException(
-                code = "debug_build",
-                userDetail = "Update package is a debug build and was blocked.",
-                canRetry = false,
-            )
-        }
-        if (archiveAppInfo.targetSdkVersion < 24) {
-            throw UpdateStageException("invalid_release", "Update package target SDK is unsupported.", canRetry = false)
-        }
-
-        val installedInfo = readInstalledPackageInfoWithSigners(pm, appContext.packageName)
-            ?: throw UpdateStageException("signature_mismatch", "Could not verify installed app signature.", canRetry = false, releasesFallback = true)
-        if (!verifyArchiveSigners(installedInfo, archiveInfo)) {
-            throw UpdateStageException(
-                code = "signature_mismatch",
-                userDetail = "This update was signed with a different key. Open GitHub Releases for manual installation.",
-                canRetry = false,
-                releasesFallback = true,
-            )
-        }
-
-        return VerifiedApkResult(sha256 = actualSha256, versionCode = archiveVersionCode)
-    }
-
-    private fun readArchivePackageInfo(pm: PackageManager, apkPath: String): PackageInfo? = when {
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
-            @Suppress("DEPRECATION")
-            val flags = PackageManager.GET_SIGNING_CERTIFICATES.toLong() or PackageManager.GET_SIGNATURES.toLong()
-            pm.getPackageArchiveInfo(apkPath, PackageManager.PackageInfoFlags.of(flags))
-        }
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> {
-            @Suppress("DEPRECATION")
-            val flags = PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
-            pm.getPackageArchiveInfo(apkPath, flags)
-        }
-        else -> {
-            @Suppress("DEPRECATION")
-            pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNATURES)
-        }
-    }
-
-    private fun readInstalledPackageInfoWithSigners(pm: PackageManager, pkg: String): PackageInfo? = runCatching {
-        when {
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
-                @Suppress("DEPRECATION")
-                val flags = PackageManager.GET_SIGNING_CERTIFICATES.toLong() or PackageManager.GET_SIGNATURES.toLong()
-                pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(flags))
-            }
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> {
-                @Suppress("DEPRECATION")
-                val flags = PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
-                pm.getPackageInfo(pkg, flags)
-            }
-            else -> {
-                @Suppress("DEPRECATION")
-                pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES)
-            }
-        }
-    }.getOrNull()
-
-    private fun hashCerts(rawBytesList: List<ByteArray>): List<ByteArray> {
-        val dedup = LinkedHashMap<String, ByteArray>()
-        for (cert in rawBytesList) {
-            val hash = MessageDigest.getInstance("SHA-256").digest(cert)
-            dedup[bytesToHex(hash)] = hash
-        }
-        return dedup.values.toList()
-    }
-
-    private fun extractCertSha256List(pkgInfo: PackageInfo): List<ByteArray> {
-        val rawBytesList = mutableListOf<ByteArray>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val si = pkgInfo.signingInfo
-            if (si != null) {
-                val signers = if (si.hasMultipleSigners()) {
-                    si.apkContentsSigners
-                } else {
-                    si.signingCertificateHistory?.lastOrNull()?.let { arrayOf(it) } ?: si.apkContentsSigners
-                }
-                if (signers != null) {
-                    for (sig in signers) {
-                        rawBytesList.add(sig.toByteArray())
-                    }
-                }
-            }
-        }
-        if (rawBytesList.isEmpty()) {
-            @Suppress("DEPRECATION")
-            val legacy = pkgInfo.signatures
-            if (legacy != null) {
-                for (sig in legacy) {
-                    rawBytesList.add(sig.toByteArray())
-                }
-            }
-        }
-        return hashCerts(rawBytesList)
-    }
-
-    private fun extractSigningHistorySha256(pkgInfo: PackageInfo): List<ByteArray> {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return emptyList()
-        val si = pkgInfo.signingInfo ?: return emptyList()
-        if (si.hasMultipleSigners()) return emptyList()
-        val history = si.signingCertificateHistory ?: return emptyList()
-        return hashCerts(history.map { it.toByteArray() })
-    }
-
-    private fun hasMultipleSignersCompat(pkgInfo: PackageInfo): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            pkgInfo.signingInfo?.let { return it.hasMultipleSigners() }
-        }
-        return extractCertSha256List(pkgInfo).size > 1
-    }
-
-    private fun verifyArchiveSigners(installedInfo: PackageInfo, archiveInfo: PackageInfo): Boolean {
-        val installedCerts = extractCertSha256List(installedInfo)
-        val archiveCerts = extractCertSha256List(archiveInfo)
-        if (certSetsEqual(installedCerts, archiveCerts)) return true
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            if (!hasMultipleSignersCompat(installedInfo) && !hasMultipleSignersCompat(archiveInfo) && installedCerts.size == 1) {
-                val archiveHistory = extractSigningHistorySha256(archiveInfo)
-                if (archiveHistory.any { MessageDigest.isEqual(it, installedCerts[0]) }) {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
-    private fun certSetsEqual(a: List<ByteArray>, b: List<ByteArray>): Boolean {
-        if (a.isEmpty() || b.isEmpty() || a.size != b.size) return false
-        val matched = BooleanArray(b.size)
-        for (da in a) {
-            var found = false
-            for (i in b.indices) {
-                if (!matched[i] && MessageDigest.isEqual(da, b[i])) {
-                    matched[i] = true
-                    found = true
-                    break
-                }
-            }
-            if (!found) return false
-        }
-        return true
     }
 
     private fun commitVerifiedApkToPackageInstaller(apkFile: File, expectedSha256: ByteArray) {
@@ -2374,7 +1402,7 @@ class AndroidAppUpdater(
                 installProgressObserved = false
                 sessionFinishedObserved = false
             }
-            writePersistedInstallSessionSync(sessionId)
+            installs.recordSession(sessionId)
             registerActiveSessionCallback(sessionId)
             session.commit(pendingIntent.intentSender)
             session.close()
@@ -2397,7 +1425,7 @@ class AndroidAppUpdater(
                 }
             }
             unregisterActiveSessionCallback()
-            clearPersistedInstallSession()
+            installs.clearSession()
             runCatching { session?.abandon() }
             runCatching { session?.close() }
             runCatching { installer.abandonSession(sessionId) }
@@ -2453,117 +1481,14 @@ class AndroidAppUpdater(
         }
     }
 
-    private fun formatRequiredMbMessage(requiredBytes: Long): String {
-        val mb = ((requiredBytes + (1024L * 1024L) - 1L) / (1024L * 1024L)).coerceAtLeast(1L)
-        return "At least $mb MB of free space is required to update."
-    }
-
     private fun canInstallPackages(): Boolean = runCatching {
         appContext.packageManager.canRequestPackageInstalls()
     }.getOrDefault(false)
-
-    private fun availableCacheBytes(): Long = runCatching {
-        StatFs(appContext.cacheDir.absolutePath).availableBytes
-    }.getOrDefault(0L)
 
     private fun nowEpochSec(): Long = System.currentTimeMillis() / 1000L
 
     private fun isUpdateCheckDisabledByEnv(): Boolean =
         System.getenv("SWEEPY_NO_UPDATE_CHECK")?.trim()?.lowercase() in setOf("1", "true", "yes", "on")
-
-    private fun readPersistedInstallSession(): Pair<Int, Long>? {
-        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val sid = prefs.getInt(KEY_ACTIVE_INSTALL_SESSION_ID, -1)
-        val atMs = prefs.getLong(KEY_ACTIVE_INSTALL_SESSION_AT_MS, 0L)
-        if (sid < 0 || atMs <= 0L) return null
-        return sid to atMs
-    }
-
-    private fun writePersistedInstallSessionSync(sessionId: Int) {
-        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit()
-            .putInt(KEY_ACTIVE_INSTALL_SESSION_ID, sessionId)
-            .putLong(KEY_ACTIVE_INSTALL_SESSION_AT_MS, System.currentTimeMillis())
-            .commit()
-    }
-
-    private fun clearPersistedInstallSession() {
-        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit()
-            .remove(KEY_ACTIVE_INSTALL_SESSION_ID)
-            .remove(KEY_ACTIVE_INSTALL_SESSION_AT_MS)
-            .commit()
-    }
-
-    private fun clearPersistedInstallSessionAsync() {
-        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit()
-            .remove(KEY_ACTIVE_INSTALL_SESSION_ID)
-            .remove(KEY_ACTIVE_INSTALL_SESSION_AT_MS)
-            .apply()
-    }
-
-    private fun readPendingMarker(): PendingUpdateMarker? {
-        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val createdAt = prefs.getLong(KEY_PENDING_CREATED_AT, 0L)
-        if (createdAt <= 0L) return null
-        return PendingUpdateMarker(
-            awaitingPermission = prefs.getBoolean(KEY_PENDING_AWAITING_PERM, false),
-            tag = prefs.getString(KEY_PENDING_TAG, "").orEmpty(),
-            versionCode = prefs.getLong(KEY_PENDING_VER_CODE, 0L),
-            apkPath = prefs.getString(KEY_PENDING_APK_PATH, "").orEmpty(),
-            sha256 = prefs.getString(KEY_PENDING_SHA256, "").orEmpty(),
-            createdAtMs = createdAt,
-        )
-    }
-
-    private fun writePendingMarkerAsync(marker: PendingUpdateMarker) {
-        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit()
-            .putBoolean(KEY_PENDING_AWAITING_PERM, marker.awaitingPermission)
-            .putString(KEY_PENDING_TAG, marker.tag)
-            .putLong(KEY_PENDING_VER_CODE, marker.versionCode)
-            .putString(KEY_PENDING_APK_PATH, marker.apkPath)
-            .putString(KEY_PENDING_SHA256, marker.sha256)
-            .putLong(KEY_PENDING_CREATED_AT, marker.createdAtMs)
-            .apply()
-    }
-
-    private fun writePendingMarkerSync(marker: PendingUpdateMarker) {
-        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit()
-            .putBoolean(KEY_PENDING_AWAITING_PERM, marker.awaitingPermission)
-            .putString(KEY_PENDING_TAG, marker.tag)
-            .putLong(KEY_PENDING_VER_CODE, marker.versionCode)
-            .putString(KEY_PENDING_APK_PATH, marker.apkPath)
-            .putString(KEY_PENDING_SHA256, marker.sha256)
-            .putLong(KEY_PENDING_CREATED_AT, marker.createdAtMs)
-            .commit()
-    }
-
-    private fun clearPendingMarkerAsync() {
-        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit()
-            .remove(KEY_PENDING_AWAITING_PERM)
-            .remove(KEY_PENDING_TAG)
-            .remove(KEY_PENDING_VER_CODE)
-            .remove(KEY_PENDING_APK_PATH)
-            .remove(KEY_PENDING_SHA256)
-            .remove(KEY_PENDING_CREATED_AT)
-            .apply()
-    }
-
-    private fun clearPendingMarker() {
-        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit()
-            .remove(KEY_PENDING_AWAITING_PERM)
-            .remove(KEY_PENDING_TAG)
-            .remove(KEY_PENDING_VER_CODE)
-            .remove(KEY_PENDING_APK_PATH)
-            .remove(KEY_PENDING_SHA256)
-            .remove(KEY_PENDING_CREATED_AT)
-            .commit()
-    }
 
     private fun loadCacheFromDisk() {
         if (!Files.isRegularFile(cacheFile)) return
@@ -2852,15 +1777,6 @@ class AndroidAppUpdater(
     }
 
     companion object {
-        private const val PREFS_NAME = "sweepy_update"
-        private const val KEY_PENDING_AWAITING_PERM = "pending_awaiting_permission"
-        private const val KEY_PENDING_TAG = "pending_tag"
-        private const val KEY_PENDING_VER_CODE = "pending_version_code"
-        private const val KEY_PENDING_APK_PATH = "pending_apk_path"
-        private const val KEY_PENDING_SHA256 = "pending_sha256"
-        private const val KEY_PENDING_CREATED_AT = "pending_created_at_ms"
-        private const val KEY_ACTIVE_INSTALL_SESSION_ID = "active_install_session_id"
-        private const val KEY_ACTIVE_INSTALL_SESSION_AT_MS = "active_install_session_at_ms"
         private const val PENDING_UPDATE_TTL_MS = 10L * 60L * 1000L
         private const val ACTIVE_SESSION_RECOVERY_TTL_MS = 2L * 60L * 1000L
         private const val STARTUP_CHECK_DELAY_MS = 2000L

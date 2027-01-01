@@ -859,8 +859,6 @@ class RuntimeStore(runtimeDir: Path) {
 
     private val lock = Any()
     private var memoryApiKey: String = ""
-    private var apiKeySeedPending: Boolean = false
-    private var apiKeyRotated: Boolean = false
 
     init {
         synchronized(lock) {
@@ -910,7 +908,6 @@ class RuntimeStore(runtimeDir: Path) {
         val envKey = (System.getenv("SWEEPY_API_KEY") ?: "").trim()
         if (envKey.isNotEmpty()) {
             memoryApiKey = envKey
-            apiKeySeedPending = true
             return
         }
         if (Files.isRegularFile(apiKeyFile)) {
@@ -918,7 +915,6 @@ class RuntimeStore(runtimeDir: Path) {
                 val disk = Files.readAllBytes(apiKeyFile).toString(Charsets.UTF_8).trim()
                 if (disk.isNotEmpty()) {
                     memoryApiKey = disk
-                    apiKeySeedPending = true
                 }
             }
         }
@@ -929,7 +925,6 @@ class RuntimeStore(runtimeDir: Path) {
                 PrivateFiles.atomicWriteUtf8(settingsFile, JsonCodec.encodePretty(raw))
                 if (legacy.isNotEmpty() && memoryApiKey.isEmpty()) {
                     memoryApiKey = legacy
-                    apiKeySeedPending = true
                     PrivateFiles.atomicWriteUtf8(apiKeyFile, "$legacy\n")
                 }
             }
@@ -998,8 +993,6 @@ class RuntimeStore(runtimeDir: Path) {
         )
         memoryApiKey = cleanKey
         if (persistApiKey) {
-            apiKeySeedPending = false
-            apiKeyRotated = false
             if (cleanKey.isNotEmpty()) {
                 PrivateFiles.atomicWriteUtf8(apiKeyFile, "$cleanKey\n")
             } else {
@@ -1023,33 +1016,11 @@ class RuntimeStore(runtimeDir: Path) {
     fun setApiKey(apiKey: String) = synchronized(lock) {
         val clean = apiKey.trim()
         memoryApiKey = clean
-        apiKeySeedPending = false
-        apiKeyRotated = false
         if (clean.isNotEmpty()) {
             PrivateFiles.atomicWriteUtf8(apiKeyFile, "$clean\n")
         } else {
             Files.deleteIfExists(apiKeyFile)
         }
-    }
-
-    fun setRotatedApiKey(apiKey: String) {
-        synchronized(lock) {
-            val clean = apiKey.trim()
-            if (clean.isEmpty()) return
-            memoryApiKey = clean
-            apiKeySeedPending = true
-            apiKeyRotated = true
-            PrivateFiles.atomicWriteUtf8(apiKeyFile, "$clean\n")
-        }
-    }
-
-    fun consumeApiKeySeedInfo(): Pair<String, Boolean> = synchronized(lock) {
-        if (!apiKeySeedPending || memoryApiKey.isEmpty()) return "" to false
-        val seed = memoryApiKey
-        val rotated = apiKeyRotated
-        apiKeySeedPending = false
-        apiKeyRotated = false
-        seed to rotated
     }
 
     fun setTurnDelay(minVal: Double, maxVal: Double, disabled: Boolean): TurnDelayConfig = synchronized(lock) {
@@ -1187,13 +1158,15 @@ class RuntimeStore(runtimeDir: Path) {
         text.ifEmpty { null }
     }
 
+    fun clearRefreshTokenIfMatching(token: String) = synchronized(lock) {
+        if (readRefreshToken() == token) Files.deleteIfExists(refreshFile)
+    }
+
     fun clearCredentials(forgetApiKey: Boolean = false) = synchronized(lock) {
         Files.deleteIfExists(refreshFile)
         Files.deleteIfExists(deviceFile)
         if (forgetApiKey) {
             memoryApiKey = ""
-            apiKeySeedPending = false
-            apiKeyRotated = false
             Files.deleteIfExists(apiKeyFile)
         }
     }

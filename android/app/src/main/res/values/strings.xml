@@ -1,6 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Sweepy</string>
+    <string name="webview_required">Enable or update Android System WebView or Chrome, then reopen Sweepy.</string>
+    <string name="webview_settings">App settings</string>
+    <string name="startup_failed">Sweepy couldn’t start. Try again.</string>
+    <string name="startup_retry">Retry</string>
+    <string name="background_unavailable">Android couldn’t start background service. Keep Sweepy open for this run.</string>
     <string name="notif_channel_name">Automation</string>
     <string name="notif_channel_desc">Keeps careers and dailies running in the background.</string>
     <string name="notif_stop_action">Stop</string>

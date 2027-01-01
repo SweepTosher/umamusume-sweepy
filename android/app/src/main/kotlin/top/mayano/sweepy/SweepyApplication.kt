@@ -7,36 +7,23 @@ import android.content.Context
 import android.content.res.AssetManager
 import android.os.Handler
 import android.os.Looper
-import android.util.LruCache
 import okhttp3.OkHttpClient
 import top.mayano.sweepy.core.AssetSource
-import top.mayano.sweepy.core.LocalHttpServer
-import top.mayano.sweepy.core.PrivateFiles
+import top.mayano.sweepy.core.AppApi
 import top.mayano.sweepy.core.RuntimeStore
 import top.mayano.sweepy.core.SweepyEngine
 import java.io.Closeable
-import java.net.BindException
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 
 private class AssetManagerSource(private val assets: AssetManager) : AssetSource {
-    private val cache = object : LruCache<String, ByteArray>(16 * 1024 * 1024) {
-        override fun sizeOf(key: String, value: ByteArray): Int = value.size
-    }
-
-    override fun readBytes(relativePath: String): ByteArray? {
-        val clean = relativePath.trimStart('/')
-        cache.get(clean)?.let { return it }
-        val bytes = runCatching {
-            assets.open(clean).use { it.readBytes() }
-        }.getOrNull() ?: return null
-        if (bytes.size <= 2 * 1024 * 1024) {
-            cache.put(clean, bytes)
-        }
-        return bytes
+    override fun readBytes(relativePath: String): ByteArray? = try {
+        assets.open(relativePath.trimStart('/')).use { it.readBytes() }
+    } catch (_: java.io.FileNotFoundException) {
+        null
     }
 }
 
@@ -51,7 +38,7 @@ class SweepyRuntime(
     private val onAutomationStarted: () -> Unit = {},
 ) : Closeable {
     val store = RuntimeStore(appContext.filesDir.toPath().resolve("uma_runtime"))
-    val ioExecutor: ExecutorService = Executors.newCachedThreadPool { task ->
+    val ioExecutor: ExecutorService = Executors.newFixedThreadPool(4) { task ->
         Thread(task, "sweepy-io").apply { isDaemon = true }
     }
     val http: OkHttpClient = OkHttpClient.Builder()
@@ -62,16 +49,13 @@ class SweepyRuntime(
 
     @Volatile var pendingExport: PendingExport? = null
     private val mainHandler = Handler(Looper.getMainLooper())
-    val bridgeToken: String = PrivateFiles.randomHex(32)
-    val buildInfo = readAppBuildInfo(appContext)
-    val updater: AndroidAppUpdater = AndroidAppUpdater(appContext, store.runtimeDir, http, ioExecutor, buildInfo)
+    val signInExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    val updater: AndroidAppUpdater = AndroidAppUpdater(appContext, store.runtimeDir, http)
     val engine: SweepyEngine = SweepyEngine(
         store = store,
         assets = AssetManagerSource(appContext.assets),
         http = http,
         updateService = updater,
-        bridgeToken = bridgeToken,
-        appVersion = buildInfo.normalizedVersion,
     ) { active ->
         mainHandler.post {
             SweepyForegroundService.syncState(appContext)
@@ -80,49 +64,25 @@ class SweepyRuntime(
             }
         }
     }
-    val server: LocalHttpServer = bindLocalServer(engine, bridgeToken)
+    val api = AppApi(engine)
 
     init {
         updater.bindEngine(engine)
         updater.cleanupStartupStorage(protectedInstallSessionsProvider())
-        updater.scheduleStartupCheck(engine.bootId)
-    }
-
-    private fun bindLocalServer(engine: SweepyEngine, token: String): LocalHttpServer {
-        for (attempt in 0 until PREFERRED_PORT_RETRY_COUNT) {
-            try {
-                return LocalHttpServer(engine, requestedPort = PREFERRED_LOCAL_PORT, bridgeToken = token)
-            } catch (_: BindException) {
-                if (attempt + 1 < PREFERRED_PORT_RETRY_COUNT) {
-                    runCatching { Thread.sleep(PREFERRED_PORT_RETRY_DELAY_MS) }
-                }
-            }
-        }
-        return LocalHttpServer(engine, requestedPort = 0, bridgeToken = token)
+        updater.scheduleStartupCheck()
     }
 
     override fun close() {
-        runCatching { updater.close() }
-        runCatching { server.close() }
-        runCatching { engine.close() }
+        engine.close()
+        signInExecutor.shutdownNow()
         ioExecutor.shutdownNow()
         http.dispatcher.executorService.shutdown()
         http.connectionPool.evictAll()
     }
-
-    companion object {
-        const val PREFERRED_LOCAL_PORT = 18765
-        private const val PREFERRED_PORT_RETRY_COUNT = 5
-        private const val PREFERRED_PORT_RETRY_DELAY_MS = 100L
-    }
 }
 
 class SweepyApplication : Application() {
-    private val initLock = Any()
-    private val callbackLock = Any()
-    @Volatile private var runtimeInstance: SweepyRuntime? = null
-    private val warmupScheduled = AtomicBoolean(false)
-    private val readyCallbacks = ArrayDeque<(SweepyRuntime) -> Unit>()
+    private var initialization: CompletableFuture<SweepyRuntime>? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val warmupExecutor: ExecutorService = Executors.newSingleThreadExecutor { task ->
         Thread(task, "sweepy-warmup").apply { isDaemon = true }
@@ -131,41 +91,32 @@ class SweepyApplication : Application() {
     private var automationStartedOwner: Any? = null
     private var automationStartedHandler: (() -> Unit)? = null
 
-    val runtime: SweepyRuntime
-        get() = getOrCreateRuntime()
-
-    fun runtimeIfReady(): SweepyRuntime? = runtimeInstance
-
-    fun ensureRuntimeAsync() {
-        if (runtimeInstance != null) return
-        if (warmupScheduled.compareAndSet(false, true)) {
-            warmupExecutor.execute {
-                runCatching { getOrCreateRuntime() }.onFailure {
-                    warmupScheduled.set(false)
-                }
-            }
-        }
+    @Synchronized
+    private fun startRuntime(): CompletableFuture<SweepyRuntime> {
+        initialization?.let { return it }
+        val task = CompletableFuture.supplyAsync({
+            SweepyRuntime(applicationContext, ::protectedInstallSessionIds) { automationStartedHandler?.invoke() }
+        }, warmupExecutor)
+        initialization = task
+        return task
     }
 
-    fun withRuntime(onReady: (SweepyRuntime) -> Unit) {
-        val immediate = runtimeInstance
-        if (immediate != null) {
-            postToMain { onReady(immediate) }
-            return
-        }
-        val resolved: SweepyRuntime? = synchronized(callbackLock) {
-            val current = runtimeInstance
-            if (current != null) {
-                current
-            } else {
-                readyCallbacks.addLast(onReady)
-                null
+    @Synchronized
+    fun runtimeIfReady(): SweepyRuntime? {
+        val task = initialization ?: return null
+        return if (task.isCompletedExceptionally) null else task.getNow(null)
+    }
+
+    @Synchronized
+    fun retryStartup() {
+        if (initialization?.isCompletedExceptionally == true) initialization = null
+    }
+
+    private fun withRuntime(onFailure: () -> Unit, onReady: (SweepyRuntime) -> Unit) {
+        startRuntime().whenComplete { runtime, failure ->
+            mainHandler.post {
+                if (failure == null) onReady(runtime) else onFailure()
             }
-        }
-        if (resolved != null) {
-            postToMain { onReady(resolved) }
-        } else {
-            ensureRuntimeAsync()
         }
     }
 
@@ -194,7 +145,7 @@ class SweepyApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        ensureRuntimeAsync()
+        startRuntime()
     }
 
     private fun createNotificationChannel() {
@@ -223,45 +174,6 @@ class SweepyApplication : Application() {
         }
     }
 
-    private fun getOrCreateRuntime(): SweepyRuntime {
-        runtimeInstance?.let { return it }
-        return synchronized(initLock) {
-            runtimeInstance ?: SweepyRuntime(
-                appContext = applicationContext,
-                protectedInstallSessionsProvider = { protectedInstallSessionIds() },
-                onAutomationStarted = { notifyAutomationStarted() },
-            ).also { built ->
-                val pending = synchronized(callbackLock) {
-                    runtimeInstance = built
-                    val copy = readyCallbacks.toList()
-                    readyCallbacks.clear()
-                    copy
-                }
-                if (pending.isNotEmpty()) {
-                    mainHandler.post {
-                        for (cb in pending) {
-                            cb(built)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private fun notifyAutomationStarted() {
-        postToMain {
-            automationStartedHandler?.invoke()
-        }
-    }
-
-    private fun postToMain(block: () -> Unit) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            block()
-        } else {
-            mainHandler.post(block)
-        }
-    }
-
     companion object {
         const val NOTIF_CHANNEL_ID = "sweepy_career"
         const val UPDATE_NOTIF_CHANNEL_ID = "sweepy_updates"
@@ -269,14 +181,12 @@ class SweepyApplication : Application() {
         private fun app(context: Context): SweepyApplication =
             context.applicationContext as SweepyApplication
 
-        fun runtime(context: Context): SweepyRuntime = app(context).runtime
-
         fun runtimeIfReady(context: Context): SweepyRuntime? = app(context).runtimeIfReady()
 
-        fun ensureRuntimeAsync(context: Context) = app(context).ensureRuntimeAsync()
+        fun retryStartup(context: Context) = app(context).retryStartup()
 
-        fun withRuntime(context: Context, onReady: (SweepyRuntime) -> Unit) =
-            app(context).withRuntime(onReady)
+        fun withRuntime(context: Context, onFailure: () -> Unit = {}, onReady: (SweepyRuntime) -> Unit) =
+            app(context).withRuntime(onFailure, onReady)
 
         fun protectInstallSession(context: Context, sessionId: Int) =
             app(context).protectInstallSession(sessionId)

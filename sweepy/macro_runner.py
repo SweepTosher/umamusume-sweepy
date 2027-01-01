@@ -27,7 +27,7 @@ from sweepy.config import (
 )
 from sweepy.race_binary import decode_player_rank
 from sweepy.skill_shop import resolve_terminal_evolutions, terminal_skill_bundle, terminal_skill_name
-from sweepy.stripper import strip_career_state
+from sweepy.stripper import build_succession_lineage, strip_career_state
 from sweepy.umadump_export import (
     FINAL_CAREER_TURN,
     build_career_archive_export,
@@ -399,6 +399,7 @@ class MacroCareerRunner:
         self._rejected_skills: list[int] = []
         self._rejected_wisdom: bool = False
         self._rejected_turn: int = 0
+        self._lineage_attempt_key: Any = None
 
         self._api_calls: int = 0
         self._clocks_used: int = 0
@@ -868,6 +869,7 @@ class MacroCareerRunner:
         self._rejected_skills = []
         self._rejected_wisdom = False
         self._rejected_turn = 0
+        self._lineage_attempt_key = None
         self._resume_pending = False
         self._api_calls = 0
         self._clocks_used = 0
@@ -2903,6 +2905,48 @@ class MacroCareerRunner:
         self._record_history(turn, "RPC", endpoint, f"Turn {turn}")
 
 
+    def _ensure_succession_lineage(
+        self,
+        state: dict[str, Any] | None,
+        *,
+        account_data: dict[str, Any] | None = None,
+        pre_data: dict[str, Any] | None = None,
+        rental_vid: int = 0,
+        rental_tid: int = 0,
+    ) -> None:
+        if self._scenario_id != 5 or not isinstance(state, dict):
+            return
+        existing = state.get("succession_trained_chara_data")
+        existing_len = len(existing) if isinstance(existing, list) else 0
+        if pre_data is None and existing_len >= 6:
+            return
+        with self._lock:
+            acct = account_data if isinstance(account_data, dict) else self._latest_account_data
+            acct_ver = self._latest_account_data_version
+        chara = state.get("chara_info") if isinstance(state.get("chara_info"), dict) else {}
+        raw_add = state.get("add_trained_chara_array")
+        add_len = len(raw_add) if isinstance(raw_add, list) else 0
+        attempt_key = (
+            int(chara.get("single_mode_chara_id") or 0),
+            int(chara.get("succession_trained_chara_id_1") or 0),
+            int(chara.get("succession_trained_chara_id_2") or 0),
+            add_len,
+            acct_ver if account_data is None else -1,
+        )
+        if pre_data is None and self._lineage_attempt_key == attempt_key:
+            return
+        lineage = build_succession_lineage(
+            state,
+            account_data=acct,
+            pre_data=pre_data,
+            rental_viewer_id=int(rental_vid or 0),
+            rental_trained_chara_id=int(rental_tid or 0),
+        )
+        if pre_data is None:
+            self._lineage_attempt_key = attempt_key
+        if lineage and len(lineage) > existing_len:
+            state["succession_trained_chara_data"] = lineage
+
     def _decide_recovering(self, brain: BrainClient, state: dict[str, Any]) -> dict[str, Any]:
         turn = self._telemetry_turn
         probe_resets = 0
@@ -2911,6 +2955,7 @@ class MacroCareerRunner:
         while True:
             self._check_stop()
             self._sync_rejected_squares(state)
+            self._ensure_succession_lineage(state)
             stripped = strip_career_state(state, scenario_id=self._scenario_id)
             delta: dict[str, Any] = {
                 "drained_stories": list(self._pending_drained_stories),
@@ -3240,6 +3285,7 @@ class MacroCareerRunner:
         self._rejected_skills = []
         self._rejected_wisdom = False
         self._rejected_turn = 0
+        self._lineage_attempt_key = None
         self._resume_pending = True
         self._final_turn_payload = None
         self._archive_manifest = {}
@@ -4167,6 +4213,13 @@ class MacroCareerRunner:
 
             fresh_state = _normalize_career_state(_unwrap_envelope(start_res))
             self._reset_per_career_state()
+            self._ensure_succession_lineage(
+                fresh_state,
+                account_data=acct,
+                pre_data=pre_data,
+                rental_vid=rental_vid,
+                rental_tid=rental_tid,
+            )
             with self._lock:
                 self._loop_run_index = next_run
                 self._loop_phase = "running"
@@ -4231,6 +4284,7 @@ class MacroCareerRunner:
                 initial_state=initial_state,
                 account_data=account_data,
             )
+            self._ensure_succession_lineage(state, account_data=account_data)
             self._capture_loop_blueprint(state, account_data)
             self._resume_pending = True
 

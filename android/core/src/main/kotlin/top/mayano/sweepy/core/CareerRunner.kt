@@ -78,6 +78,7 @@ class CareerRunner(
     private val rejectedSkills = mutableListOf<Int>()
     private var rejectedWisdom: Boolean = false
     private var rejectedTurn: Int = 0
+    private var lineageAttemptKey: String? = null
     private var resumePending: Boolean = false
 
     private var apiCalls: Int = 0
@@ -480,6 +481,7 @@ class CareerRunner(
         rejectedSkills.clear()
         rejectedWisdom = false
         rejectedTurn = 0
+        lineageAttemptKey = null
         resumePending = false
         apiCalls = 0
         clocksUsed = 0
@@ -672,7 +674,7 @@ class CareerRunner(
             val flagPath = runtimeDir.resolve(AUTOBUY_SKILLS_FLAG)
             if (Files.isRegularFile(flagPath)) {
                 return runCatching {
-                    Files.readString(flagPath, Charsets.UTF_8).trim().lowercase() in ON_VALUES
+                    Files.readAllBytes(flagPath).toString(Charsets.UTF_8).trim().lowercase() in ON_VALUES
                 }.getOrDefault(false)
             }
         }
@@ -2623,6 +2625,41 @@ class CareerRunner(
         recordHistory(turn, "RPC", endpoint, "Turn $turn")
     }
 
+    private fun ensureSuccessionLineage(
+        state: LinkedHashMap<String, Any?>?,
+        accountData: Map<String, Any?>? = null,
+        preData: Map<String, Any?>? = null,
+        rentalVid: Long = 0L,
+        rentalTid: Long = 0L,
+    ) {
+        if (scenarioId != 5 || state == null) return
+        val existing = JsonCodec.asList(state["succession_trained_chara_data"])
+        val existingLen = existing?.size ?: 0
+        if (preData == null && existingLen >= 6) return
+        val (acct, acctVer) = lock.withLock {
+            (accountData ?: _latestAccountData) to _latestAccountDataVersion
+        }
+        val chara = JsonCodec.asMap(state["chara_info"])
+        val smCid = JsonCodec.asLong(chara?.get("single_mode_chara_id"), 0L)
+        val p1 = JsonCodec.asLong(chara?.get("succession_trained_chara_id_1"), 0L)
+        val p2 = JsonCodec.asLong(chara?.get("succession_trained_chara_id_2"), 0L)
+        val addLen = JsonCodec.asList(state["add_trained_chara_array"])?.size ?: 0
+        val verPart = if (accountData == null) acctVer else -1
+        val key = "$smCid:$p1:$p2:$addLen:$verPart"
+        if (preData == null && lineageAttemptKey == key) return
+        val lineage = StateStripper.buildSuccessionLineage(
+            state,
+            accountData = acct,
+            preData = preData,
+            rentalViewerId = rentalVid,
+            rentalTrainedCharaId = rentalTid,
+        )
+        if (preData == null) lineageAttemptKey = key
+        if (lineage != null && lineage.size > existingLen) {
+            state["succession_trained_chara_data"] = lineage
+        }
+    }
+
     private fun decideRecovering(brain: BrainClient, state: LinkedHashMap<String, Any?>): Map<String, Any?> {
         var turn = lock.withLock { telemetryTurn }
         var probeResets = 0
@@ -2631,6 +2668,7 @@ class CareerRunner(
         while (true) {
             checkStop()
             syncRejectedSquares(state)
+            ensureSuccessionLineage(state)
             val stripped = StateStripper.stripCareerState(state, scenarioId = scenarioId)
             val delta = linkedMapOf<String, Any?>(
                 "drained_stories" to pendingDrainedStories.toList(),
@@ -2968,6 +3006,7 @@ class CareerRunner(
         rejectedSkills.clear()
         rejectedWisdom = false
         rejectedTurn = 0
+        lineageAttemptKey = null
         resumePending = true
         lock.withLock {
             _finalTurnPayload = null
@@ -3924,6 +3963,13 @@ class CareerRunner(
 
             val freshState = normalizeCareerState(unwrapEnvelope(startRes))
             resetPerCareerState()
+            ensureSuccessionLineage(
+                freshState,
+                accountData = acct,
+                preData = preData,
+                rentalVid = rentalVid,
+                rentalTid = rentalTid,
+            )
             lock.withLock {
                 loopRunIndex = nextRun
                 loopPhase = "running"
@@ -3989,6 +4035,7 @@ class CareerRunner(
             checkStop()
             setViewerHash(umaClient)
             var state = bootstrapOrResumeState(initialState, accountData)
+            ensureSuccessionLineage(state, accountData = accountData)
             captureLoopBlueprint(state, accountData)
             resumePending = true
 

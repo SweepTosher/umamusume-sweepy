@@ -340,7 +340,7 @@ function createVeteranUql(db, roster) {
                 if (peek()==="=") {
                     i++;
                     const param=norm(skill).replaceAll(" ","_").replace(/^(group|priority_group|prio_group)$/,"priority");
-                    if (!Object.hasOwn(weights,param)) fail("Unsupported weight · "+skill);
+                    if (!Object.prototype.hasOwnProperty.call(weights,param)) fail("Unsupported weight · "+skill);
                     const sign=take("-") ? -1 : 1;
                     const n=Number(read())*sign;
                     if (!Number.isFinite(n)) fail("Expected a number");

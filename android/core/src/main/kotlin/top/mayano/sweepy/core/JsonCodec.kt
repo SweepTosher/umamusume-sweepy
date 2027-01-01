@@ -21,6 +21,10 @@ object JsonCodec {
 
     private val mapType: Type = object : TypeToken<LinkedHashMap<String, Any?>>() {}.type
 
+    private val withNulls = gson.newBuilder().serializeNulls().create()
+
+    fun encodeWithNulls(value: Any?): String = withNulls.toJson(value)
+
     fun encode(value: Any?): String = gson.toJson(value)
 
     fun encodePretty(value: Any?): String = gsonPretty.toJson(value) + "\n"

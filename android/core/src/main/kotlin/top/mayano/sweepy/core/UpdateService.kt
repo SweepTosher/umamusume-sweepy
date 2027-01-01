@@ -59,13 +59,13 @@ data class ReleaseVersion(
 }
 
 data class AppBuildInfo(
-    val versionName: String = "8",
-    val versionCode: Long = 80000L,
+    val versionName: String,
+    val versionCode: Long,
     val isDebuggable: Boolean = false,
     val platform: String = "android",
 ) {
     val normalizedVersion: String
-        get() = ReleaseVersion.stripPrefix(versionName).ifEmpty { "8" }
+        get() = ReleaseVersion.stripPrefix(versionName)
 
     val displayLabel: String
         get() = "v$normalizedVersion"
@@ -463,7 +463,7 @@ interface UpdateService {
 }
 
 object NoOpUpdateService : UpdateService {
-    override val buildInfo: AppBuildInfo = AppBuildInfo()
+    override val buildInfo = AppBuildInfo("0", 0L)
 
     override fun isApplyActive(): Boolean = false
 

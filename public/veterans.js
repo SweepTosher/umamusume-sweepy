@@ -458,6 +458,10 @@ const veteranDesk = (() => {
         const pinBtn = get("uql-pin-btn");
         const copyBtn = get("uql-copy-btn");
         const drawerEl = get("uql-drawer");
+        function showDrawer(open) {
+            bar.classList.toggle("is-editing", open);
+            if (drawerEl) drawerEl.hidden = !open;
+        }
         const rawEl = get("uql-raw");
         if (!bar || !statusEl || !actionsEl) return;
         const uqlOn = uqlEnabled();
@@ -474,7 +478,7 @@ const veteranDesk = (() => {
                 previewEl.hidden = true;
                 previewEl.textContent = "";
             }
-            if (drawerEl) drawerEl.hidden = true;
+            showDrawer(false);
             return;
         }
         if (lblEl) lblEl.hidden = false;
@@ -486,7 +490,7 @@ const veteranDesk = (() => {
             previewEl.hidden = true;
             previewEl.textContent = "";
         }
-        if (drawerEl) drawerEl.hidden = true;
+        showDrawer(false);
         if (uqlBusy) {
             statusEl.textContent = "Loading...";
             statusEl.hidden = false;
@@ -514,7 +518,7 @@ const veteranDesk = (() => {
                 actionsEl.hidden = false;
                 syncUqlActions(ai, tweakBtn, copyBtn, pinBtn, revertBtn, compileErr, "");
                 if (drawerEl && rawEl) {
-                    drawerEl.hidden = !ai.tweakOpen;
+                    showDrawer(ai.tweakOpen);
                     if (ai.tweakOpen) {
                         if (document.activeElement !== rawEl && rawEl.value.trim() !== ai.uql) rawEl.value = ai.uql;
                         resizeUqlRaw();
@@ -560,7 +564,7 @@ const veteranDesk = (() => {
             actionsEl.hidden = false;
             syncUqlActions(ai, tweakBtn, copyBtn, pinBtn, revertBtn, compileErr, "");
             if (drawerEl && rawEl) {
-                drawerEl.hidden = !ai.tweakOpen;
+                showDrawer(ai.tweakOpen);
                 if (ai.tweakOpen) {
                     if (document.activeElement !== rawEl && rawEl.value.trim() !== ai.uql) rawEl.value = ai.uql;
                     resizeUqlRaw();
@@ -626,7 +630,7 @@ const veteranDesk = (() => {
             payload.feedback = String(tweakFeedback).trim();
         }
         async function fallbackJson() {
-            const r = await fetch("/api/uql/translate", {
+            const r = await sweepyRequest("/api/uql/translate", {
                 method: "POST",
                 headers: {"Content-Type": "application/json"},
                 body: JSON.stringify(payload),
@@ -642,7 +646,7 @@ const veteranDesk = (() => {
             return d;
         }
         try {
-            const resp = await fetch("/api/uql/stream", {
+            const resp = await sweepyRequest("/api/uql/stream", {
                 method: "POST",
                 headers: {"Content-Type": "application/json"},
                 body: JSON.stringify(payload),
@@ -1082,7 +1086,10 @@ const veteranDesk = (() => {
         art.alt = "";
         art.src = entry.file;
         art.decoding = "async";
-        art.onerror = () => art.replaceWith(portrait(v));
+        art.onerror = () => {
+            art.parentElement?.classList.remove("has-figure");
+            art.replaceWith(portrait(v));
+        };
         return art;
     }
     function bust(v) {
@@ -1095,7 +1102,9 @@ const veteranDesk = (() => {
     function illustration(v) {
         const group = make("div", "vet-illustration");
         group.setAttribute("aria-hidden", "true");
-        group.append(figure(v));
+        const image = figure(v);
+        group.classList.toggle("has-figure", image.classList.contains("vet-figure"));
+        group.append(image);
         return group;
     }
     function addIcon(row, id) {
@@ -1792,19 +1801,16 @@ const veteranDesk = (() => {
         syncContextUnpin();
         if (inline) {
             if (!active) {
-                if (section) section.classList.remove("has-sheet");
-                if (listEl && listEl.parentElement) listEl.parentElement.classList.remove("has-sheet");
+                setSheetOpen(false);
                 syncMobileSheetA11y(host, false);
                 expanded = null;
                 return;
             }
-            if (section) section.classList.add("has-sheet");
-            if (listEl && listEl.parentElement) listEl.parentElement.classList.add("has-sheet");
+            setSheetOpen(true);
             disconnectListObserver();
             active.after(host);
         } else {
-            if (section) section.classList.remove("has-sheet");
-            if (listEl && listEl.parentElement) listEl.parentElement.classList.remove("has-sheet");
+            setSheetOpen(false);
             syncMobileSheetA11y(host, false);
         }
         if (!v && !pinned) {
@@ -3057,8 +3063,7 @@ const veteranDesk = (() => {
         if (get("cleanup")) get("cleanup").hidden = !cleanup;
         if (get("filter")) get("filter").hidden = cleanup && reviewing;
         if (cleanup) {
-            section.classList.remove("has-sheet");
-            if (get("list") && get("list").parentElement) get("list").parentElement.classList.remove("has-sheet");
+            setSheetOpen(false);
             syncMobileSheetA11y(get("sheet"), false);
             clearListMore();
         }
@@ -3240,8 +3245,7 @@ const veteranDesk = (() => {
         if (get("minimum-label")) get("minimum-label").textContent = (ranked || fixed) && spark ? "Pair minimum" : "Minimum";
         if (ranked && !target) {
             clearListMore();
-            if (section) section.classList.remove("has-sheet");
-            if (list && list.parentElement) list.parentElement.classList.remove("has-sheet");
+            setSheetOpen(false);
             syncMobileSheetA11y(get("sheet"), false);
             expanded = null;
             mobileSheetTriggerEl = null;
@@ -3426,8 +3430,7 @@ const veteranDesk = (() => {
         reviewRows = [];
         planRevealedForPairs = false;
         mobileSheetTriggerEl = null;
-        $("veterans")?.classList.remove("has-sheet");
-        if (get("list") && get("list").parentElement) get("list").parentElement.classList.remove("has-sheet");
+        setSheetOpen(false);
         syncMobileSheetA11y(get("sheet"), false);
         if (cleanup !== (mode === "cleanup")) {
             filters(false);
@@ -3478,8 +3481,7 @@ const veteranDesk = (() => {
         sortDir = (!full && cleanup) ? "asc" : "desc";
         sortByWhitesCount = false;
         mobileSheetTriggerEl = null;
-        $("veterans")?.classList.remove("has-sheet");
-        if (get("list") && get("list").parentElement) get("list").parentElement.classList.remove("has-sheet");
+        setSheetOpen(false);
         syncMobileSheetA11y(get("sheet"), false);
         if (!full && cleanup) {
             query = null;
@@ -3739,8 +3741,7 @@ const veteranDesk = (() => {
                 reviewRows = [];
                 planRevealedForPairs = false;
                 mobileSheetTriggerEl = null;
-                $("veterans")?.classList.remove("has-sheet");
-                if (get("list") && get("list").parentElement) get("list").parentElement.classList.remove("has-sheet");
+                setSheetOpen(false);
                 syncMobileSheetA11y(get("sheet"), false);
                 if (cleanup !== (wantMode === "cleanup")) {
                     filters(false);
@@ -4215,7 +4216,23 @@ const veteranDesk = (() => {
             };
         }
     }
+    function setSheetOpen(open) {
+        $("utilities-book")?.classList.toggle("has-sheet", open);
+        $("veterans")?.classList.toggle("has-sheet", open);
+        get("list")?.parentElement?.classList.toggle("has-sheet", open);
+    }
     function bind() {
+        const sheet = get("sheet");
+        if (sheet) {
+            const layout = new ResizeObserver(([entry]) => {
+                const width = entry.contentRect.width;
+                if (!width) return;
+                sheet.classList.toggle("is-compact", width <= 560);
+                sheet.classList.toggle("is-narrow", width <= 420);
+                sheet.style.setProperty("--sheet-unit", width / 100 + "px");
+            });
+            layout.observe(sheet);
+        }
         const vetRoot = $("veterans");
         if (vetRoot) {
             for (const el of [vetRoot, ...vetRoot.querySelectorAll("[aria-labelledby]")]) {
@@ -4237,8 +4254,7 @@ const veteranDesk = (() => {
         compact.addEventListener("change", () => {
             expanded = null;
             mobileSheetTriggerEl = null;
-            $("veterans")?.classList.remove("has-sheet");
-            if (get("list") && get("list").parentElement) get("list").parentElement.classList.remove("has-sheet");
+            setSheetOpen(false);
             syncMobileSheetA11y(get("sheet"), false);
             if (!cleanup && roster) render();
             syncScrollbar();
@@ -4603,7 +4619,8 @@ const veteranDesk = (() => {
         if (typeof syncUpdateLockState === "function") syncUpdateLockState();
         if ($("veterans")) {
             $("veterans").inert = false;
-            $("veterans").classList.remove("has-sheet", "is-cleanup", "is-reviewing");
+            setSheetOpen(false);
+            $("veterans").classList.remove("is-cleanup", "is-reviewing");
         }
         if (get("removals")) get("removals").replaceChildren();
         rosterSession = null;

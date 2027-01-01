@@ -18,8 +18,8 @@ const state = {
     guardHint: "",
     guardUser: "",
     guardMode: "push",
-    pendingFinalize: false,
-    pendingFinalizeFrom: "",
+    authRetry: "",
+    authRetryFrom: "",
     loginBaseHeight: 0,
     loginBaseLandscape: null,
     loginBtnPointerActive: false,
@@ -430,10 +430,13 @@ function formatAuthError(error) {
     if (!clean) {
         return "";
     }
-    if (/(?:InvalidPassword|InvalidLoginAuthCode|InvalidLogin|bad password|wrong password|invalid credentials)/i.test(clean)) {
+    if (/(?:Steam WebSocket CM discovery failed|Unable to resolve host|UnknownHostException|Network is unreachable)/i.test(clean)) {
+        return "Couldn’t reach Steam. Check your connection and try again.";
+    }
+    if (/(?:InvalidPassword|InvalidLogin(?!AuthCode)|bad password|wrong password|invalid credentials)/i.test(clean)) {
         return "Incorrect Steam username or password.";
     }
-    if (/(?:TwoFactorCodeMismatch|InvalidTwoFactor|InvalidGuard|incorrect.*guard.*code|invalid.*guard.*code|bad.*guard.*code)/i.test(clean)) {
+    if (/(?:InvalidLoginAuthCode|TwoFactorCodeMismatch|InvalidTwoFactor|InvalidGuard|incorrect.*guard.*code|invalid.*guard.*code|bad.*guard.*code)/i.test(clean)) {
         return "Incorrect Steam Guard code. Try again.";
     }
     if (/(?:AccountLoginDeniedThrottle|RateLimitExceeded|rate.?limit|too many.*attempt)/i.test(clean)) {
@@ -452,6 +455,7 @@ function formatAuthError(error) {
 }
 
 function readSteamToken() {
+    if (isAndroidNativeApp()) return "";
     try {
         return localStorage.getItem(STEAM_TOKEN_KEY) || "";
     } catch (_e) {
@@ -460,6 +464,7 @@ function readSteamToken() {
 }
 
 function saveSteamToken(token) {
+    if (isAndroidNativeApp()) return;
     try {
         if (token) {
             localStorage.setItem(STEAM_TOKEN_KEY, token);
@@ -471,6 +476,7 @@ function saveSteamToken(token) {
 }
 
 function readBrainKey() {
+    if (isAndroidNativeApp()) return "";
     try {
         return localStorage.getItem(BRAIN_KEY_KEY) || "";
     } catch (_e) {
@@ -479,6 +485,7 @@ function readBrainKey() {
 }
 
 function saveBrainKey(key) {
+    if (isAndroidNativeApp()) return;
     try {
         if (key) {
             localStorage.setItem(BRAIN_KEY_KEY, key);
@@ -490,6 +497,7 @@ function saveBrainKey(key) {
 }
 
 function readDeviceState() {
+    if (isAndroidNativeApp()) return null;
     try {
         const raw = localStorage.getItem(DEVICE_STATE_KEY);
         return raw ? JSON.parse(raw) : null;
@@ -499,6 +507,7 @@ function readDeviceState() {
 }
 
 function saveDeviceState(device) {
+    if (isAndroidNativeApp()) return;
     try {
         if (device && typeof device === "object") {
             localStorage.setItem(DEVICE_STATE_KEY, JSON.stringify(device));
@@ -788,6 +797,11 @@ function make(tag, className, text) {
     return node;
 }
 
+function sweepyRequest(path, options) {
+    if (path.startsWith("/api/") && window.SweepyAndroid?.request) return window.SweepyAndroid.request(path, options);
+    return fetch(path, options);
+}
+
 async function api(path, method = "GET", body = null, timeoutMs = 40000, externalSignal = null) {
     const options = { method, headers: { Accept: "application/json" }, credentials: "same-origin", cache: "no-store" };
     if (body !== null) {
@@ -821,10 +835,10 @@ async function api(path, method = "GET", body = null, timeoutMs = 40000, externa
     let response;
     try {
         if (controller) {
-            response = await fetch(path, options);
+            response = await sweepyRequest(path, options);
         } else {
             response = await Promise.race([
-                fetch(path, options),
+                sweepyRequest(path, options),
                 new Promise((_, reject) => {
                     timeout = setTimeout(() => {
                         timedOut = true;
@@ -901,7 +915,7 @@ function defaultAuthTab(session) {
     if (!session || !session.password_auth) {
         return "qr";
     }
-    return (isMobileDevice() || window.innerWidth <= 640) ? "credentials" : "qr";
+    return (isAndroidNativeApp() || isMobileDevice() || window.innerWidth <= 640) ? "credentials" : "qr";
 }
 
 function setStatusDots(node, label, options) {
@@ -997,7 +1011,9 @@ function setStatus(message, tone, kind, action) {
     node.dataset.statusKind = nextKind;
     node.classList.toggle("error", tone === "error");
     node.classList.toggle("ok", tone === "ok");
-    if (clean && actionLabel && typeof action.onClick === "function") {
+    const actionable = Boolean(clean && actionLabel && typeof action.onClick === "function");
+    node.classList.toggle("has-action", actionable);
+    if (actionable) {
         node.replaceChildren(document.createTextNode(clean + " "));
         const btn = make("button", "text-btn exec-status-action", actionLabel);
         btn.type = "button";
@@ -1017,6 +1033,7 @@ function setFeedback(id, message, tone) {
     if (node.textContent !== clean) {
         node.textContent = clean;
     }
+    if (id === "key-feedback") node.parentElement.hidden = !clean && $("key-recheck-btn").hidden;
     node.classList.remove("ok", "err");
     if (tone) {
         node.classList.add(tone);
@@ -1165,6 +1182,7 @@ function markConnected() {
 function hideLoading() {
     const appShell = $("app");
     const releaseShell = () => {
+        document.documentElement.classList.remove("is-loading");
         if (appShell && !state.updateRestarting) appShell.inert = false;
         if (state.keyFocusPending) {
             state.keyFocusPending = false;
@@ -2379,6 +2397,7 @@ function saveActiveSkillConfig(patch) {
 
 function setParentModalBackgroundInert(active) {
     const lock = Boolean(active || state.parentModalTurn);
+    document.documentElement.classList.toggle("has-race-picker", lock);
     const topbar = document.querySelector(".topbar");
     const keybar = $("keybar-editor") || $("key-popover");
     const updatePop = $("update-popover");
@@ -3078,7 +3097,7 @@ async function loadParentShop() {
     try {
         const [shopRes, metaRes] = await Promise.all([
             fetch("/data/parent_skills.json", { cache: "no-store" }),
-            fetch("/api/skills/meta", { cache: "no-store" }).catch(() => null),
+            sweepyRequest("/api/skills/meta", { cache: "no-store" }).catch(() => null),
         ]);
         if (!shopRes.ok) throw new Error("Skill catalog unavailable");
         const data = await shopRes.json();
@@ -3464,6 +3483,7 @@ function renderParentShop(cfg, running) {
     if (clearShopBtn.hidden) disarmInlineConfirm(clearShopBtn);
     if (!orderedIds.length) view.setAttribute("aria-expanded", "false");
     view.disabled = !orderedIds.length;
+    view.closest(".parent-picks").classList.toggle("is-collapsed", view.getAttribute("aria-expanded") !== "true");
 
     const shopLoaded = Boolean(state.parentShop && state.parentShop.size > 0);
     const selection = JSON.stringify([state.selectedMode, orderedIds, prios, cfg.extra_skills || 0, cfg.fallback_scoremax !== false, running, shopLoaded ? 1 : 0]);
@@ -3490,6 +3510,7 @@ function renderParentShop(cfg, running) {
     const shopCountEl = $("parent-shop-count");
     if (!state.parentShop) {
         list.replaceChildren(make("span", "empty", "Loading skills..."));
+        list.classList.add("is-empty");
         if (shopCountEl) shopCountEl.textContent = "";
         loadParentShop();
         return;
@@ -3506,6 +3527,7 @@ function renderParentShop(cfg, running) {
         };
         errWrap.append(" ", retry);
         list.replaceChildren(errWrap);
+        list.classList.remove("is-empty");
         if (shopCountEl) shopCountEl.textContent = "";
         return;
     }
@@ -3520,6 +3542,7 @@ function renderParentShop(cfg, running) {
         if (query && !list.dataset.queryScroll) list.dataset.queryScroll = String(list.scrollTop);
         const res = parentCatalogRows(query, fitInfo);
         list.replaceChildren(res.frag);
+        list.classList.toggle("is-empty", !res.count);
         list.scrollTop = query ? 0 : Number(list.dataset.queryScroll || 0);
         if (!query) delete list.dataset.queryScroll;
         list.dataset.filter = filter;
@@ -3702,6 +3725,7 @@ function renderParentPreferences(session, cfg, running, narrowedRows) {
     function choices(id, key, names, values, grades) {
         const host = $(id);
         if (!host) return;
+        host.setAttribute("aria-disabled", String(running));
         if (!host.childElementCount) {
             names.forEach((name, index) => {
                 const value = values ? values[index] : index;
@@ -3898,6 +3922,7 @@ function bindParentShop() {
     const view = $("parent-show-selected");
     view.addEventListener("click", () => {
         view.setAttribute("aria-expanded", String(view.getAttribute("aria-expanded") !== "true"));
+        view.closest(".parent-picks").classList.toggle("is-collapsed", view.getAttribute("aria-expanded") !== "true");
     });
     $("parent-whitelist").addEventListener("click", (event) => {
         const pqBtn = event.target.closest("[data-pq-act]");
@@ -4192,6 +4217,7 @@ function renderParentPanel(session) {
     const bannerSet = new Set(Array.isArray(catalog.banner_race_ids) ? catalog.banner_race_ids : []);
     const running = Boolean(session && session.runner && session.runner.running === true);
     const locked = Boolean(running || state.careerStarting);
+    if (parentTitle) parentTitle.classList.toggle("is-locked", locked);
     const apts = getEffectiveParentAptitudes(session);
     const minApt = state.parentMinApt;
     const mandatoryTurns = getParentMandatoryTurns(session, catalog);
@@ -4408,6 +4434,7 @@ function renderParentPanel(session) {
             editBtn.textContent = state.parentAptMobileOpen ? "Done" : "Edit";
             editBtn.setAttribute("aria-expanded", String(Boolean(state.parentAptMobileOpen)));
             editBtn.disabled = locked;
+            aptBar.classList.toggle("is-locked", locked);
         }
         const aptLabelEl = aptBar.querySelector(".parent-apt-label");
         if (aptLabelEl) {
@@ -4713,6 +4740,7 @@ function renderParentPanel(session) {
                     const raceName = sanitizeText(r.name);
 
                     const wrap = make("div", "parent-plan-wrap");
+                    wrap.classList.toggle("is-selectable", !isGoal);
                     const card = make("button", `parent-plan-card${isGoal ? " is-goal" : ""}${isPast ? " is-past" : ""}`);
                     card.type = "button";
                     card.disabled = isGoal;
@@ -4755,6 +4783,7 @@ function renderParentPanel(session) {
                         card.addEventListener("click", () => openParentTurnModal(it.turn));
                         if (!isPast && !locked) {
                             const rm = make("button", "parent-card-rm", "×");
+                            wrap.classList.add("can-remove");
                             rm.type = "button";
                             rm.setAttribute("aria-label", `Remove ${raceName}`);
                             rm.dataset.rmTurn = String(it.turn);
@@ -5001,9 +5030,11 @@ function renderParentPanel(session) {
                     }
                 }
                 btn.append(foot);
+                btn.classList.toggle("has-banner", Boolean(btn.querySelector("img, .parent-banner-fallback")));
                 cell.append(btn);
                 if (rmBtn) {
                     cell.append(rmBtn);
+                    cell.classList.add("can-remove");
                 }
                 grid.append(cell);
             }
@@ -6042,6 +6073,7 @@ function renderParentEventsBlock(session, cfg, running) {
     }
     if (unpinAllBtn) {
         unpinAllBtn.hidden = nLocks === 0;
+        unpinAllBtn.closest(".parent-ev-bar-right").classList.toggle("has-pins", nLocks > 0);
         unpinAllBtn.disabled = running || nLocks === 0;
         setInlineConfirmLabels(
             unpinAllBtn,
@@ -8792,20 +8824,8 @@ function getUpdateRequestHeaders(isPost, requireToken) {
         headers["Content-Type"] = "application/json";
         headers["X-Sweepy-Update"] = "1";
     }
-    if (requireToken) {
-        if (isAndroidNativeApp() && typeof window.SweepyAndroid.getBridgeToken === "function") {
-            let bridgeTok = "";
-            try {
-                bridgeTok = String(window.SweepyAndroid.getBridgeToken() || "").trim();
-            } catch (_e) {
-                bridgeTok = "";
-            }
-            if (bridgeTok) {
-                headers["X-Sweepy-Bridge-Token"] = bridgeTok;
-            }
-        } else if (state.updateToken) {
-            headers["X-Sweepy-Update-Token"] = state.updateToken;
-        }
+    if (requireToken && !isAndroidNativeApp() && state.updateToken) {
+        headers["X-Sweepy-Update-Token"] = state.updateToken;
     }
     return headers;
 }
@@ -8835,7 +8855,7 @@ async function updateApi(path, method, body, opts) {
     }
     let response;
     try {
-        response = await fetch(path, fetchOpts);
+        response = await sweepyRequest(path, fetchOpts);
     } catch (error) {
         if (timedOut || (error && error.name === "AbortError")) {
             const tErr = new Error("Request timed out.");
@@ -9090,6 +9110,7 @@ function renderUpdateUi() {
     if (!logged || !u) {
         if (badge) {
             badge.hidden = true;
+            badge.closest(".topbar").classList.remove("has-update");
             badge.setAttribute("aria-expanded", "false");
         }
         if (popover) {
@@ -9160,6 +9181,7 @@ function renderUpdateUi() {
 
     if (badge) {
         badge.hidden = !showBadge;
+        badge.closest(".topbar").classList.toggle("has-update", showBadge);
         badge.classList.toggle("is-busy", busy);
         badge.classList.toggle("is-error", showError);
         badge.dataset.updateState = String(u.state || "idle");
@@ -9330,6 +9352,7 @@ function renderUpdateUi() {
     if (cancelBtn) {
         const showCancel = Boolean(u.can_cancel && (u.state === "downloading" || u.state === "verifying"));
         cancelBtn.hidden = !showCancel;
+        cancelBtn.parentElement.classList.toggle("can-cancel", showCancel);
         cancelBtn.disabled = Boolean(state.updateCancelInFlight);
         cancelBtn.textContent = state.updateCancelInFlight ? "Canceling..." : "Cancel";
     }
@@ -9969,6 +9992,7 @@ function exitPcRestartOverlay() {
     const overlay = $("update-restart-overlay");
     if (overlay) {
         overlay.hidden = true;
+        document.documentElement.classList.remove("is-restarting");
         delete overlay.dataset.timedOut;
     }
     const appShell = $("app");
@@ -10084,7 +10108,7 @@ async function probeServerHealthOnce(oldBootId, useSessionFallback) {
     }
     try {
         const url = useSessionFallback ? "/api/session" : "/api/health";
-        const res = await fetch(url, {
+        const res = await sweepyRequest(url, {
             method: "GET",
             cache: "no-store",
             credentials: "same-origin",
@@ -10351,6 +10375,7 @@ function enterPcRestartOverlay(snapshot, opts) {
     if (overlay) {
         delete overlay.dataset.timedOut;
         overlay.hidden = false;
+        document.documentElement.classList.add("is-restarting");
         overlay.focus({ preventScroll: true });
     }
 
@@ -10566,6 +10591,10 @@ function renderRunner(runner) {
     if (clocks) {
         clocks.textContent = String(pick(runner.clocks_used, 0));
         clocks.parentElement.hidden = !(Number(runner.clocks_used) > 0);
+        const telemetry = clocks.closest(".log-telemetry");
+        const empty = !telemetry.querySelector(":scope > :not([hidden])");
+        telemetry.hidden = empty;
+        telemetry.parentElement.classList.toggle("is-empty", empty);
     }
     const turn = $("hud-turn-val");
     if (turn) {
@@ -11087,6 +11116,12 @@ function renderError(message) {
     }
 }
 
+function setFieldInvalid(input, invalid) {
+    if (invalid) input.setAttribute("aria-invalid", "true");
+    else input.removeAttribute("aria-invalid");
+    input.closest(".key-input-wrap, .pass-field-wrap")?.classList.toggle("is-invalid", invalid);
+}
+
 function setCredentialsInvalid(userInvalid, passInvalid) {
     const pairs = [
         [$("steam-user-input"), Boolean(userInvalid)],
@@ -11094,13 +11129,9 @@ function setCredentialsInvalid(userInvalid, passInvalid) {
     ];
     for (const [node, bad] of pairs) {
         if (!node) continue;
-        if (bad) {
-            node.setAttribute("aria-invalid", "true");
-            node.setAttribute("aria-describedby", "auth-error-msg");
-        } else {
-            node.removeAttribute("aria-invalid");
-            node.removeAttribute("aria-describedby");
-        }
+        setFieldInvalid(node, bad);
+        if (bad) node.setAttribute("aria-describedby", "auth-error-msg");
+        else node.removeAttribute("aria-describedby");
     }
 }
 
@@ -11168,7 +11199,8 @@ function syncLoginKeyboardState() {
     if (!book) return;
     const isPreLogin = Boolean(document.body && document.body.classList.contains("pre-login"));
     const vv = window.visualViewport;
-    const isCompact = window.innerWidth <= 960 || isCoarsePointer();
+    const native = isAndroidNativeApp();
+    const isCompact = native || window.innerWidth <= 960 || isCoarsePointer();
     if (!isPreLogin || !isCompact) {
         book.classList.remove("is-kb-open");
         return;
@@ -11192,8 +11224,35 @@ function syncLoginKeyboardState() {
         state.loginBaseLandscape = landscape;
         state.loginBaseHeight = Math.max(curH, window.innerHeight);
     }
-    const kbOpen = Boolean(curH < state.loginBaseHeight * 0.78 || (landscape ? curH <= 300 : (curH <= 460 || window.innerHeight <= 460)));
+    const kbOpen = native ? document.documentElement.hasAttribute("data-ime")
+        : curH < state.loginBaseHeight * 0.78 || (landscape ? curH <= 300 : curH <= 460 || window.innerHeight <= 460);
     book.classList.toggle("is-kb-open", kbOpen);
+    if (native && kbOpen && active.id !== "steam-user-input" && !state.loginBtnPointerActive) {
+        const submit = active.form?.querySelector('button[type="submit"]');
+        if (submit && !submit.hidden) {
+            const bottom = submit.getBoundingClientRect().bottom;
+            if (bottom > curH && bottom - active.getBoundingClientRect().top < curH) {
+                submit.scrollIntoView({ block: "nearest" });
+            }
+        }
+    }
+}
+
+function renderQr(svg, placeholder) {
+    const box = $("qr-svg-box");
+    box.replaceChildren();
+    $("qr-panel").classList.toggle("is-empty", !svg && !placeholder);
+    if (svg) box.insertAdjacentHTML("afterbegin", svg);
+    else if (placeholder) box.append(make("div", "qr-placeholder", placeholder));
+}
+
+function presentQr(response) {
+    renderQr(response.qr_svg);
+    setQrHint(QR_HINT_IDLE);
+    state.qrActive = true;
+    state.qrRetries = 0;
+    state.qrInterval = nextPollDelaySec(response.interval, false);
+    scheduleQrPoll(state.qrInterval);
 }
 
 async function startQr(manual, opts) {
@@ -11214,10 +11273,7 @@ async function startQr(manual, opts) {
         refreshBtn.textContent = "Refreshing...";
     }
     setQrHint(QR_HINT_IDLE);
-    const box = $("qr-svg-box");
-    if (box) {
-        box.replaceChildren(make("div", "qr-placeholder", "Loading QR..."));
-    }
+    renderQr(null, "Loading QR...");
     if (!preserveError) {
         showAuthError("");
     }
@@ -11226,15 +11282,7 @@ async function startQr(manual, opts) {
         if (seq !== state.authSeq) {
             return;
         }
-        if (box) {
-            box.innerHTML = "";
-            box.insertAdjacentHTML("afterbegin", response.qr_svg);
-        }
-        setQrHint(QR_HINT_IDLE);
-        state.qrActive = true;
-        state.qrRetries = 0;
-        state.qrInterval = nextPollDelaySec(response.interval, false);
-        scheduleQrPoll(state.qrInterval);
+        presentQr(response);
     } catch (error) {
         if ((error && error.aborted) || seq !== state.authSeq) {
             return;
@@ -11243,9 +11291,7 @@ async function startQr(manual, opts) {
         state.qrRetries += 1;
         showAuthError(error);
         if (state.qrRetries <= 3) {
-            if (box) {
-                box.replaceChildren(make("div", "qr-placeholder", "Retrying QR..."));
-            }
+            renderQr(null, "Retrying QR...");
             setQrHint("Retrying QR", { animated: true });
             clearTimeout(state.qrTimer);
             state.qrTimer = setTimeout(() => {
@@ -11254,9 +11300,7 @@ async function startQr(manual, opts) {
                 }
             }, 1500 * state.qrRetries);
         } else {
-            if (box) {
-                box.replaceChildren(make("div", "qr-placeholder", "QR unavailable"));
-            }
+            renderQr(null, "QR unavailable");
             setQrHint("QR unavailable");
         }
     } finally {
@@ -11342,7 +11386,7 @@ function setAuthConnecting(active, label) {
         }
     } else {
         const qrPanel = $("qr-panel");
-        if (qrPanel && !qrPanel.hidden && !state.pendingFinalize) {
+        if (qrPanel && !qrPanel.hidden && !state.authRetry) {
             setQrHint(QR_HINT_IDLE);
         }
         setGuardStatus("", { visible: false });
@@ -11360,20 +11404,17 @@ function setAuthConnecting(active, label) {
     }
 }
 
-function hideFinalizeRetryPanel() {
-    state.pendingFinalize = false;
+function hideAuthRetryPanel() {
+    state.authRetry = "";
     const finPanel = $("finalize-retry-panel");
     if (finPanel) {
         finPanel.hidden = true;
     }
 }
 
-function showFinalizeRetryPanel(error) {
-    state.pendingFinalize = true;
-    const box = $("qr-svg-box");
-    if (box) {
-        box.replaceChildren();
-    }
+function showAuthRetryPanel(error, action = "finalize") {
+    state.authRetry = action;
+    renderQr();
     const tabs = $("auth-mode-tabs");
     const credPanel = $("credentials-panel");
     const qrPanel = $("qr-panel");
@@ -11388,8 +11429,11 @@ function showFinalizeRetryPanel(error) {
     syncAuthErrorSlot("auth-error-slot-finalize");
     showAuthError(error || "Could not finish signing in. Try again.");
     const retryBtn = $("auth-retry-finalize-btn");
+    $("auth-finalize-back-btn").textContent = action === "restore" ? "Sign in" : "Back";
     if (retryBtn) {
+        retryBtn.textContent = action === "restore" ? "Retry saved session" : "Retry connection";
         retryBtn.focus({ preventScroll: true });
+        retryBtn.scrollIntoView({ block: "nearest" });
     }
 }
 
@@ -11397,9 +11441,14 @@ async function finalizeApprovedLogin(response, seq) {
     if (seq !== undefined && seq !== state.authSeq) {
         return;
     }
-    if (!state.pendingFinalize) {
-        state.pendingFinalizeFrom = state.authTab || "qr";
+    if (!state.authRetry) {
+        state.authRetryFrom = state.authTab || "qr";
     }
+    const passInput = $("steam-pass-input");
+    if (passInput) passInput.value = "";
+    resetPasswordToggle();
+    const guardInput = $("steam-guard-input");
+    if (guardInput) guardInput.value = "";
     state.qrActive = false;
     state.credPollActive = false;
     clearTimeout(state.qrTimer);
@@ -11415,7 +11464,7 @@ async function finalizeApprovedLogin(response, seq) {
         await completeSteamApproval(finalRes);
     } catch (error) {
         if (response && response.status === "steam_approved") {
-            showFinalizeRetryPanel(error);
+            showAuthRetryPanel(error);
             return;
         }
         const credPanel = $("credentials-panel");
@@ -11432,26 +11481,14 @@ async function completeSteamApproval(response) {
     state.authSeq += 1;
     state.qrActive = false;
     state.credPollActive = false;
-    state.pendingFinalize = false;
-    state.pendingFinalizeFrom = "";
+    state.authRetry = "";
+    state.authRetryFrom = "";
     clearTimeout(state.qrTimer);
     clearTimeout(state.credTimer);
     abortQrPoll();
     abortCredPoll();
-    hideFinalizeRetryPanel();
-    const box = $("qr-svg-box");
-    if (box) {
-        box.replaceChildren();
-    }
-    const passInput = $("steam-pass-input");
-    if (passInput) {
-        passInput.value = "";
-    }
-    resetPasswordToggle();
-    const guardInput = $("steam-guard-input");
-    if (guardInput) {
-        guardInput.value = "";
-    }
+    hideAuthRetryPanel();
+    renderQr();
     setCredentialsInvalid(false, false);
     setGuardInvalid(false);
     saveSteamToken(response.refresh_token || "");
@@ -11477,7 +11514,7 @@ function setAuthTab(tab, triggerQr, opts) {
     }
     const options = opts || {};
     const preserveError = Boolean(options.preserveError);
-    hideFinalizeRetryPanel();
+    hideAuthRetryPanel();
     const bootBtn = $("boot-retry-btn");
     if (bootBtn) bootBtn.hidden = true;
     const hasPwd = Boolean(state.session && state.session.password_auth);
@@ -11490,6 +11527,7 @@ function setAuthTab(tab, triggerQr, opts) {
             resetCredentialsUi({ preserveError });
         }
     } else if (changed || state.qrActive || state.qrStartInFlight) {
+        if (state.qrActive || state.qrStartInFlight) cancelNativeLogin();
         state.authSeq += 1;
         state.qrActive = false;
         state.qrStartInFlight = false;
@@ -11551,6 +11589,24 @@ function setAuthTab(tab, triggerQr, opts) {
     syncLoginKeyboardState();
 }
 
+function cancelNativeLogin() {
+    if (window.SweepyAndroid?.request) api("/api/auth/cancel", "POST", {}).catch(showAuthError);
+}
+
+function backFromGuard() {
+    cancelNativeLogin();
+    resetCredentialsUi();
+    focusCredentialsRecoveryField();
+}
+
+function backFromAuthRetry() {
+    if (state.authConnecting) return;
+    const from = state.authRetryFrom || defaultAuthTab(state.session);
+    if (state.authRetry === "finalize") cancelNativeLogin();
+    resetCredentialsUi();
+    setAuthTab(from === "credentials" ? "credentials" : "qr", from !== "credentials");
+}
+
 function resetCredentialsUi(opts) {
     const preserveError = Boolean(opts && opts.preserveError);
     state.authSeq += 1;
@@ -11563,7 +11619,7 @@ function resetCredentialsUi(opts) {
     state.guardMode = "push";
     clearTimeout(state.credTimer);
     abortCredPoll();
-    hideFinalizeRetryPanel();
+    hideAuthRetryPanel();
     setAuthConnecting(false);
     resetPasswordToggle();
     const tabs = $("auth-mode-tabs");
@@ -11734,7 +11790,7 @@ function renderGuardChallenge(res) {
     const credForm = $("credentials-form");
     const guardPanel = $("guard-panel");
     const guardInput = $("steam-guard-input");
-    hideFinalizeRetryPanel();
+    hideAuthRetryPanel();
     if (tabs) {
         tabs.hidden = true;
     }
@@ -11749,7 +11805,25 @@ function renderGuardChallenge(res) {
         guardInput.disabled = false;
     }
     const allowsPush = state.guardTypes.includes("device_confirm") || state.guardTypes.includes("email_confirm");
-    applyGuardMode(allowsPush ? "push" : "code");
+    if (res.code_submitted) {
+        state.guardMode = "code";
+        waitForGuardVerification();
+    } else {
+        applyGuardMode(allowsPush ? "push" : "code");
+    }
+}
+
+function waitForGuardVerification() {
+    $("steam-guard-input").value = "";
+    $("guard-code-field").hidden = true;
+    $("guard-verify-btn").hidden = true;
+    $("guard-mode-toggle").hidden = true;
+    $("guard-prompt").textContent = "";
+    syncAuthErrorSlot("auth-error-slot-guard");
+    setGuardStatus("Verifying with Steam", { animated: true, connecting: true, visible: true });
+    state.credPollActive = true;
+    state.credRetries = 0;
+    scheduleCredPoll(1);
 }
 
 function scheduleCredPoll(seconds) {
@@ -11968,10 +12042,7 @@ async function submitGuardCode(event) {
             await finalizeApprovedLogin(res, seq);
             return;
         }
-        setGuardStatus("Verifying with Steam", { animated: true, connecting: true, visible: true });
-        state.credPollActive = true;
-        state.credRetries = 0;
-        scheduleCredPoll(1);
+        waitForGuardVerification();
     } catch (error) {
         if ((error && error.aborted) || seq !== state.authSeq) {
             return;
@@ -12037,10 +12108,7 @@ async function pollQr() {
         if (qrState === "expired" || qrState === "refused") {
             state.qrActive = false;
             clearTimeout(state.qrTimer);
-            const box = $("qr-svg-box");
-            if (box) {
-                box.replaceChildren(make("div", "qr-placeholder", qrState === "refused" ? "Sign-in declined" : "QR expired"));
-            }
+            renderQr(null, qrState === "refused" ? "Sign-in declined" : "QR expired");
             setQrHint(qrState === "refused" ? "Sign-in declined, refreshing" : "QR expired, refreshing", { animated: true });
             state.qrTimer = setTimeout(() => {
                 if (seq === state.authSeq) {
@@ -12050,11 +12118,7 @@ async function pollQr() {
             return;
         }
         if (response.qr_svg) {
-            const box = $("qr-svg-box");
-            if (box) {
-                box.innerHTML = "";
-                box.insertAdjacentHTML("afterbegin", response.qr_svg);
-            }
+            renderQr(response.qr_svg);
             setQrHint(`Code refreshed · ${QR_HINT_IDLE}`);
         } else if (response.had_remote_interaction === true) {
             setQrHint("Waiting for Steam approval", { animated: true });
@@ -12071,10 +12135,7 @@ async function pollQr() {
         state.qrRetries += 1;
         if (state.qrRetries > 3) {
             state.qrActive = false;
-            const box = $("qr-svg-box");
-            if (box) {
-                box.replaceChildren(make("div", "qr-placeholder", "QR unavailable"));
-            }
+            renderQr(null, "QR unavailable");
             showAuthError(error);
             setQrHint("QR unavailable");
             return;
@@ -12106,8 +12167,8 @@ async function logout() {
     state.qrActive = false;
     state.qrStartInFlight = false;
     state.credPollActive = false;
-    state.pendingFinalize = false;
-    state.pendingFinalizeFrom = "";
+    state.authRetry = "";
+    state.authRetryFrom = "";
     clearTimeout(state.qrTimer);
     clearTimeout(state.credTimer);
     abortQrPoll();
@@ -12246,7 +12307,7 @@ async function saveKey() {
     let failed = false;
     if (input) {
         input.disabled = true;
-        input.removeAttribute("aria-invalid");
+        setFieldInvalid(input, false);
     }
     if (revealBtn) revealBtn.disabled = true;
     if (saveBtn) {
@@ -12261,7 +12322,7 @@ async function saveKey() {
         saveBrainKey(key);
         if (input) {
             input.value = "";
-            input.removeAttribute("aria-invalid");
+            setFieldInvalid(input, false);
         }
         resetKeyRevealToggle();
         state.keyError = "";
@@ -12277,7 +12338,7 @@ async function saveKey() {
         state.keyError = formatKeyError(error);
         state.keyNotice = "";
         if (input) {
-            input.setAttribute("aria-invalid", "true");
+            setFieldInvalid(input, true);
         }
     } finally {
         state.savingKey = false;
@@ -12309,13 +12370,11 @@ async function recheckKeyStatus() {
     setFeedback("key-feedback", "Checking connection...", "");
     try {
         const savedKey = readBrainKey();
-        if (savedKey) {
-            await api("/api/config/brain", "POST", { api_key: savedKey });
+        if (savedKey || (isAndroidNativeApp() && state.session?.brain?.has_api_key)) {
+            await api("/api/config/brain", "POST", savedKey ? { api_key: savedKey } : {});
             bumpSessionEpoch();
-            await refreshSession(false);
-        } else {
-            await refreshSession(false);
         }
+        await refreshSession(false);
         const brain = (state.session && state.session.brain) || {};
         if (brain.online) {
             state.keyError = "";
@@ -12335,7 +12394,7 @@ async function recheckKeyStatus() {
             saveBrainKey("");
             state.keyError = "Invalid or revoked API key.";
             const inp = $("key-input");
-            if (inp) inp.setAttribute("aria-invalid", "true");
+            if (inp) setFieldInvalid(inp, true);
         } else {
             state.keyError = formatKeyError(error) || "Still unreachable.";
         }
@@ -12731,6 +12790,7 @@ function paintLoopControls(loopCfg, forceValues) {
     const loopRow = $("loop-modifier-row");
     if (loopRow) {
         loopRow.dataset.loopOn = enabled ? "1" : "0";
+        loopRow.closest(".run-modifiers").classList.toggle("loop-off", !enabled);
     }
     const btn = $("loop-mode-btn");
     if (btn) {
@@ -12763,6 +12823,7 @@ function paintLoopControls(loopCfg, forceValues) {
     }
     const tpHost = $("loop-tp-policy");
     if (tpHost) {
+        tpHost.setAttribute("aria-disabled", String(!enabled || locked));
         const curTp = cfg.tp_refill || "stop";
         for (const tpBtn of tpHost.querySelectorAll('button[role="radio"]')) {
             const sel = tpBtn.dataset.tp === curTp;
@@ -13284,15 +13345,12 @@ function dismissSweepyOverlay() {
     const finPanel = $("finalize-retry-panel");
     if (
         !state.authConnecting &&
-        state.pendingFinalize &&
+        state.authRetry &&
         document.body &&
         document.body.classList.contains("pre-login") &&
         finPanel && !finPanel.hidden
     ) {
-        const prevFrom = state.pendingFinalizeFrom || defaultAuthTab(state.session);
-        hideFinalizeRetryPanel();
-        resetCredentialsUi();
-        setAuthTab(prevFrom === "credentials" ? "credentials" : "qr", prevFrom !== "credentials");
+        backFromAuthRetry();
         return true;
     }
     const credPanel = $("credentials-panel");
@@ -13304,8 +13362,7 @@ function dismissSweepyOverlay() {
         credPanel && !credPanel.hidden &&
         guardPanel && !guardPanel.hidden
     ) {
-        resetCredentialsUi();
-        focusCredentialsRecoveryField();
+        backFromGuard();
         return true;
     }
     return false;
@@ -13395,6 +13452,7 @@ function syncPlannerScrollState() {
     }
     if (document.body) {
         document.body.dataset.inPlanner = isBack ? "1" : "0";
+        document.body.classList.toggle("has-planner-back", Boolean(planner && !planner.hidden && $("dashboard-book")?.dataset.standby === "0"));
     }
     const hideBackBtn = window.scrollY < 40 || (!isBack && window.scrollY < 120);
     for (const back of document.querySelectorAll(".back-career")) {
@@ -13468,10 +13526,7 @@ function bindStatic() {
     $("auth-tab-qr").addEventListener("click", () => setAuthTab("qr", true));
     $("credentials-form").addEventListener("submit", submitCredentialsLogin);
     $("guard-panel").addEventListener("submit", submitGuardCode);
-    $("guard-reset-btn").addEventListener("click", () => {
-        resetCredentialsUi();
-        focusCredentialsRecoveryField();
-    });
+    $("guard-reset-btn").addEventListener("click", backFromGuard);
     const guardModeToggle = $("guard-mode-toggle");
     if (guardModeToggle) {
         guardModeToggle.addEventListener("click", () => {
@@ -13494,20 +13549,17 @@ function bindStatic() {
     const retryFinBtn = $("auth-retry-finalize-btn");
     if (retryFinBtn) {
         retryFinBtn.addEventListener("click", () => {
-            if (state.authConnecting || !state.pendingFinalize) return;
-            finalizeApprovedLogin({ status: "steam_approved" });
+            if (state.authConnecting || !state.authRetry) return;
+            if (state.authRetry === "restore") {
+                setAuthConnecting(true);
+                bootstrapSession();
+            } else {
+                finalizeApprovedLogin({ status: "steam_approved" });
+            }
         });
     }
     const backFinBtn = $("auth-finalize-back-btn");
-    if (backFinBtn) {
-        backFinBtn.addEventListener("click", () => {
-            if (state.authConnecting) return;
-            const prevFrom = state.pendingFinalizeFrom || defaultAuthTab(state.session);
-            hideFinalizeRetryPanel();
-            resetCredentialsUi();
-            setAuthTab(prevFrom === "credentials" ? "credentials" : "qr", prevFrom !== "credentials");
-        });
-    }
+    if (backFinBtn) backFinBtn.addEventListener("click", backFromAuthRetry);
     const bootRetryBtn = $("boot-retry-btn");
     if (bootRetryBtn) {
         bootRetryBtn.addEventListener("click", async () => {
@@ -13633,7 +13685,7 @@ function bindStatic() {
     if (keyInput) {
         keyInput.addEventListener("input", () => {
             syncKeySaveBtn();
-            keyInput.removeAttribute("aria-invalid");
+            setFieldInvalid(keyInput, false);
             if (state.keyError) {
                 state.keyError = "";
                 renderKeyStatus(state.session);
@@ -14304,10 +14356,12 @@ function bindStatic() {
         });
     }
     const targetToggle = $("parent-target-toggle");
-    targetToggle.setAttribute("aria-expanded", String(!window.matchMedia("(max-width: 767px)").matches));
-    targetToggle.addEventListener("click", () => {
-        targetToggle.setAttribute("aria-expanded", String(targetToggle.getAttribute("aria-expanded") !== "true"));
-    });
+    function expandTargets(open) {
+        targetToggle.setAttribute("aria-expanded", String(open));
+        targetToggle.closest(".parent-ev-skills-wrap").classList.toggle("is-collapsed", !open);
+    }
+    expandTargets(!window.matchMedia("(max-width: 767px)").matches);
+    targetToggle.addEventListener("click", () => expandTargets(targetToggle.getAttribute("aria-expanded") !== "true"));
     bindInlineConfirm($("parent-ev-clear-btn"), "Clear", "Clear?", 3000, () => {
         state.suppressNextSkillSuggest = true;
         closeParentSkillSuggest(false);
@@ -14515,6 +14569,14 @@ async function loadPortraitManifest() {
     }
 }
 
+function isExpiredSteamSession(reason) {
+    if (/^(invalid_token|expired|revoked)$/i.test(reason)) return true;
+    if (/^refresh token (?:is not|issuer|must be|.*invalid|.*malformed)|^token (?:audience|subject)/i.test(reason)) return true;
+    if (/\bClientLogon failed \(eresult=27\)/i.test(reason)) return true;
+    return /\b(session|refresh token) (?:has |is )?(expired|revoked|rejected|invalid)\b/i.test(reason)
+        || /\b(invalid|expired|revoked) (session|refresh token)\b/i.test(reason);
+}
+
 async function bootstrapSession() {
     const startedAt = Date.now();
     const statusNode = document.querySelector(".loading-status");
@@ -14526,22 +14588,24 @@ async function bootstrapSession() {
     }, 1000);
     const bootBtn = $("boot-retry-btn");
     if (bootBtn) bootBtn.hidden = true;
-    hideFinalizeRetryPanel();
+    const retrying = state.authRetry === "restore";
     try {
         let session = await refreshSession();
         const alreadySignedIn = session.logged_in;
         let restoreError = "";
+        let pendingLogin;
+        const savedToken = session.logged_in ? "" : readSteamToken();
         if (!session.logged_in) {
-            const savedToken = readSteamToken();
             phase = savedToken ? "Restoring Steam session" : "Checking Steam session";
             if (statusNode) statusNode.textContent = phase;
             try {
-                const restored = await api("/api/auth/restore", "POST", {
+                const restored = await api("/api/auth/restore", "POST", isAndroidNativeApp() ? {} : {
                     refresh_token: savedToken,
                     api_key: readBrainKey(),
                     device: readDeviceState(),
                 }, 40000);
                 adoptDeviceState(restored);
+                pendingLogin = restored;
                 if (restored && restored.logged_in) {
                     session = restored;
                     bumpSessionEpoch();
@@ -14562,19 +14626,32 @@ async function bootstrapSession() {
         phase = session.logged_in ? "Loading account" : "Opening sign-in";
         if (statusNode) statusNode.textContent = phase;
         session = await pushBrainKey(session);
-        if (!session.logged_in) {
-            if (restoreError) {
-                if (/(expired|invalid|revoked|rejected|unauthorized|token)/i.test(restoreError)) {
+        if (retrying) {
+            hideAuthRetryPanel();
+            setAuthConnecting(false);
+        }
+        if (!session.logged_in && pendingLogin?.status === "steam_approved") {
+            state.authRetryFrom = defaultAuthTab(session);
+            showAuthRetryPanel("Steam approved. Retry the connection.");
+        } else if (!session.logged_in && pendingLogin?.status === "guard_required") {
+            setAuthTab("credentials", false);
+            renderGuardChallenge(pendingLogin);
+        } else if (!session.logged_in && pendingLogin?.status === "qr_pending" && pendingLogin.qr_svg) {
+            setAuthTab("qr", false);
+            presentQr(pendingLogin);
+        } else if (!session.logged_in) {
+            const expired = isAndroidNativeApp() ? restoreError === "invalid_token" : isExpiredSteamSession(restoreError);
+            if (restoreError && !expired && (isAndroidNativeApp() || savedToken)) {
+                state.authRetryFrom = defaultAuthTab(session);
+                showAuthRetryPanel(restoreError, "restore");
+            } else {
+                if (expired) {
                     saveSteamToken("");
                     restoreError = "Saved session expired. Sign in again.";
-                } else {
-                    restoreError = formatAuthError(restoreError);
                 }
-            }
-            const nextTab = defaultAuthTab(session);
-            setAuthTab(nextTab, nextTab === "qr", { preserveError: Boolean(restoreError) });
-            if (restoreError) {
-                showAuthError(restoreError);
+                const nextTab = defaultAuthTab(session);
+                setAuthTab(nextTab, nextTab === "qr", { preserveError: Boolean(restoreError) });
+                if (restoreError) showAuthError(restoreError);
             }
         }
         startRunnerPolling();
@@ -14582,6 +14659,10 @@ async function bootstrapSession() {
             refreshCareer();
         }
     } catch (_error) {
+        if (retrying) {
+            hideAuthRetryPanel();
+            setAuthConnecting(false);
+        }
         markDisconnected();
         document.body.classList.add("pre-login");
         document.body.dataset.view = "login";
@@ -15295,6 +15376,8 @@ function renderUtilitiesDailies(session) {
         const row = input.closest(".daily-task");
         if (row) {
             row.hidden = unavailable;
+            row.classList.toggle("is-disabled", input.disabled);
+            row.classList.toggle("is-off", !input.checked);
             row.classList.toggle("is-active-task", Boolean(dailiesRunning && activeTask && taskKey === activeTask));
         }
     }
@@ -15330,6 +15413,7 @@ function renderUtilitiesDailies(session) {
         const label = inp ? inp.closest("label") : null;
         if (!label) continue;
         let quantity = label.querySelector(".daily-balance");
+        label.classList.toggle("has-balance", amount != null);
         if (amount == null) {
             if (quantity) quantity.remove();
             continue;
@@ -15345,6 +15429,7 @@ function renderUtilitiesDailies(session) {
     const clubLabel = clubInp ? clubInp.closest("label") : null;
     if (clubLabel) {
         let clubBal = clubLabel.querySelector(".daily-balance");
+        clubLabel.classList.toggle("has-balance", noClub || Number(clubId) > 0);
         if (noClub) {
             if (!clubBal) {
                 clubBal = make("small", "daily-balance is-empty");
@@ -15424,6 +15509,7 @@ function renderUtilitiesDailies(session) {
         resultsHost.setAttribute("aria-live", "polite");
         resultsHost.innerHTML = "";
         resultsHost.closest(".util-pane-log").hidden = !resultEntries.length && !dailiesRunning;
+        $("utilities-left-dailies").classList.toggle("has-log", Boolean(resultEntries.length || dailiesRunning));
         for (const [task, info] of resultEntries) {
             const isFail = Boolean(info && info.ok === false);
             let sumText = sanitizeText((info && info.summary) || "");
@@ -16163,6 +16249,7 @@ function bindUtilitiesPicker() {
             dialog.setAttribute("aria-label", label);
             const searchable = SEARCHABLE_IDS.has(select.id);
             search.hidden = !searchable;
+            searchWrap?.classList.toggle("no-search", !searchable);
             if (pickerTitle) {
                 pickerTitle.textContent = label;
                 pickerTitle.hidden = searchable;
@@ -16200,6 +16287,7 @@ function bindUtilitiesPicker() {
                 row.append(make("span", "", name));
                 if (select.id === "util-legend-select") addLegendIcon(row, name);
                 if (select.id === "vet-target" && option.value) veteranDesk.addIcon(row, option.value);
+                row.classList.toggle("has-icon", Boolean(row.querySelector(".legend-icon, .vet-icon")));
                 if (detail) row.append(make("small", "", detail));
                 row.onclick = () => {
                     dialog.close();
@@ -16211,6 +16299,8 @@ function bindUtilitiesPicker() {
                 list.append(row);
             }
             const current = list.querySelector('[aria-selected="true"]') || list.firstElementChild;
+            list.classList.toggle("has-icons", Boolean(list.querySelector(".has-icon")));
+            list.classList.toggle("has-legends", Boolean(list.querySelector(".legend-icon")));
             const vv = window.visualViewport;
             const openViewW = vv ? vv.width : window.innerWidth;
             const openViewH = vv ? vv.height : window.innerHeight;
@@ -16218,6 +16308,7 @@ function bindUtilitiesPicker() {
             dialog.classList.toggle("is-sheet", openAsSheet);
             dialog.setAttribute("aria-modal", "true");
             if (searchWrap) searchWrap.hidden = !searchable && !openAsSheet;
+            searchWrap?.classList.toggle("title-only", !searchable && openAsSheet);
             if (openAsSheet && typeof dialog.showModal === "function") {
                 dialog.showModal();
             } else {
@@ -16261,6 +16352,7 @@ function bindUtilitiesEvents() {
     for (const box of dailyTaskBoxes) {
         box.addEventListener("change", () => {
             persistCheckedTasks();
+            box.closest(".daily-task").classList.toggle("is-off", !box.checked);
             if (state.dailiesUiError === "Select a task." && selectedDailyTasksFromUi().length > 0) {
                 state.dailiesUiError = "";
                 renderUtilitiesDailies(state.session);

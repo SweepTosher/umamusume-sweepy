@@ -550,7 +550,7 @@ class TimingDna(
                 val seed = 1_000_000L + SecureRandom().nextInt(9_000_000)
                 PrivateFiles.atomicWriteUtf8(resolved, "$seed\n")
             }
-            val text = Files.readString(resolved, Charsets.UTF_8).trim()
+            val text = Files.readAllBytes(resolved).toString(Charsets.UTF_8).trim()
             val seed = text.toLongOrNull()
                 ?: throw IllegalArgumentException("Invalid .timing_dna seed in $resolved")
             if (seed !in 1_000_000L..9_999_999L) {

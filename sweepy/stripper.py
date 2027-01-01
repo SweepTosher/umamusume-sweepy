@@ -243,6 +243,280 @@ def trained_chara_index(raw_account_data: dict[str, Any] | None) -> dict[int, di
     return by_tid
 
 
+def _safe_int(val: Any) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _extract_lineage_factors(row: dict[str, Any]) -> list[dict[str, int]]:
+    out: list[dict[str, int]] = []
+    raw_info = row.get("factor_info_array")
+    if isinstance(raw_info, list):
+        for item in raw_info:
+            fid = _safe_int(item.get("factor_id") if isinstance(item, dict) else item)
+            if fid > 0:
+                out.append({"factor_id": fid})
+        if out:
+            return out
+    raw_ids = row.get("factor_id_array")
+    if isinstance(raw_ids, list):
+        for item in raw_ids:
+            fid = _safe_int(item)
+            if fid > 0:
+                out.append({"factor_id": fid})
+    return out
+
+
+def _pack_lineage_ancestor(row: dict[str, Any] | None, position_id: int) -> dict[str, Any] | None:
+    if not isinstance(row, dict):
+        return None
+    card_id = _safe_int(row.get("card_id"))
+    chara_id = _safe_int(row.get("chara_id"))
+    if chara_id <= 0 and card_id >= 100000:
+        chara_id = card_id // 100
+    factors = _extract_lineage_factors(row)
+    raw_saddles = row.get("win_saddle_id_array")
+    saddles: list[int] | None = None
+    if isinstance(raw_saddles, list):
+        saddles = sorted({v for v in (_safe_int(x) for x in raw_saddles) if v > 0})
+    if card_id <= 0 and chara_id <= 0 and not factors:
+        return None
+    entry: dict[str, Any] = {"position_id": int(position_id)}
+    if card_id > 0:
+        entry["card_id"] = card_id
+    if chara_id > 0:
+        entry["chara_id"] = chara_id
+    entry["factor_info_array"] = factors
+    if saddles is not None:
+        entry["win_saddle_id_array"] = saddles
+    return entry
+
+
+def _extract_lineage_grandparents(parent_row: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    raw = parent_row.get("succession_chara_array")
+    if not isinstance(raw, list) or not raw:
+        raw = parent_row.get("parents")
+    if not isinstance(raw, list):
+        return None, None
+    gp_l: dict[str, Any] | None = None
+    gp_r: dict[str, Any] | None = None
+    fallback: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        pos = _safe_int(item.get("position_id"))
+        if pos in (10, 11, 21) and gp_l is None:
+            gp_l = item
+        elif pos in (20, 12, 22) and gp_r is None:
+            gp_r = item
+        else:
+            fallback.append(item)
+    for item in fallback:
+        if gp_l is None:
+            gp_l = item
+        elif gp_r is None:
+            gp_r = item
+        else:
+            break
+    return gp_l, gp_r
+
+
+def build_succession_lineage(
+    state: dict[str, Any] | None,
+    account_data: dict[str, Any] | None = None,
+    pre_data: dict[str, Any] | None = None,
+    *,
+    rental_viewer_id: int = 0,
+    rental_trained_chara_id: int = 0,
+) -> list[dict[str, Any]] | None:
+    if not isinstance(state, dict):
+        return None
+    chara = state.get("chara_info")
+    if not isinstance(chara, dict):
+        return None
+    acct = unwrap_data(account_data) if isinstance(account_data, dict) else {}
+    my_vid = _safe_int((acct.get("user_info") or {}).get("viewer_id") if isinstance(acct.get("user_info"), dict) else 0)
+    light = acct.get("single_mode_chara_light")
+    if not isinstance(light, dict):
+        light = acct.get("single_mode_chara") if isinstance(acct.get("single_mode_chara"), dict) else {}
+
+    p1_id = _safe_int(chara.get("succession_trained_chara_id_1"))
+    p2_id = _safe_int(chara.get("succession_trained_chara_id_2"))
+    if p1_id <= 0 and "succession_trained_chara_id_1" not in chara:
+        p1_id = _safe_int(light.get("succession_trained_chara_id_1"))
+    if p2_id <= 0 and "succession_trained_chara_id_2" not in chara:
+        p2_id = _safe_int(light.get("succession_trained_chara_id_2"))
+
+    rental = chara.get("rental_succession_trained_chara")
+    if not isinstance(rental, dict):
+        rental = state.get("rental_succession_trained_chara")
+    if not isinstance(rental, dict):
+        rental = light.get("rental_succession_trained_chara")
+    if not isinstance(rental, dict):
+        rental = {}
+    r_vid = _safe_int(rental_viewer_id) or _safe_int(rental.get("viewer_id"))
+    r_tid = _safe_int(rental_trained_chara_id) or _safe_int(rental.get("trained_chara_id"))
+
+    if p1_id <= 0 and p2_id <= 0 and r_tid <= 0:
+        return None
+
+    add_rows: list[dict[str, Any]] = []
+    own_by_tid: dict[int, dict[str, Any]] = {}
+    for src in (state, acct):
+        if not isinstance(src, dict):
+            continue
+        raw_add = src.get("add_trained_chara_array")
+        if isinstance(raw_add, list):
+            for item in raw_add:
+                if isinstance(item, dict):
+                    add_rows.append(item)
+        for lk in ("trained_chara_array", "trained_chara"):
+            raw_own = src.get(lk)
+            if isinstance(raw_own, list):
+                for item in raw_own:
+                    if isinstance(item, dict):
+                        tid = _safe_int(item.get("trained_chara_id"))
+                        if tid > 0 and tid not in own_by_tid:
+                            own_by_tid[tid] = item
+
+    rental_by_key: dict[tuple[int, int], dict[str, Any]] = {}
+    rental_by_tid: dict[int, dict[str, Any]] = {}
+    for src in (pre_data, state, acct):
+        if not isinstance(src, dict):
+            continue
+        for sec_k in ("succession_trained_chara_data", "event_succession_trained_chara_data"):
+            sec = src.get(sec_k)
+            if not isinstance(sec, dict):
+                continue
+            for lk in ("succession_trained_chara_array", "trained_chara_array", "trained_chara"):
+                rows = sec.get(lk)
+                if not isinstance(rows, list):
+                    continue
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    vet = row["trained_chara"] if isinstance(row.get("trained_chara"), dict) else row
+                    tid = _safe_int(vet.get("trained_chara_id"))
+                    vid = _safe_int(vet.get("viewer_id") or row.get("viewer_id"))
+                    if tid <= 0:
+                        continue
+                    if vid > 0 and (vid, tid) not in rental_by_key:
+                        rental_by_key[(vid, tid)] = vet
+                    rental_by_tid.setdefault(tid, vet)
+
+    def _is_foreign(row: dict[str, Any]) -> bool:
+        o_vid = _safe_int(row.get("owner_viewer_id"))
+        v_id = _safe_int(row.get("viewer_id"))
+        is_saved = _safe_int(row.get("is_saved")) if "is_saved" in row else 1
+        return (
+            (o_vid > 0 and (my_vid <= 0 or o_vid != my_vid))
+            or (v_id > 0 and my_vid > 0 and v_id != my_vid)
+            or is_saved == 0
+        )
+
+    def _find_in_add(pid: int, *, want_rental: bool) -> dict[str, Any] | None:
+        if want_rental and r_vid > 0 and r_tid > 0:
+            for row in add_rows:
+                if _safe_int(row.get("owner_viewer_id")) == r_vid and _safe_int(row.get("owner_trained_chara_id")) == r_tid:
+                    return row
+                if _safe_int(row.get("viewer_id")) == r_vid and _safe_int(row.get("trained_chara_id")) == r_tid:
+                    return row
+        if pid > 0:
+            for row in add_rows:
+                if _safe_int(row.get("trained_chara_id")) == pid and (want_rental or _is_foreign(row)):
+                    return row
+            for row in add_rows:
+                if _safe_int(row.get("trained_chara_id")) == pid:
+                    return row
+        return None
+
+    rental_slot = 0
+    if r_tid > 0:
+        if p1_id <= 0 and p2_id > 0:
+            rental_slot = 1
+        elif p2_id <= 0 and p1_id > 0:
+            rental_slot = 2
+        elif p1_id == r_tid and p2_id != r_tid:
+            rental_slot = 1
+        elif p2_id == r_tid and p1_id != r_tid:
+            rental_slot = 2
+        else:
+            for s_idx, pid in ((1, p1_id), (2, p2_id)):
+                if pid <= 0:
+                    continue
+                for row in add_rows:
+                    if _safe_int(row.get("trained_chara_id")) == pid and _is_foreign(row):
+                        rental_slot = s_idx
+                        break
+                if rental_slot:
+                    break
+            if rental_slot == 0 and p1_id <= 0 and p2_id <= 0:
+                rental_slot = 1
+
+    def _resolve_slot(slot_idx: int, pid: int) -> dict[str, Any] | None:
+        if slot_idx == rental_slot:
+            hit = _find_in_add(pid, want_rental=True)
+            if hit is not None:
+                return hit
+            if r_vid > 0 and r_tid > 0 and (r_vid, r_tid) in rental_by_key:
+                return rental_by_key[(r_vid, r_tid)]
+            if r_vid > 0 and pid > 0 and (r_vid, pid) in rental_by_key:
+                return rental_by_key[(r_vid, pid)]
+            if r_tid > 0 and r_tid in rental_by_tid:
+                return rental_by_tid[r_tid]
+            if pid > 0 and pid in rental_by_tid:
+                return rental_by_tid[pid]
+            if pid > 0 and pid in own_by_tid:
+                return own_by_tid[pid]
+            if _safe_int(rental.get("card_id")) > 0 or _extract_lineage_factors(rental):
+                return rental
+            return None
+        if pid > 0:
+            for row in add_rows:
+                if _safe_int(row.get("trained_chara_id")) == pid and _is_foreign(row):
+                    return row
+            if pid in own_by_tid:
+                return own_by_tid[pid]
+            hit = _find_in_add(pid, want_rental=False)
+            if hit is not None:
+                return hit
+            if r_vid > 0 and (r_vid, pid) in rental_by_key:
+                return rental_by_key[(r_vid, pid)]
+            if pid in rental_by_tid:
+                return rental_by_tid[pid]
+        return None
+
+    p1_row = _resolve_slot(1, p1_id)
+    p2_row = _resolve_slot(2, p2_id)
+    if p1_row is None and r_tid > 0 and rental_slot == 0:
+        p1_row = _resolve_slot(1, r_tid)
+    elif p2_row is None and r_tid > 0 and rental_slot == 0:
+        p2_row = _resolve_slot(2, r_tid)
+
+    out: list[dict[str, Any]] = []
+    for base_pos, gp_l_pos, gp_r_pos, parent_row in (
+        (10, 11, 12, p1_row),
+        (20, 21, 22, p2_row),
+    ):
+        if parent_row is None:
+            continue
+        p_packed = _pack_lineage_ancestor(parent_row, base_pos)
+        if p_packed is not None:
+            out.append(p_packed)
+        gp_l, gp_r = _extract_lineage_grandparents(parent_row)
+        gl_packed = _pack_lineage_ancestor(gp_l, gp_l_pos)
+        if gl_packed is not None:
+            out.append(gl_packed)
+        gr_packed = _pack_lineage_ancestor(gp_r, gp_r_pos)
+        if gr_packed is not None:
+            out.append(gr_packed)
+    return out or None
+
+
 def resolve_cm_options_for_account(
     cm_cfg: dict[str, Any] | None,
     raw_account_data: dict[str, Any] | None = None,

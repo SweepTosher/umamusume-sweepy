@@ -48,7 +48,11 @@ class SweepyForegroundService : Service() {
         if (intent?.getBooleanExtra(EXTRA_FGS, false) == true && pendingStarts > 0) {
             pendingStarts -= 1
         }
-        val runtime = SweepyApplication.runtime(this)
+        val runtime = SweepyApplication.runtimeIfReady(this)
+        if (runtime == null || !runtime.engine.automationRunning) {
+            shutdownService()
+            return START_NOT_STICKY
+        }
         try {
             ServiceCompat.startForeground(
                 this,
@@ -59,9 +63,8 @@ class SweepyForegroundService : Service() {
             activeForeground = true
             runningInstance = this
         } catch (_: Exception) {
-            activeForeground = false
-            if (runningInstance === this) runningInstance = null
-            stopSelf(lastStartId)
+            warnBackgroundUnavailable(this)
+            shutdownService()
             return START_NOT_STICKY
         }
 
@@ -201,6 +204,10 @@ class SweepyForegroundService : Service() {
         private var pendingStarts: Int = 0
         private var runningInstance: SweepyForegroundService? = null
 
+        private fun warnBackgroundUnavailable(context: Context) {
+            android.widget.Toast.makeText(context, R.string.background_unavailable, android.widget.Toast.LENGTH_LONG).show()
+        }
+
         fun syncState(context: Context) {
             val appCtx = context.applicationContext
             if (Looper.myLooper() != Looper.getMainLooper()) {
@@ -215,11 +222,13 @@ class SweepyForegroundService : Service() {
                     running.refreshNow()
                     return
                 }
+                if (pendingStarts > 0) return
                 val intent = Intent(appCtx, SweepyForegroundService::class.java).putExtra(EXTRA_FGS, true)
                 try {
                     ContextCompat.startForegroundService(appCtx, intent)
                     pendingStarts += 1
                 } catch (_: Exception) {
+                    warnBackgroundUnavailable(appCtx)
                 }
             } else {
                 if (pendingStarts > 0) return

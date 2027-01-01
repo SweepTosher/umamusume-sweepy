@@ -185,6 +185,243 @@ object StateStripper {
         return byTid
     }
 
+    private fun extractLineageFactors(row: Map<String, Any?>): List<LinkedHashMap<String, Int>> {
+        val out = mutableListOf<LinkedHashMap<String, Int>>()
+        val rawInfo = JsonCodec.asList(row["factor_info_array"])
+        if (rawInfo != null) {
+            for (item in rawInfo) {
+                val fid = when (item) {
+                    is Map<*, *> -> JsonCodec.asInt(item["factor_id"], 0)
+                    else -> JsonCodec.asInt(item, 0)
+                }
+                if (fid > 0) out.add(linkedMapOf("factor_id" to fid))
+            }
+            if (out.isNotEmpty()) return out
+        }
+        val rawIds = JsonCodec.asList(row["factor_id_array"])
+        if (rawIds != null) {
+            for (item in rawIds) {
+                val fid = JsonCodec.asInt(item, 0)
+                if (fid > 0) out.add(linkedMapOf("factor_id" to fid))
+            }
+        }
+        return out
+    }
+
+    private fun packLineageAncestor(row: Map<String, Any?>?, positionId: Int): LinkedHashMap<String, Any?>? {
+        if (row == null) return null
+        val cardId = JsonCodec.asInt(row["card_id"], 0)
+        var charaId = JsonCodec.asInt(row["chara_id"], 0)
+        if (charaId <= 0 && cardId >= 100000) {
+            charaId = cardId / 100
+        }
+        val factors = extractLineageFactors(row)
+        val rawSaddles = JsonCodec.asList(row["win_saddle_id_array"])
+        val saddles: List<Int>? = rawSaddles?.mapNotNull {
+            JsonCodec.asLongOrNull(it)?.toInt()?.takeIf { v -> v > 0 }
+        }?.distinct()?.sorted()
+        if (cardId <= 0 && charaId <= 0 && factors.isEmpty()) return null
+        val entry = linkedMapOf<String, Any?>("position_id" to positionId)
+        if (cardId > 0) entry["card_id"] = cardId
+        if (charaId > 0) entry["chara_id"] = charaId
+        entry["factor_info_array"] = factors
+        if (saddles != null) entry["win_saddle_id_array"] = saddles
+        return entry
+    }
+
+    private fun extractLineageGrandparents(parentRow: Map<String, Any?>): Pair<Map<String, Any?>?, Map<String, Any?>?> {
+        val raw = JsonCodec.asList(parentRow["succession_chara_array"])?.takeIf { it.isNotEmpty() }
+            ?: JsonCodec.asList(parentRow["parents"])
+            ?: return null to null
+        var gpL: Map<String, Any?>? = null
+        var gpR: Map<String, Any?>? = null
+        val fallback = mutableListOf<Map<String, Any?>>()
+        for (item in raw) {
+            val m = JsonCodec.asMap(item) ?: continue
+            val pos = JsonCodec.asInt(m["position_id"], 0)
+            when {
+                pos in setOf(10, 11, 21) && gpL == null -> gpL = m
+                pos in setOf(20, 12, 22) && gpR == null -> gpR = m
+                else -> fallback.add(m)
+            }
+        }
+        for (item in fallback) {
+            when {
+                gpL == null -> gpL = item
+                gpR == null -> gpR = item
+                else -> break
+            }
+        }
+        return gpL to gpR
+    }
+
+    fun buildSuccessionLineage(
+        state: Map<String, Any?>?,
+        accountData: Map<String, Any?>? = null,
+        preData: Map<String, Any?>? = null,
+        rentalViewerId: Long = 0L,
+        rentalTrainedCharaId: Long = 0L,
+    ): List<LinkedHashMap<String, Any?>>? {
+        if (state == null) return null
+        val chara = JsonCodec.asMap(state["chara_info"]) ?: return null
+        val acct: Map<String, Any?> = if (accountData != null) unwrapData(accountData) else emptyMap()
+        val myVid = JsonCodec.asLong(JsonCodec.asMap(acct["user_info"])?.get("viewer_id"), 0L)
+        val light = JsonCodec.asMap(acct["single_mode_chara_light"])
+            ?: JsonCodec.asMap(acct["single_mode_chara"])
+            ?: emptyMap()
+
+        var p1Id = JsonCodec.asLong(chara["succession_trained_chara_id_1"], 0L)
+        var p2Id = JsonCodec.asLong(chara["succession_trained_chara_id_2"], 0L)
+        if (p1Id <= 0L && !chara.containsKey("succession_trained_chara_id_1")) {
+            p1Id = JsonCodec.asLong(light["succession_trained_chara_id_1"], 0L)
+        }
+        if (p2Id <= 0L && !chara.containsKey("succession_trained_chara_id_2")) {
+            p2Id = JsonCodec.asLong(light["succession_trained_chara_id_2"], 0L)
+        }
+
+        val rental = JsonCodec.asMap(chara["rental_succession_trained_chara"])
+            ?: JsonCodec.asMap(state["rental_succession_trained_chara"])
+            ?: JsonCodec.asMap(light["rental_succession_trained_chara"])
+            ?: emptyMap()
+        val rVid = if (rentalViewerId > 0L) rentalViewerId else JsonCodec.asLong(rental["viewer_id"], 0L)
+        val rTid = if (rentalTrainedCharaId > 0L) rentalTrainedCharaId else JsonCodec.asLong(rental["trained_chara_id"], 0L)
+
+        if (p1Id <= 0L && p2Id <= 0L && rTid <= 0L) return null
+
+        val addRows = mutableListOf<Map<String, Any?>>()
+        val ownByTid = LinkedHashMap<Long, Map<String, Any?>>()
+        for (src in listOf(state, acct)) {
+            for (item in JsonCodec.asList(src["add_trained_chara_array"]).orEmpty()) {
+                JsonCodec.asMap(item)?.let { addRows.add(it) }
+            }
+            for (lk in listOf("trained_chara_array", "trained_chara")) {
+                for (item in JsonCodec.asList(src[lk]).orEmpty()) {
+                    val m = JsonCodec.asMap(item) ?: continue
+                    val tid = JsonCodec.asLong(m["trained_chara_id"], 0L)
+                    if (tid > 0L && tid !in ownByTid) ownByTid[tid] = m
+                }
+            }
+        }
+
+        val rentalByKey = HashMap<Pair<Long, Long>, Map<String, Any?>>()
+        val rentalByTid = HashMap<Long, Map<String, Any?>>()
+        for (src in listOfNotNull(preData, state, acct)) {
+            for (secKey in listOf("succession_trained_chara_data", "event_succession_trained_chara_data")) {
+                val sec = JsonCodec.asMap(src[secKey]) ?: continue
+                for (lk in listOf("succession_trained_chara_array", "trained_chara_array", "trained_chara")) {
+                    for (item in JsonCodec.asList(sec[lk]).orEmpty()) {
+                        val row = JsonCodec.asMap(item) ?: continue
+                        val vet = JsonCodec.asMap(row["trained_chara"]) ?: row
+                        val tid = JsonCodec.asLong(vet["trained_chara_id"], 0L)
+                        val vid = JsonCodec.asLong(vet["viewer_id"] ?: row["viewer_id"], 0L)
+                        if (tid <= 0L) continue
+                        if (vid > 0L) rentalByKey.putIfAbsent(vid to tid, vet)
+                        rentalByTid.putIfAbsent(tid, vet)
+                    }
+                }
+            }
+        }
+
+        fun isForeign(row: Map<String, Any?>): Boolean {
+            val oVid = JsonCodec.asLong(row["owner_viewer_id"], 0L)
+            val vId = JsonCodec.asLong(row["viewer_id"], 0L)
+            val isSaved = if (row.containsKey("is_saved")) JsonCodec.asInt(row["is_saved"], 1) else 1
+            return (oVid > 0L && (myVid <= 0L || oVid != myVid)) ||
+                (vId > 0L && myVid > 0L && vId != myVid) ||
+                isSaved == 0
+        }
+
+        fun findInAdd(pid: Long, wantRental: Boolean): Map<String, Any?>? {
+            if (wantRental && rVid > 0L && rTid > 0L) {
+                for (row in addRows) {
+                    if (JsonCodec.asLong(row["owner_viewer_id"], 0L) == rVid &&
+                        JsonCodec.asLong(row["owner_trained_chara_id"], 0L) == rTid
+                    ) return row
+                    if (JsonCodec.asLong(row["viewer_id"], 0L) == rVid &&
+                        JsonCodec.asLong(row["trained_chara_id"], 0L) == rTid
+                    ) return row
+                }
+            }
+            if (pid > 0L) {
+                for (row in addRows) {
+                    if (JsonCodec.asLong(row["trained_chara_id"], 0L) == pid && (wantRental || isForeign(row))) {
+                        return row
+                    }
+                }
+                for (row in addRows) {
+                    if (JsonCodec.asLong(row["trained_chara_id"], 0L) == pid) return row
+                }
+            }
+            return null
+        }
+
+        var rentalSlot = 0
+        if (rTid > 0L) {
+            rentalSlot = when {
+                p1Id <= 0L && p2Id > 0L -> 1
+                p2Id <= 0L && p1Id > 0L -> 2
+                p1Id == rTid && p2Id != rTid -> 1
+                p2Id == rTid && p1Id != rTid -> 2
+                else -> {
+                    var found = 0
+                    for ((sIdx, pid) in listOf(1 to p1Id, 2 to p2Id)) {
+                        if (pid <= 0L) continue
+                        if (addRows.any { JsonCodec.asLong(it["trained_chara_id"], 0L) == pid && isForeign(it) }) {
+                            found = sIdx
+                            break
+                        }
+                    }
+                    if (found == 0 && p1Id <= 0L && p2Id <= 0L) 1 else found
+                }
+            }
+        }
+
+        fun resolveSlot(slotIdx: Int, pid: Long): Map<String, Any?>? {
+            if (slotIdx == rentalSlot) {
+                findInAdd(pid, wantRental = true)?.let { return it }
+                if (rVid > 0L && rTid > 0L) rentalByKey[rVid to rTid]?.let { return it }
+                if (rVid > 0L && pid > 0L) rentalByKey[rVid to pid]?.let { return it }
+                if (rTid > 0L) rentalByTid[rTid]?.let { return it }
+                if (pid > 0L) rentalByTid[pid]?.let { return it }
+                if (pid > 0L) ownByTid[pid]?.let { return it }
+                if (JsonCodec.asInt(rental["card_id"], 0) > 0 || extractLineageFactors(rental).isNotEmpty()) {
+                    return rental
+                }
+                return null
+            }
+            if (pid > 0L) {
+                addRows.firstOrNull { JsonCodec.asLong(it["trained_chara_id"], 0L) == pid && isForeign(it) }?.let { return it }
+                ownByTid[pid]?.let { return it }
+                findInAdd(pid, wantRental = false)?.let { return it }
+                if (rVid > 0L) rentalByKey[rVid to pid]?.let { return it }
+                rentalByTid[pid]?.let { return it }
+            }
+            return null
+        }
+
+        var p1Row = resolveSlot(1, p1Id)
+        var p2Row = resolveSlot(2, p2Id)
+        if (p1Row == null && rTid > 0L && rentalSlot == 0) {
+            p1Row = resolveSlot(1, rTid)
+        } else if (p2Row == null && rTid > 0L && rentalSlot == 0) {
+            p2Row = resolveSlot(2, rTid)
+        }
+
+        val out = mutableListOf<LinkedHashMap<String, Any?>>()
+        val specs = listOf(
+            Triple(10, 11 to 12, p1Row),
+            Triple(20, 21 to 22, p2Row),
+        )
+        for ((basePos, gpPos, parentRow) in specs) {
+            if (parentRow == null) continue
+            packLineageAncestor(parentRow, basePos)?.let { out.add(it) }
+            val (gpL, gpR) = extractLineageGrandparents(parentRow)
+            packLineageAncestor(gpL, gpPos.first)?.let { out.add(it) }
+            packLineageAncestor(gpR, gpPos.second)?.let { out.add(it) }
+        }
+        return out.takeIf { it.isNotEmpty() }
+    }
+
     fun stripCmMate(
         rawMate: Map<String, Any?>,
         roleOverride: String? = null,

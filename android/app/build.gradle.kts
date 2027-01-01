@@ -7,7 +7,7 @@ plugins {
 
 val rawRepoVersion = providers.fileContents(
     rootProject.layout.projectDirectory.file("../VERSION")
-).asText.map { it.trim() }.orElse("8").get().ifBlank { "8" }
+).asText.get().trim()
 
 fun computeVersionCode(ver: String): Int {
     val m = Regex("""^[vV]?(\d{1,4})(?:\.(\d{1,4}))?(?:\.(\d{1,4}))?$""").matchEntire(ver.trim())
@@ -18,6 +18,35 @@ fun computeVersionCode(ver: String): Int {
     require(minor in 0..99 && patch in 0..99) { "minor/patch must be 0..99 in '$ver'" }
     return major * 10000 + minor * 100 + patch
 }
+
+val webAssets = layout.buildDirectory.dir("generated/sweepyAssets")
+val prepareWebAssets = tasks.register<Exec>("prepareWebAssets") {
+    val script = rootDir.resolve("pack_assets.py")
+    inputs.file(script)
+    inputs.files(fileTree(rootDir.resolve("../public")) { exclude("styles.css") })
+    outputs.dir(webAssets)
+    doFirst { delete(webAssets.get().asFile) }
+    commandLine("uv", "run", "--no-project")
+    if (gradle.startParameter.isOffline) args("--offline")
+    args("--with", "Pillow==12.1.1", script.absolutePath, webAssets.get().asFile)
+}
+
+val webStyles = layout.buildDirectory.dir("generated/sweepyStyles")
+val compileStyles = tasks.register<Exec>("compileStyles") {
+    val source = rootDir.resolve("../public/styles.css")
+    val output = webStyles.get().file("styles.css").asFile
+    val cli = "postcss-cli@12.0.0"
+    val layers = "@csstools/postcss-cascade-layers@6.0.2"
+    inputs.file(source)
+    inputs.property("compiler", "$cli $layers")
+    outputs.file(output)
+    commandLine(if (File.separatorChar == '\\') "npm.cmd" else "npm", "exec", "--yes", "--ignore-scripts")
+    if (gradle.startParameter.isOffline) args("--offline")
+    args("--package=$cli", "--package=$layers", "--", "postcss", source.absolutePath,
+        "--use", "@csstools/postcss-cascade-layers", "--no-map", "-o", output.absolutePath)
+}
+
+tasks.named("preBuild") { dependsOn(prepareWebAssets, compileStyles) }
 
 android {
     namespace = "top.mayano.sweepy"
@@ -71,7 +100,7 @@ android {
 
     sourceSets {
         getByName("main") {
-            assets.directories.addAll(listOf("../../public", "../../sweepy/data"))
+            assets.directories.addAll(listOf(webAssets.get().asFile.absolutePath, webStyles.get().asFile.absolutePath, "../../sweepy/data"))
         }
     }
 
@@ -98,6 +127,7 @@ dependencies {
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.core:core-splashscreen:1.0.1")
     implementation("androidx.activity:activity-ktx:1.10.1")
+    implementation("androidx.webkit:webkit:1.12.1")
     implementation("com.squareup.okhttp3:okhttp:5.3.2")
 }
 
@@ -121,5 +151,5 @@ val syncOfficialPortraits = tasks.register("syncOfficialPortraits") {
 }
 
 if (syncPortraits) {
-    tasks.named("preBuild") { dependsOn(syncOfficialPortraits) }
+    prepareWebAssets.configure { dependsOn(syncOfficialPortraits) }
 }

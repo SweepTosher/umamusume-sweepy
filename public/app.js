@@ -12790,7 +12790,6 @@ function paintLoopControls(loopCfg, forceValues) {
     const loopRow = $("loop-modifier-row");
     if (loopRow) {
         loopRow.dataset.loopOn = enabled ? "1" : "0";
-        loopRow.closest(".run-modifiers").classList.toggle("loop-off", !enabled);
     }
     const btn = $("loop-mode-btn");
     if (btn) {

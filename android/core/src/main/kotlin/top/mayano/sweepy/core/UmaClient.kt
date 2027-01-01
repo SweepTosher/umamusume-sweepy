@@ -919,6 +919,8 @@ class UmaClient(
         successionRankPoint: Int = 0,
         rentalViewerId: Long = 0L,
         rentalTrainedCharaId: Long = 0L,
+        rentalIsCircleMember: Boolean = false,
+        rentalIsEventRental: Boolean = false,
         difficultyId: Int = 0,
         difficulty: Int = 0,
         isBoost: Int = 0,
@@ -943,8 +945,8 @@ class UmaClient(
             "rental_succession_trained_chara" to linkedMapOf(
                 "viewer_id" to rentalViewerId,
                 "trained_chara_id" to rentalTrainedCharaId,
-                "is_circle_member" to false,
-                "is_event_rental" to false,
+                "is_circle_member" to rentalIsCircleMember,
+                "is_event_rental" to rentalIsEventRental,
             ),
             "scenario_id" to scenarioId,
             "selected_difficulty_info" to linkedMapOf(

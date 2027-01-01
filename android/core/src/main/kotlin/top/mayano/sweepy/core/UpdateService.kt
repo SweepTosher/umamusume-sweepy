@@ -59,13 +59,13 @@ data class ReleaseVersion(
 }
 
 data class AppBuildInfo(
-    val versionName: String = "7.2",
-    val versionCode: Long = 70200L,
+    val versionName: String = "8",
+    val versionCode: Long = 80000L,
     val isDebuggable: Boolean = false,
     val platform: String = "android",
 ) {
     val normalizedVersion: String
-        get() = ReleaseVersion.stripPrefix(versionName).ifEmpty { "7.2" }
+        get() = ReleaseVersion.stripPrefix(versionName).ifEmpty { "8" }
 
     val displayLabel: String
         get() = "v$normalizedVersion"

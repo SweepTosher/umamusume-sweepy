@@ -7,7 +7,7 @@ plugins {
 
 val rawRepoVersion = providers.fileContents(
     rootProject.layout.projectDirectory.file("../VERSION")
-).asText.map { it.trim() }.orElse("7.2").get().ifBlank { "7.2" }
+).asText.map { it.trim() }.orElse("8").get().ifBlank { "8" }
 
 fun computeVersionCode(ver: String): Int {
     val m = Regex("""^[vV]?(\d{1,4})(?:\.(\d{1,4}))?(?:\.(\d{1,4}))?$""").matchEntire(ver.trim())

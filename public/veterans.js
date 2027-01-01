@@ -54,6 +54,8 @@ const veteranDesk = (() => {
     let uqlCooldownUntil = 0;
     let uqlCooldownTimer = null;
     let copyUqlTimer = null;
+    let exportBusy = false;
+    let exportNoticeTimer = null;
     let savedQueries = loadSavedQueries();
     const PAGE_SIZE = 48;
     let rosterCardCounts = new Map();
@@ -2269,7 +2271,56 @@ const veteranDesk = (() => {
         }
         lastSummaryStamp = summaryStamp();
         if (get("notice") && get("notice").textContent === "Loading veterans...") get("notice").textContent = "";
+        syncExportButton();
         render();
+    }
+    function clearExportNoticeTimer() {
+        if (exportNoticeTimer !== null) {
+            clearTimeout(exportNoticeTimer);
+            exportNoticeTimer = null;
+        }
+    }
+    function syncExportButton(label = "UmaDump") {
+        const btn = get("export");
+        if (!btn) return;
+        btn.disabled = exportBusy || !roster || !roster.length;
+        btn.textContent = exportBusy ? "Exporting..." : label;
+    }
+    async function exportUmaDump() {
+        if (exportBusy || !roster || !roster.length) return;
+        clearExportNoticeTimer();
+        exportBusy = true;
+        syncExportButton();
+        try {
+            const res = await api("/api/export/veterans");
+            const payload = res && Array.isArray(res.json) ? res.json : [];
+            const filename = String((res && res.filename) || "trained_chara_data_umadump.json");
+            const text = JSON.stringify(payload, null, 2);
+            if (window.SweepyAndroid && typeof window.SweepyAndroid.saveJson === "function") {
+                window.SweepyAndroid.saveJson(filename, text);
+            } else {
+                const blob = new Blob([text], {type: "application/json;charset=utf-8"});
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement("a");
+                link.href = url;
+                link.download = filename;
+                document.body.appendChild(link);
+                link.click();
+                link.remove();
+                setTimeout(() => { URL.revokeObjectURL(url); }, 1000);
+            }
+            exportBusy = false;
+            syncExportButton("Exported");
+            exportNoticeTimer = setTimeout(() => {
+                exportNoticeTimer = null;
+                syncExportButton("UmaDump");
+            }, 1600);
+        } catch (e) {
+            exportBusy = false;
+            syncExportButton("UmaDump");
+            const msg = e && e.message ? cleanText(e.message) : "Export failed.";
+            if (get("notice")) get("notice").textContent = "Could not export UmaDump. " + msg;
+        }
     }
     function eligibleForTransfer(v) {
         return !v.protected && v.mark !== "keep" && v !== manualPin && v !== fixed;
@@ -4439,6 +4490,12 @@ const veteranDesk = (() => {
                 }
             };
         }
+        const exportBtn = get("export");
+        if (exportBtn) {
+            exportBtn.onclick = () => {
+                exportUmaDump();
+            };
+        }
         bindEditor();
         for (const id of ["sort", "scope", "min", "status", "target", "spark"]) {
             const el = get(id);
@@ -4507,6 +4564,8 @@ const veteranDesk = (() => {
         clearListMore();
         disconnectCleanupObserver();
         clearCopyUqlTimer();
+        clearExportNoticeTimer();
+        exportBusy = false;
         clearRawDebounce();
         clearTransferArm();
         clearTransferConfirm();
@@ -4568,6 +4627,7 @@ const veteranDesk = (() => {
         loading = false;
         if (get("sheet")) get("sheet").replaceChildren();
         if (get("list")) get("list").replaceChildren();
+        syncExportButton();
         reset(true);
     }
     async function load(fresh = false) {

@@ -787,7 +787,7 @@ class CareerRunner(
         val pendingEvents = !JsonCodec.asList(state["unchecked_event_array"]).isNullOrEmpty()
         val atFinishScreen = turn >= UmaDumpExport.FINAL_CAREER_TURN && playingState == 5 && !pendingEvents
         if (!finished && !atFinishScreen && turn <= UmaDumpExport.FINAL_CAREER_TURN) return
-        val bundle = terminalSkillBundle(chara)
+        val bundle = terminalSkillBundle(chara, rejectedSkills = rejectedSkills)
         if (bundle.isEmpty()) {
             _terminalSkillsBought = true
             return
@@ -2185,6 +2185,9 @@ class CareerRunner(
     private fun StateRecoveryException.isActionRejection() =
         !ambiguous && recovery != "abort" && code in setOf(102, 205, 2501)
 
+    private fun StateRecoveryException.isSkillRejection() =
+        !ambiguous && recovery != "abort" && code in setOf(102, 200, 205, 2501, 2502)
+
     private fun executeRpcStep(params: Map<String, Any?>, state: LinkedHashMap<String, Any?>) {
         val endpoint = (params["endpoint"] ?: "").toString().trim()
         val payload = LinkedHashMap<String, Any?>(JsonCodec.asMap(params["payload"]) ?: emptyMap())
@@ -2347,6 +2350,7 @@ class CareerRunner(
             lock.withLock { apiCalls += 1 }
             val res = c.finishCareer(currentTurn = reqTurn, factorLotteryId = lotteryId)
             mergeCareerState(state, unwrapEnvelope(res))
+            captureLoopBlueprint(state)
             updateTelemetry(state)
             recordHistory(
                 turn,
@@ -2380,7 +2384,7 @@ class CareerRunner(
                 lock.withLock { apiCalls += 1 }
                 c.gainSkills(skillItems, reqTurn)
             } catch (exc: StateRecoveryException) {
-                if (!exc.isActionRejection()) throw exc
+                if (!exc.isSkillRejection()) throw exc
                 if (skillItems.size > 1) {
                     var boughtAny = false
                     for ((skIdx, item) in skillItems.withIndex()) {
@@ -2398,7 +2402,8 @@ class CareerRunner(
                             mergeCareerState(state, unwrapEnvelope(resI))
                             boughtAny = true
                         } catch (excI: StateRecoveryException) {
-                            if (!excI.isActionRejection()) throw excI
+                            if (!excI.isSkillRejection()) throw excI
+                            rejectedTurn = turn
                             val sid = JsonCodec.asInt(item["skill_id"], 0)
                             if (sid > 0 && sid !in rejectedSkills) {
                                 rejectedSkills.add(sid)
@@ -2785,18 +2790,118 @@ class CareerRunner(
         val prevSups = (prev["support_card_ids"] as? List<Int>) ?: emptyList()
         val supportCardIds = if (supPairs.size == 5) supPairs.map { it.second } else prevSups.toList()
 
-        val p1 = JsonCodec.asLong(chara["succession_trained_chara_id_1"], 0L)
-            .takeIf { it > 0L } ?: JsonCodec.asLong(prev["parent_id_1"], 0L)
-        val p2 = JsonCodec.asLong(chara["succession_trained_chara_id_2"], 0L)
-            .takeIf { it > 0L } ?: JsonCodec.asLong(prev["parent_id_2"], 0L)
+        val p1 = if (chara.containsKey("succession_trained_chara_id_1")) {
+            JsonCodec.asLong(chara["succession_trained_chara_id_1"], 0L)
+        } else {
+            JsonCodec.asLong(prev["parent_id_1"], 0L)
+        }
+        val p2 = if (chara.containsKey("succession_trained_chara_id_2")) {
+            JsonCodec.asLong(chara["succession_trained_chara_id_2"], 0L)
+        } else {
+            JsonCodec.asLong(prev["parent_id_2"], 0L)
+        }
+        val acct = if (accountData != null) unwrapEnvelope(accountData) else (lock.withLock { _latestAccountData } ?: emptyMap())
+        val myVid = JsonCodec.asLong(JsonCodec.asMap(acct["user_info"])?.get("viewer_id"), 0L)
+        val lightAcct = JsonCodec.asMap(acct["single_mode_chara_light"])
         val rental = JsonCodec.asMap(chara["rental_succession_trained_chara"])
             ?: JsonCodec.asMap(state["rental_succession_trained_chara"])
-        val rentalVid = JsonCodec.asLong(rental?.get("viewer_id"), 0L)
+            ?: JsonCodec.asMap(lightAcct?.get("rental_succession_trained_chara"))
+        var rentalVid = JsonCodec.asLong(rental?.get("viewer_id"), 0L)
             .takeIf { it > 0L } ?: JsonCodec.asLong(prev["rental_viewer_id"], 0L)
-        val rentalTid = JsonCodec.asLong(rental?.get("trained_chara_id"), 0L)
+        var rentalTid = JsonCodec.asLong(rental?.get("trained_chara_id"), 0L)
             .takeIf { it > 0L } ?: JsonCodec.asLong(prev["rental_trained_chara_id"], 0L)
+        var rentalSlot = JsonCodec.asInt(prev["rental_slot"], 0)
+        var rentalCardId = JsonCodec.asInt(rental?.get("card_id"), 0)
+            .takeIf { it > 0 } ?: JsonCodec.asInt(prev["rental_card_id"], 0)
+        @Suppress("UNCHECKED_CAST")
+        var rentalSaddles: List<Int> = (prev["rental_saddles"] as? List<Int>) ?: emptyList()
+        @Suppress("UNCHECKED_CAST")
+        var rentalFactors: List<Int> = (prev["rental_factors"] as? List<Int>) ?: emptyList()
+        val rentalIsCircle = JsonCodec.asBool(rental?.get("is_circle_member"), JsonCodec.asBool(prev["rental_is_circle_member"], false))
+        val rentalIsEvent = JsonCodec.asBool(rental?.get("is_event_rental"), JsonCodec.asBool(prev["rental_is_event_rental"], false))
 
-        val acct = if (accountData != null) unwrapEnvelope(accountData) else (lock.withLock { _latestAccountData } ?: emptyMap())
+        fun extractFactorSig(rowObj: Map<String, Any?>): List<Int> {
+            val outF = mutableListOf<Int>()
+            for (item in JsonCodec.asList(rowObj["factor_info_array"]).orEmpty()) {
+                val fid = JsonCodec.asInt(JsonCodec.asMap(item)?.get("factor_id"), 0)
+                if (fid > 0) outF.add(fid)
+            }
+            if (outF.isEmpty()) {
+                for (item in JsonCodec.asList(rowObj["factor_id_array"]).orEmpty()) {
+                    val fid = JsonCodec.asInt(item, 0)
+                    if (fid > 0) outF.add(fid)
+                }
+            }
+            outF.sort()
+            return outF
+        }
+
+        val poolRows = mutableListOf<Map<String, Any?>>()
+        for (srcObj in listOf(state, acct)) {
+            for (listKey in listOf("add_trained_chara_array", "trained_chara_array", "trained_chara")) {
+                for (item in JsonCodec.asList(srcObj[listKey]).orEmpty()) {
+                    JsonCodec.asMap(item)?.let { poolRows.add(it) }
+                }
+            }
+        }
+        for ((slotIdx, pid) in listOf(1 to p1, 2 to p2)) {
+            if (pid <= 0L) continue
+            for (rowItem in poolRows) {
+                if (JsonCodec.asLong(rowItem["trained_chara_id"], 0L) != pid) continue
+                val oVid = JsonCodec.asLong(rowItem["owner_viewer_id"], 0L)
+                val oTid = JsonCodec.asLong(rowItem["owner_trained_chara_id"], 0L)
+                val rVid = JsonCodec.asLong(rowItem["viewer_id"], 0L)
+                val isSaved = JsonCodec.asInt(rowItem["is_saved"], 1)
+                val isForeignOwner = oVid > 0L && (myVid <= 0L || oVid != myVid)
+                val isForeignViewer = rVid > 0L && myVid > 0L && rVid != myVid
+                if (isForeignOwner || isForeignViewer || isSaved == 0) {
+                    rentalSlot = slotIdx
+                    if (isForeignOwner) {
+                        rentalVid = oVid
+                        if (oTid > 0L) rentalTid = oTid
+                    } else if (isForeignViewer) {
+                        rentalVid = rVid
+                        if (rentalTid <= 0L) rentalTid = if (oTid > 0L) oTid else pid
+                    } else if (oTid > 0L && rentalTid <= 0L) {
+                        rentalTid = oTid
+                    }
+                    val cidR = JsonCodec.asInt(rowItem["card_id"], 0)
+                    if (cidR > 0) rentalCardId = cidR
+                    val sadList = JsonCodec.asList(rowItem["win_saddle_id_array"])
+                    if (sadList != null) {
+                        rentalSaddles = sadList.mapNotNull { JsonCodec.asLongOrNull(it)?.toInt()?.takeIf { v -> v > 0 } }.distinct().sorted()
+                    }
+                    val fsig = extractFactorSig(rowItem)
+                    if (fsig.isNotEmpty()) rentalFactors = fsig
+                    break
+                }
+            }
+        }
+
+        val finCommon = JsonCodec.asMap(state["single_mode_finish_common"])
+        val finTc = JsonCodec.asMap(finCommon?.get("trained_chara"))
+        if (finTc != null) {
+            for (item in JsonCodec.asList(finTc["succession_chara_array"]).orEmpty()) {
+                val scRow = JsonCodec.asMap(item) ?: continue
+                val posId = JsonCodec.asInt(scRow["position_id"], 0)
+                if (posId != 10 && posId != 20) continue
+                val oVid = JsonCodec.asLong(scRow["owner_viewer_id"], 0L)
+                if (oVid > 0L && (myVid <= 0L || oVid != myVid)) {
+                    rentalSlot = if (posId == 10) 1 else 2
+                    rentalVid = oVid
+                    val cidR = JsonCodec.asInt(scRow["card_id"], 0)
+                    if (cidR > 0) rentalCardId = cidR
+                    val sadList = JsonCodec.asList(scRow["win_saddle_id_array"])
+                    if (sadList != null) {
+                        rentalSaddles = sadList.mapNotNull { JsonCodec.asLongOrNull(it)?.toInt()?.takeIf { v -> v > 0 } }.distinct().sorted()
+                    }
+                    val fsig = extractFactorSig(scRow)
+                    if (fsig.isNotEmpty()) rentalFactors = fsig
+                    break
+                }
+            }
+        }
+
         var deckId = JsonCodec.asInt(prev["deck_id"], 1).coerceAtLeast(1)
         if (supportCardIds.isNotEmpty() && acct.isNotEmpty()) {
             val wantSet = supportCardIds.toSet()
@@ -2833,6 +2938,12 @@ class CareerRunner(
             "parent_id_2" to p2,
             "rental_viewer_id" to rentalVid,
             "rental_trained_chara_id" to rentalTid,
+            "rental_slot" to rentalSlot,
+            "rental_card_id" to rentalCardId,
+            "rental_saddles" to rentalSaddles,
+            "rental_factors" to rentalFactors,
+            "rental_is_circle_member" to rentalIsCircle,
+            "rental_is_event_rental" to rentalIsEvent,
             "deck_id" to deckId,
             "running_style" to runningStyle,
         )
@@ -3326,15 +3437,16 @@ class CareerRunner(
         if (preData != null) {
             for (sectionKey in listOf("succession_trained_chara_data", "event_succession_trained_chara_data")) {
                 val section = JsonCodec.asMap(preData[sectionKey]) ?: continue
-                for (listKey in listOf("trained_chara_array", "trained_chara")) {
+                for (listKey in listOf("succession_trained_chara_array", "trained_chara_array", "trained_chara")) {
                     val rows = JsonCodec.asList(section[listKey]) ?: continue
                     for (item in rows) {
                         val row = JsonCodec.asMap(item) ?: continue
-                        val tid = JsonCodec.asLong(row["trained_chara_id"], 0L)
-                        val vid = JsonCodec.asLong(row["viewer_id"], 0L)
+                        val vet = JsonCodec.asMap(row["trained_chara"]) ?: row
+                        val tid = JsonCodec.asLong(vet["trained_chara_id"], 0L)
+                        val vid = JsonCodec.asLong(vet["viewer_id"] ?: row["viewer_id"], 0L)
                         if (tid <= 0L) continue
-                        if (vid > 0L) rentalByKey[vid to tid] = row
-                        rentalByTid.putIfAbsent(tid, row)
+                        if (vid > 0L) rentalByKey[vid to tid] = vet
+                        rentalByTid.putIfAbsent(tid, vet)
                     }
                 }
             }
@@ -3349,12 +3461,86 @@ class CareerRunner(
         }
         var p1Row = resolve(p1)
         var p2Row = resolve(p2)
-        if (p1Row == null && rentalTid > 0L && p1 == 0L) {
-            p1Row = resolve(rentalTid)
-        } else if (p2Row == null && rentalTid > 0L && p2 == 0L) {
-            p2Row = resolve(rentalTid)
+        if (p1Row == null && rentalTid > 0L) {
+            p1Row = (if (rentalVid > 0L) rentalByKey[rentalVid to rentalTid] else null) ?: resolve(rentalTid)
+        } else if (p2Row == null && rentalTid > 0L) {
+            p2Row = (if (rentalVid > 0L) rentalByKey[rentalVid to rentalTid] else null) ?: resolve(rentalTid)
         }
         return catalog?.calcSuccessionRankPoint(cardId, p1Row, p2Row) ?: 0
+    }
+
+    private data class RentalCandidate(
+        val viewerId: Long,
+        val trainedCharaId: Long,
+        val vet: Map<String, Any?>,
+        val isEvent: Boolean,
+        val summary: Map<String, Any?>?,
+    )
+
+    private fun extractRentalCandidates(preData: Map<String, Any?>?): List<RentalCandidate> {
+        val out = mutableListOf<RentalCandidate>()
+        if (preData == null) return out
+        for ((sectionKey, isEvent) in listOf(
+            "succession_trained_chara_data" to false,
+            "event_succession_trained_chara_data" to true,
+        )) {
+            val section = JsonCodec.asMap(preData[sectionKey]) ?: continue
+            val summaries = HashMap<Long, Map<String, Any?>>()
+            for (item in JsonCodec.asList(section["summary_user_info_array"]).orEmpty()) {
+                val sRow = JsonCodec.asMap(item) ?: continue
+                val svid = JsonCodec.asLong(sRow["viewer_id"], 0L)
+                if (svid > 0L) summaries[svid] = sRow
+            }
+            for (listKey in listOf("succession_trained_chara_array", "trained_chara_array", "trained_chara")) {
+                val rows = JsonCodec.asList(section[listKey]) ?: continue
+                for (item in rows) {
+                    val row = JsonCodec.asMap(item) ?: continue
+                    val vet = JsonCodec.asMap(row["trained_chara"]) ?: row
+                    val tid = JsonCodec.asLong(vet["trained_chara_id"], 0L)
+                    val vid = JsonCodec.asLong(vet["viewer_id"] ?: row["viewer_id"], 0L)
+                    if (tid > 0L && vid > 0L) {
+                        out.add(RentalCandidate(vid, tid, vet, isEvent, summaries[vid]))
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun isCircleMemberViewer(viewerId: Long, acct: Map<String, Any?>, summary: Map<String, Any?>?): Boolean {
+        if (viewerId <= 0L) return false
+        val circleData = JsonCodec.asMap(acct["circle_data"])
+        var myCircleId = 0L
+        if (circleData != null) {
+            myCircleId = JsonCodec.asLong(JsonCodec.asMap(circleData["circle_info"])?.get("circle_id"), 0L)
+            for (item in JsonCodec.asList(circleData["circle_user_array"]).orEmpty()) {
+                val cu = JsonCodec.asMap(item) ?: continue
+                if (JsonCodec.asLong(cu["viewer_id"], 0L) == viewerId) return true
+            }
+        }
+        if (myCircleId > 0L && summary != null) {
+            val sc = JsonCodec.asMap(summary["circle_info"])
+            if (JsonCodec.asLong(sc?.get("circle_id"), 0L) == myCircleId) return true
+        }
+        return false
+    }
+
+    private fun maxDailyRentals(acct: Map<String, Any?>, preData: Map<String, Any?>): Int {
+        var best = 0
+        for (src in listOf(preData, acct)) {
+            val cdef = JsonCodec.asMap(src["common_define"])
+            if (cdef != null) {
+                for (k in listOf("new_single_mode_trained_chara_rental_max_num", "single_mode_trained_chara_rental_max_num")) {
+                    val v = JsonCodec.asInt(cdef[k], 0)
+                    if (v > best) best = v
+                }
+            }
+            for (k in listOf("single_mode_trained_chara_rental_max_num", "single_mode_rental_succession_max_num")) {
+                val v = JsonCodec.asInt(src[k], 0)
+                if (v > best) best = v
+            }
+        }
+        return if (best > 0) best else 5
     }
 
     private fun startNextLoopCareer(previousCharaId: Long = 0L): Pair<LinkedHashMap<String, Any?>?, String?> {
@@ -3374,7 +3560,10 @@ class CareerRunner(
         }
         val p1 = JsonCodec.asLong(blueprint["parent_id_1"], 0L)
         val p2 = JsonCodec.asLong(blueprint["parent_id_2"], 0L)
-        if (p1 <= 0L || p2 <= 0L) {
+        val hasRentalHint = JsonCodec.asLong(blueprint["rental_viewer_id"], 0L) > 0L ||
+            JsonCodec.asLong(blueprint["rental_trained_chara_id"], 0L) > 0L ||
+            JsonCodec.asInt(blueprint["rental_slot"], 0) in 1..2
+        if ((p1 <= 0L && p2 <= 0L) || ((p1 <= 0L || p2 <= 0L) && !hasRentalHint)) {
             return null to "Loop stopped: missing succession parents"
         }
         val c = client ?: return null to "Loop stopped: client not initialized"
@@ -3524,33 +3713,152 @@ class CareerRunner(
 
             var rentalVid = JsonCodec.asLong(blueprint["rental_viewer_id"], 0L)
             var rentalTid = JsonCodec.asLong(blueprint["rental_trained_chara_id"], 0L)
+            val rentalSlot = JsonCodec.asInt(blueprint["rental_slot"], 0)
+            val rentalCardId = JsonCodec.asInt(blueprint["rental_card_id"], 0)
+            @Suppress("UNCHECKED_CAST")
+            val rentalSaddles = (blueprint["rental_saddles"] as? List<Int>) ?: emptyList()
+            @Suppress("UNCHECKED_CAST")
+            val rentalFactors = (blueprint["rental_factors"] as? List<Int>) ?: emptyList()
+            var rentalIsCircle = JsonCodec.asBool(blueprint["rental_is_circle_member"], false)
+            var rentalIsEvent = JsonCodec.asBool(blueprint["rental_is_event_rental"], false)
             var startP1 = p1
             var startP2 = p2
+            var usedRentals = 0
+            val maxRentals = maxDailyRentals(acct, preData)
+            val myVid = JsonCodec.asLong(JsonCodec.asMap(acct["user_info"])?.get("viewer_id"), 0L)
             val rawVets = JsonCodec.asList(acct["trained_chara_array"] ?: acct["trained_chara"])
+            var needRental = p1 <= 0L || p2 <= 0L
+            val ownIds = HashSet<Long>()
             if (!rawVets.isNullOrEmpty()) {
-                val ownIds = rawVets.mapNotNull { JsonCodec.asMap(it)?.let { m -> JsonCodec.asLong(m["trained_chara_id"], 0L) } }
-                    .filter { it > 0L }.toHashSet()
+                for (item in rawVets) {
+                    val m = JsonCodec.asMap(item) ?: continue
+                    val tidR = JsonCodec.asLong(m["trained_chara_id"], 0L)
+                    if (tidR <= 0L) continue
+                    if (JsonCodec.asInt(m["is_saved"], 1) == 0) continue
+                    val oVid = JsonCodec.asLong(m["owner_viewer_id"], 0L)
+                    if (oVid > 0L && (myVid <= 0L || oVid != myVid)) continue
+                    val rVid = JsonCodec.asLong(m["viewer_id"], 0L)
+                    if (rVid > 0L && myVid > 0L && rVid != myVid) continue
+                    ownIds.add(tidR)
+                }
                 if (p1 in ownIds && p2 in ownIds) {
                     rentalVid = 0L
                     rentalTid = 0L
+                    rentalIsCircle = false
+                    rentalIsEvent = false
+                    needRental = false
                 } else {
-                    val usedRentals = JsonCodec.asInt(
-                        preData["single_mode_rental_succession_num"] ?: acct["single_mode_rental_succession_num"],
-                        0,
-                    )
-                    if (usedRentals >= 5) {
-                        return null to "Loop paused: daily friend parent borrows exhausted (5/5)"
-                    }
-                    if (rentalVid <= 0L || rentalTid <= 0L) {
-                        return null to "Loop paused: borrowed friend parent cannot be auto-rented"
-                    }
-                    if (p1 !in ownIds && p2 in ownIds) {
-                        startP1 = 0L
-                        startP2 = p2
-                    } else if (p2 !in ownIds && p1 in ownIds) {
+                    needRental = true
+                }
+            }
+            if (needRental) {
+                usedRentals = if (preData["single_mode_rental_succession_num"] != null) {
+                    JsonCodec.asInt(preData["single_mode_rental_succession_num"], 0)
+                } else {
+                    JsonCodec.asInt(acct["single_mode_rental_succession_num"], 0)
+                }
+                if (usedRentals >= maxRentals) {
+                    return null to "Loop paused: daily friend parent borrows exhausted ($usedRentals/$maxRentals)"
+                }
+                var borrowedPid = 0L
+                if (ownIds.isNotEmpty()) {
+                    if (p1 in ownIds && p2 !in ownIds) {
                         startP1 = p1
                         startP2 = 0L
+                        borrowedPid = p2
+                    } else if (p2 in ownIds && p1 !in ownIds) {
+                        startP1 = 0L
+                        startP2 = p2
+                        borrowedPid = p1
+                    } else {
+                        return null to "Loop paused: own succession parent is no longer in your roster"
                     }
+                } else if (p1 <= 0L && p2 > 0L) {
+                    startP1 = 0L
+                    startP2 = p2
+                } else if (p2 <= 0L && p1 > 0L) {
+                    startP1 = p1
+                    startP2 = 0L
+                } else if (rentalSlot == 1) {
+                    startP1 = 0L
+                    startP2 = p2
+                    borrowedPid = p1
+                } else if (rentalSlot == 2) {
+                    startP1 = p1
+                    startP2 = 0L
+                    borrowedPid = p2
+                }
+
+                val hasRentalCatalog = JsonCodec.asMap(preData["succession_trained_chara_data"]) != null ||
+                    JsonCodec.asMap(preData["event_succession_trained_chara_data"]) != null
+                val candidates = extractRentalCandidates(preData)
+                var matchedCand: RentalCandidate? = null
+                if (candidates.isNotEmpty() || hasRentalCatalog) {
+                    if (rentalVid > 0L && rentalTid > 0L) {
+                        matchedCand = candidates.firstOrNull { it.viewerId == rentalVid && it.trainedCharaId == rentalTid }
+                    } else if (rentalVid > 0L) {
+                        var byVid = candidates.filter { it.viewerId == rentalVid }
+                        if (rentalCardId > 0) {
+                            byVid = byVid.filter { JsonCodec.asInt(it.vet["card_id"], 0) == rentalCardId }
+                        }
+                        if (rentalFactors.isNotEmpty() && byVid.isNotEmpty()) {
+                            fun candFactors(vetObj: Map<String, Any?>): List<Int> {
+                                val fromInfo = JsonCodec.asList(vetObj["factor_info_array"]).orEmpty()
+                                    .mapNotNull { JsonCodec.asMap(it)?.get("factor_id")?.let { v -> JsonCodec.asInt(v, 0) }?.takeIf { v -> v > 0 } }
+                                if (fromInfo.isNotEmpty()) return fromInfo.sorted()
+                                return JsonCodec.asList(vetObj["factor_id_array"]).orEmpty()
+                                    .mapNotNull { JsonCodec.asLongOrNull(it)?.toInt()?.takeIf { v -> v > 0 } }
+                                    .sorted()
+                            }
+                            val byFac = byVid.filter { candFactors(it.vet) == rentalFactors }
+                            byVid = if (byFac.isNotEmpty()) {
+                                byFac
+                            } else if (byVid.any { candFactors(it.vet).isNotEmpty() }) {
+                                emptyList()
+                            } else {
+                                byVid
+                            }
+                        }
+                        matchedCand = when {
+                            byVid.size == 1 -> byVid[0]
+                            byVid.size > 1 -> byVid.maxByOrNull { cand ->
+                                var sc = 0
+                                if (rentalSaddles.isNotEmpty()) {
+                                    val sList = JsonCodec.asList(cand.vet["win_saddle_id_array"])
+                                        ?.mapNotNull { JsonCodec.asLongOrNull(it)?.toInt()?.takeIf { v -> v > 0 } }
+                                        ?.distinct()?.sorted()
+                                    if (sList == rentalSaddles) sc += 10
+                                }
+                                sc
+                            }
+                            else -> null
+                        }
+                    } else if (rentalTid > 0L || borrowedPid > 0L) {
+                        val targetTid = if (rentalTid > 0L) rentalTid else borrowedPid
+                        var byTid = candidates.filter { it.trainedCharaId == targetTid }
+                        if (rentalCardId > 0) {
+                            byTid = byTid.filter { JsonCodec.asInt(it.vet["card_id"], 0) == rentalCardId }
+                        }
+                        if (byTid.size == 1) {
+                            matchedCand = byTid[0]
+                        }
+                    }
+                    if (matchedCand == null) {
+                        return null to "Loop paused: borrowed friend parent is no longer available"
+                    }
+                    rentalVid = matchedCand.viewerId
+                    rentalTid = matchedCand.trainedCharaId
+                    rentalIsEvent = matchedCand.isEvent
+                    rentalIsCircle = isCircleMemberViewer(rentalVid, acct, matchedCand.summary) || rentalIsCircle
+                    loopBlueprint?.let { bp ->
+                        bp["rental_viewer_id"] = rentalVid
+                        bp["rental_trained_chara_id"] = rentalTid
+                        bp["rental_is_circle_member"] = rentalIsCircle
+                        bp["rental_is_event_rental"] = rentalIsEvent
+                    }
+                }
+                if (rentalVid <= 0L || rentalTid <= 0L) {
+                    return null to "Loop paused: borrowed friend parent cannot be auto-rented"
                 }
             }
 
@@ -3562,8 +3870,8 @@ class CareerRunner(
             val succRp = computeSuccessionRankPoint(
                 cardId = cardId,
                 acct = acct,
-                p1 = p1,
-                p2 = p2,
+                p1 = startP1,
+                p2 = startP2,
                 preData = preData,
                 rentalVid = rentalVid,
                 rentalTid = rentalTid,
@@ -3587,23 +3895,32 @@ class CareerRunner(
             tpInfoMap = liveTpInfo(tpInfoMap, c.serverTimeNow())
             currentTp = JsonCodec.asInt(tpInfoMap["current_tp"], 0)
             lock.withLock { apiCalls += 1 }
-            val startRes = c.startCareer(
-                cardId = cardId,
-                supportCardIds = supportCardIds,
-                friendViewerId = friendVid,
-                friendCardId = friendScid,
-                parentId1 = startP1,
-                parentId2 = startP2,
-                scenarioId = JsonCodec.asInt(blueprint["scenario_id"], scenarioId).let { if (it > 0) it else 5 },
-                deckId = JsonCodec.asInt(blueprint["deck_id"], 1).coerceAtLeast(1),
-                useTp = useTp,
-                tpInfoOverride = tpInfoMap,
-                currentMoney = currentMoney,
-                successionRankPoint = succRp,
-                rentalViewerId = rentalVid,
-                rentalTrainedCharaId = rentalTid,
-                runningStyle = runningStyle,
-            )
+            val startRes = try {
+                c.startCareer(
+                    cardId = cardId,
+                    supportCardIds = supportCardIds,
+                    friendViewerId = friendVid,
+                    friendCardId = friendScid,
+                    parentId1 = startP1,
+                    parentId2 = startP2,
+                    scenarioId = JsonCodec.asInt(blueprint["scenario_id"], scenarioId).let { if (it > 0) it else 5 },
+                    deckId = JsonCodec.asInt(blueprint["deck_id"], 1).coerceAtLeast(1),
+                    useTp = useTp,
+                    tpInfoOverride = tpInfoMap,
+                    currentMoney = currentMoney,
+                    successionRankPoint = succRp,
+                    rentalViewerId = rentalVid,
+                    rentalTrainedCharaId = rentalTid,
+                    rentalIsCircleMember = rentalIsCircle,
+                    rentalIsEventRental = rentalIsEvent,
+                    runningStyle = runningStyle,
+                )
+            } catch (startExc: StateRecoveryException) {
+                if (rentalVid > 0L && startExc.isSkillRejection()) {
+                    return null to "Loop paused: borrowed friend parent could not be rented (rc=${startExc.code ?: "?"})"
+                }
+                throw startExc
+            }
 
             val freshState = normalizeCareerState(unwrapEnvelope(startRes))
             resetPerCareerState()
@@ -3614,14 +3931,25 @@ class CareerRunner(
                 val newChara = JsonCodec.asMap(freshState["chara_info"])
                 if (acct.isNotEmpty()) {
                     val updatedAcct = LinkedHashMap(acct)
+                    if (rentalVid > 0L && freshState["single_mode_rental_succession_num"] == null) {
+                        updatedAcct["single_mode_rental_succession_num"] = usedRentals + 1
+                    }
                     val newSmCid = JsonCodec.asLong(newChara?.get("single_mode_chara_id"), 0L)
                     if (newChara != null && newSmCid > 0L) {
-                        updatedAcct["single_mode_chara_light"] = linkedMapOf(
+                        val light = linkedMapOf<String, Any?>(
                             "single_mode_chara_id" to newSmCid,
                             "card_id" to JsonCodec.asInt(newChara["card_id"], cardId),
                             "scenario_id" to JsonCodec.asInt(newChara["scenario_id"], scenarioId),
                             "turn" to JsonCodec.asInt(newChara["turn"], 1),
+                            "succession_trained_chara_id_1" to (newChara["succession_trained_chara_id_1"] ?: startP1),
+                            "succession_trained_chara_id_2" to (newChara["succession_trained_chara_id_2"] ?: startP2),
                         )
+                        if (rentalTid > 0L) {
+                            light["rental_succession_trained_chara"] = selectedRental(preData, rentalVid, rentalTid)
+                                ?: mapOf("viewer_id" to rentalVid, "trained_chara_id" to rentalTid)
+                        }
+                        updatedAcct["single_mode_chara_light"] = light
+                        updatedAcct["add_trained_chara_array"] = JsonCodec.asList(freshState["add_trained_chara_array"]).orEmpty()
                     }
                     val freshTp = JsonCodec.asMap(freshState["tp_info"])
                     if (freshTp != null) {
@@ -4039,6 +4367,7 @@ class CareerRunner(
             "single_mode_factor_select_common",
             "single_mode_factor_lottery_common",
             "resume_factor_select",
+            "add_trained_chara_array",
         )
         private val MERGE_DICT_KEYS = listOf(
             "chara_info",
@@ -4207,6 +4536,9 @@ class CareerRunner(
             }
             if ("race_history" in updateRaw || hasWrapper) {
                 JsonCodec.asList(update["race_history"])?.let { state["race_history"] = it }
+            }
+            if ("add_trained_chara_array" in updateRaw || hasWrapper) {
+                JsonCodec.asList(update["add_trained_chara_array"])?.let { state["add_trained_chara_array"] = it }
             }
             if (clearRace) {
                 state["race_start_info"] = null

@@ -332,6 +332,8 @@ class MainActivity : ComponentActivity() {
                 val serverUrl = runtimeIfReady()?.server?.url
                 if (serverUrl != null && url.startsWith(serverUrl) && "/api/career/final-turn-export" in url) {
                     launchExportPicker()
+                } else if (serverUrl != null && url.startsWith(serverUrl) && "/api/export/veterans" in url) {
+                    launchVeteransExportPicker()
                 } else {
                     openExternalUri(Uri.parse(url))
                 }
@@ -540,6 +542,25 @@ class MainActivity : ComponentActivity() {
             startActivity(intent)
         } catch (_: ActivityNotFoundException) {
             Toast.makeText(this, R.string.err_no_external_app, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun launchVeteransExportPicker() {
+        val rt = runtimeIfReady() ?: return
+        rt.ioExecutor.execute {
+            val exp = runCatching { rt.engine.veteransExport(refresh = false) }.getOrNull() ?: return@execute
+            val name = sanitizeExportName(exp["filename"]?.toString())
+            val bytes = JsonCodec.encodePretty(exp["json"]).toByteArray(Charsets.UTF_8)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                rt.pendingExport = PendingExport(name, bytes)
+                try {
+                    saveJsonLauncher.launch(name)
+                } catch (_: ActivityNotFoundException) {
+                    rt.pendingExport = null
+                    Toast.makeText(this, R.string.err_no_external_app, Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
 

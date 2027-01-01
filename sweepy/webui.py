@@ -784,7 +784,10 @@ class SweepyAppState:
         career = dashboard.get("career")
         if (prev and career and prev.get("single_mode_chara_id")
                 and prev["single_mode_chara_id"] == career.get("single_mode_chara_id")):
-            keys = ["aptitudes", "mandatory_turns", "race_history", "support_card_ids"]
+            keys = ["aptitudes", "mandatory_turns", "race_history", "support_card_ids", "won_g1s"]
+            for i, wins in enumerate(prev.get("parent_g1_wins", [])):
+                if career["parent_g1_wins"][i] is None:
+                    career["parent_g1_wins"][i] = wins
             if prev.get("turn") == career.get("turn"):
                 keys.append("gm")
                 if "stats" in prev:
@@ -1968,7 +1971,7 @@ class SweepyAppState:
             "ok": True,
             "json": payload,
             "filename": export_filename({}, name="trained_chara_data", suffix="umadump"),
-            "count": len(payload.get("trained_chara_array") or []),
+            "count": len(payload),
         }
 
     def career_archive_export(self) -> dict[str, Any]:

@@ -534,9 +534,17 @@
                                         </div>
                                         <span id="parent-auto-note" class="parent-auto-note" role="status" aria-live="polite" hidden></span>
                                     </div>
-                                    <div id="parent-setup-apt" class="cm-field parent-field-apt">
-                                        <span class="field-lbl">Min. aptitude</span>
-                                        <div id="parent-min-apt-group" class="ink-opt-group"></div>
+                                    <div id="parent-setup-apt" class="parent-field-apt">
+                                        <div id="parent-min-apt-group">
+                                            <div class="cm-field">
+                                                <span id="parent-ground-label" class="field-lbl">Min. surface</span>
+                                                <div id="parent-min-ground" class="ink-opt-group" role="group" aria-labelledby="parent-ground-label"></div>
+                                            </div>
+                                            <div class="cm-field">
+                                                <span id="parent-distance-label" class="field-lbl">Min. distance</span>
+                                                <div id="parent-min-distance" class="ink-opt-group" role="group" aria-labelledby="parent-distance-label"></div>
+                                            </div>
+                                        </div>
                                     </div>
                                     <div class="cm-field parent-field-search">
                                         <label for="parent-race-search" class="field-lbl">Search</label>
@@ -552,7 +560,6 @@
                                 <div class="parent-view-bar">
                                     <div id="parent-year-tabs" class="line-tabs parent-year-tabs" role="tablist" aria-label="Race schedule view"></div>
                                     <button type="button" id="parent-current-turn" class="text-btn" hidden></button>
-                                    <button id="parent-sched-stats" type="button" class="parent-sched-stats" hidden></button>
                                 </div>
                                 <div id="parent-calendar-grid" class="parent-almanac" aria-label="Race schedule"></div>
                             </div>
@@ -731,6 +738,7 @@
                                             <button id="vet-find" class="sub-tab" type="button" aria-pressed="false">Pairs</button>
                                             <button id="vet-clean" class="sub-tab" type="button" aria-pressed="false">Cleanup</button>
                                             <span id="vet-capacity" class="sec-meta"></span>
+                                            <button id="vet-export" class="text-btn" type="button" title="Export veterans UmaDump JSON for uma.moe" disabled>UmaDump</button>
                                         </div>
                                         <div class="vet-plan">
                                             <label for="vet-target" class="field-lbl">Trainee</label>

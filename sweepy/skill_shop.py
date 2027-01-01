@@ -406,6 +406,8 @@ class SkillShop:
         for entries in self.groups.values():
             owned = owned_by_group.get(entries[0]["group_id"])
             owned_rate = owned["group_rate"] if owned else 0
+            if owned_rate < 0:
+                continue
             any_hint = any(hint_level(item) > 0 for item in entries)
             any_innate = any(item["skill_id"] in innate for item in entries)
             if not any_hint and not any_innate:
@@ -508,7 +510,7 @@ class SkillShop:
             owned = owned_by_group.get(gid)
             owned_rate = int(owned["group_rate"]) if owned else 0
             target_rate = int(target["group_rate"])
-            if target_rate <= owned_rate:
+            if owned_rate < 0 or target_rate <= owned_rate:
                 continue
             any_hint = any(hint_level(item) > 0 for item in entries)
             any_innate = any(int(item["skill_id"]) in innate for item in entries)

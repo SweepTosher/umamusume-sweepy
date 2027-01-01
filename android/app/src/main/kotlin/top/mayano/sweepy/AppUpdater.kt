@@ -75,8 +75,8 @@ fun readAppBuildInfo(context: Context): AppBuildInfo {
             pm.getPackageInfo(context.packageName, 0)
         }
     }.getOrNull()
-    val rawName = pkgInfo?.versionName?.trim()?.takeIf { it.isNotEmpty() } ?: "7.2"
-    val code = pkgInfo?.let { PackageInfoCompat.getLongVersionCode(it) } ?: 70200L
+    val rawName = pkgInfo?.versionName?.trim()?.takeIf { it.isNotEmpty() } ?: "8"
+    val code = pkgInfo?.let { PackageInfoCompat.getLongVersionCode(it) } ?: 80000L
     val debuggable = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
     return AppBuildInfo(
         versionName = rawName,

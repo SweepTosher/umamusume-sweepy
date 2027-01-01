@@ -79,7 +79,7 @@ const state = {
     parentFolio: "schedule",
     parentYearView: "classic",
     userPickedParentYear: false,
-    parentMinApt: 7,
+    parentMinApt: { ground: 7, distance: 7, style: 7 },
     parentAptOverride: null,
     parentAptOverrideCard: "",
     parentAptMobileOpen: false,
@@ -293,21 +293,24 @@ const UPDATE_CLIENT_OBSERVABLE_BLOCKS = new Set([
 ]);
 
 function readParentMinApt() {
-    try {
-        const raw = Number(localStorage.getItem(PARENT_MIN_APT_KEY));
-        if (Number.isInteger(raw) && raw >= 1 && raw <= 8) {
-            return raw;
+    const read = (key, fallback) => {
+        try {
+            const grade = Number(localStorage.getItem(key));
+            if (Number.isInteger(grade) && grade >= 2 && grade <= 7) return grade;
+        } catch (_e) {
         }
-    } catch (_e) {
-    }
-    return 7;
+        return fallback;
+    };
+    const previous = read(PARENT_MIN_APT_KEY, 7);
+    return {
+        ground: read(PARENT_MIN_APT_KEY + "_ground", previous),
+        distance: read(PARENT_MIN_APT_KEY + "_distance", previous),
+        style: previous,
+    };
 }
 
-function saveParentMinApt(val) {
-    try {
-        localStorage.setItem(PARENT_MIN_APT_KEY, String(val));
-    } catch (_e) {
-    }
+function parentMinimumLabel(minApt) {
+    return "Surface\u00a0" + APT_GRADES[minApt.ground] + "+ · Dist.\u00a0" + APT_GRADES[minApt.distance] + "+";
 }
 
 function readSavedDailyTasks() {
@@ -1874,7 +1877,9 @@ function raceAptGrades(race, apts) {
     const dIdx = Math.max(0, Math.min(3, Number(race.dist_cat || 0)));
     const gApt = Number((apts.ground || [7, 1])[gIdx] || 1);
     const dApt = Number((apts.distance || [1, 7, 7, 7])[dIdx] || 1);
-    return { gApt, dApt, min: Math.min(gApt, dApt), sum: gApt + dApt };
+    const groundOk = gApt >= state.parentMinApt.ground;
+    const distanceOk = dApt >= state.parentMinApt.distance;
+    return { gApt, dApt, groundOk, distanceOk, compatible: groundOk && distanceOk, min: Math.min(gApt, dApt), sum: gApt + dApt };
 }
 
 const parentTurnMapCache = new WeakMap();
@@ -2026,7 +2031,6 @@ function autoSelectParentRaces(maxGrade) {
     const catalog = state.parentCatalog || (session && session.parent_catalog) || {};
     const byTurn = buildParentTurnMap(catalog);
     const apts = getEffectiveParentAptitudes(session);
-    const minApt = Number(state.parentMinApt || 7);
     const mandatoryTurns = getParentMandatoryTurns(session, catalog);
     const career = activeCareerInfo(session);
     const careerActive = Boolean(career && career.active === true);
@@ -2041,20 +2045,13 @@ function autoSelectParentRaces(maxGrade) {
     const firstTurn = Math.max(14, curTurn);
     if (state.careerStarting || session?.runner?.running || firstTurn > 72) return;
     const raceHistory = careerActive ? getParentRaceHistoryByProgram(session) : new Map();
-    const histByTurn = new Map();
-    for (const row of raceHistory.values()) {
-        const t = Number(row.turn || 0);
-        if (t > 0 && !histByTurn.has(t)) {
-            histByTurn.set(t, row);
-        }
-    }
-    const raced = new Set([...histByTurn.keys()]);
+    const raced = new Set([...raceHistory.values()].map(row => Number(row.turn)));
     const lookup = buildParentRaceLookup(catalog);
     const g1TurnCounts = buildParentG1TurnCounts(catalog);
-    const claimedRaceIds = new Set();
+    const claimedRaceIds = new Set(career?.won_g1s || []);
     for (const row of raceHistory.values()) {
         if (Number(row.result_rank) === 1) {
-            const info = lookup.get(`${Number(row.turn)}:${Number(row.program_id)}`);
+            const info = lookup.get(`${Number(row.turn)}:${Number(row.program_id)}`) || mandatoryTurns[row.turn];
             if (info && Number(info.race_id) > 0) {
                 claimedRaceIds.add(Number(info.race_id));
             }
@@ -2066,161 +2063,85 @@ function autoSelectParentRaces(maxGrade) {
         }
     }
 
-    const bestForTurn = (t, classicBannedRids) => {
-        const tRow = byTurn.get(t);
-        if (!tRow || !Array.isArray(tRow.races)) {
-            return null;
+    const overlaps = new Map();
+    for (const wins of career?.parent_g1_wins || []) {
+        for (const rid of new Set(wins || [])) {
+            overlaps.set(rid, (overlaps.get(rid) || 0) + 1);
         }
-        const isSummer = (t >= 37 && t <= 40) || (t >= 61 && t <= 64);
-        const compat = tRow.races.filter((r) => {
-            const g = Number(r.grade);
-            if (g > maxGrade) {
-                return false;
+    }
+    const choices = new Map();
+    const dates = new Map();
+    const fans = career?.stats?.fans != null ? career.stats.fans : career?.fans;
+    for (let t = firstTurn; t <= 72; t++) {
+        if (mandatoryTurns[t] || raced.has(t)) continue;
+        const summer = (t >= 37 && t <= 40) || (t >= 61 && t <= 64);
+        const options = [];
+        for (const r of byTurn.get(t)?.races || []) {
+            const grade = Number(r.grade);
+            if (grade > maxGrade || (summer && grade > 100)) continue;
+            if (t === curTurn && fans != null && Number(r.need_fans) > Number(fans)) continue;
+            const rid = grade === 100 ? Number(r.race_id) : 0;
+            if (claimedRaceIds.has(rid)) continue;
+            const apt = raceAptGrades(r, apts);
+            if (!apt.compatible) continue;
+            if (rid) {
+                if (!dates.has(rid)) dates.set(rid, []);
+                dates.get(rid).push(t);
             }
-            if (isSummer && g > 100) {
-                return false;
-            }
-            const rid = Number(r.race_id || 0);
-            if (g === 100 && rid > 0 && claimedRaceIds.has(rid)) {
-                return false;
-            }
-            if (g === 100 && t <= 48 && rid > 0 && classicBannedRids && classicBannedRids.has(rid)) {
-                return false;
-            }
-            const sc = raceAptGrades(r, apts);
-            return sc.gApt >= minApt && sc.dApt >= minApt;
+            options.push({ r, rid, grade, apt, matches: overlaps.get(rid) || 0 });
+        }
+        options.sort((a, b) => {
+            if (a.matches !== b.matches) return b.matches - a.matches;
+            if (a.grade !== b.grade) return a.grade - b.grade;
+            const fit = b.apt.min - a.apt.min || b.apt.sum - a.apt.sum;
+            if (a.matches && fit) return fit;
+            const unique = Number(g1TurnCounts.get(b.rid) === 1) - Number(g1TurnCounts.get(a.rid) === 1);
+            return unique || fit || Number(b.r.fans_1st || 0) - Number(a.r.fans_1st || 0);
         });
-        if (!compat.length) {
-            return null;
-        }
-        compat.sort((a, b) => {
-            if (Number(a.grade) !== Number(b.grade)) {
-                return Number(a.grade) - Number(b.grade);
+        if (options.length) choices.set(t, options);
+    }
+
+    const pickedFuture = {};
+    const visited = new Set();
+    for (const turn of choices.keys()) {
+        if (visited.has(turn)) continue;
+        const linked = new Set([turn]);
+        for (const t of linked) {
+            visited.add(t);
+            for (const { rid } of choices.get(t)) {
+                for (const other of dates.get(rid) || []) linked.add(other);
             }
-            if (Number(a.grade) === 100) {
-                const aOnce = (g1TurnCounts.get(Number(a.race_id)) || 0) === 1 ? 1 : 0;
-                const bOnce = (g1TurnCounts.get(Number(b.race_id)) || 0) === 1 ? 1 : 0;
-                if (aOnce !== bOnce) {
-                    return bOnce - aOnce;
+        }
+        const turns = [...linked].sort((a, b) => a - b);
+        const used = new Set();
+        const plan = {};
+        let best = {};
+        let bestMatches = -1;
+        let bestG1 = -1;
+        function select(index, matches, g1) {
+            if (index === turns.length) {
+                if (matches > bestMatches || (matches === bestMatches && g1 > bestG1)) {
+                    best = { ...plan };
+                    bestMatches = matches;
+                    bestG1 = g1;
                 }
+                return;
             }
-            const sa = raceAptGrades(a, apts);
-            const sb = raceAptGrades(b, apts);
-            if (sa.min !== sb.min) {
-                return sb.min - sa.min;
+            const t = turns[index];
+            for (const option of choices.get(t)) {
+                const { rid, r } = option;
+                if (used.has(rid)) continue;
+                plan[t] = Number(r.program_id);
+                if (rid) used.add(rid);
+                select(index + 1, matches + option.matches, rid ? g1 + 1 : g1);
+                used.delete(rid);
+                delete plan[t];
+                if (!rid) return;
             }
-            if (sa.sum !== sb.sum) {
-                return sb.sum - sa.sum;
-            }
-            return Number(b.fans_1st || 0) - Number(a.fans_1st || 0);
-        });
-        return compat[0];
-    };
-
-    const weightForRace = (r) => {
-        const g = Number(r.grade || 400);
-        const base = g === 100 ? 10000 : (g === 200 ? 2000 : 500);
-        const sc = raceAptGrades(r, apts);
-        const fansBonus = Math.min(300, Math.floor(Number(r.fans_1st || 0) / 100));
-        return base + sc.min * 20 + sc.sum * 5 + fansBonus;
-    };
-
-    const NEG = -1e12;
-    const streak = raced.has(firstTurn - 1) ? (raced.has(firstTurn - 2) ? 2 : 1) : 0;
-
-    const runPass = (classicBannedRids) => {
-        let dp = [NEG, NEG, NEG];
-        dp[streak] = 0;
-        const trace = new Map();
-        const cands = new Map();
-
-        for (let t = firstTurn; t <= 72; t += 1) {
-            const isMand = Boolean(mandatoryTurns[String(t)]) || raced.has(t);
-            const cand = isMand ? null : bestForTurn(t, classicBannedRids);
-            cands.set(t, cand);
-            const ndp = [NEG, NEG, NEG];
-            const step = [null, null, null];
-            if (isMand) {
-                for (const prevS of [0, 1, 2]) {
-                    if (dp[prevS] > NEG / 2) {
-                        const ns = Math.min(2, prevS + 1);
-                        if (dp[prevS] > ndp[ns]) {
-                            ndp[ns] = dp[prevS];
-                            step[ns] = { prev: prevS, take: false };
-                        }
-                    }
-                }
-            } else {
-                let bestSkip = 0;
-                for (const s of [1, 2]) {
-                    if (dp[s] > dp[bestSkip]) bestSkip = s;
-                }
-                ndp[0] = dp[bestSkip];
-                step[0] = { prev: bestSkip, take: false };
-                if (cand) {
-                    const w = weightForRace(cand);
-                    for (const prevS of [0, 1]) {
-                        if (dp[prevS] > NEG / 2) {
-                            const ns = prevS + 1;
-                            const val = dp[prevS] + w;
-                            if (val > ndp[ns]) {
-                                ndp[ns] = val;
-                                step[ns] = { prev: prevS, take: true };
-                            }
-                        }
-                    }
-                }
-            }
-            dp = ndp;
-            trace.set(t, step);
+            select(index + 1, matches, g1);
         }
-
-        let bestEnd = 0;
-        for (const s of [1, 2]) {
-            if (dp[s] > dp[bestEnd]) bestEnd = s;
-        }
-        const picked = {};
-        const races = {};
-        let curS = bestEnd;
-        for (let t = 72; t >= firstTurn; t -= 1) {
-            const info = trace.get(t)[curS];
-            if (!info) {
-                break;
-            }
-            if (info.take) {
-                const c = cands.get(t);
-                if (c) {
-                    picked[String(t)] = Number(c.program_id);
-                    races[String(t)] = c;
-                }
-            }
-            curS = info.prev;
-        }
-        return { picked, races };
-    };
-
-    const classicBannedRids = new Set();
-    let pickedFuture = {};
-    for (let pass = 0; pass < 4; pass += 1) {
-        const res = runPass(classicBannedRids);
-        pickedFuture = res.picked;
-        const classicG1s = new Set();
-        const seniorG1s = new Set();
-        for (const [tk, race] of Object.entries(res.races)) {
-            if (Number(race.grade) !== 100) continue;
-            const rid = Number(race.race_id || 0);
-            if (rid <= 0) continue;
-            if (Number(tk) <= 48) classicG1s.add(rid);
-            else seniorG1s.add(rid);
-        }
-        let addedDup = false;
-        for (const rid of classicG1s) {
-            if (seniorG1s.has(rid) && !classicBannedRids.has(rid)) {
-                classicBannedRids.add(rid);
-                addedDup = true;
-            }
-        }
-        if (!addedDup) break;
+        select(0, 0, 0);
+        Object.assign(pickedFuture, best);
     }
 
     const futureCount = Object.keys(pickedFuture).length;
@@ -2232,7 +2153,7 @@ function autoSelectParentRaces(maxGrade) {
     const existingSched = (getParentConfig(session).race_schedule) || {};
     const nextSched = {};
     for (const [k, v] of Object.entries(existingSched)) {
-        if (careerActive && Number(k) < firstTurn && histByTurn.has(Number(k))) {
+        if (careerActive && Number(k) < firstTurn && raced.has(Number(k))) {
             nextSched[k] = v;
         }
     }
@@ -2604,7 +2525,7 @@ function renderParentTurnModal(session, opts) {
     const sched = cfg.race_schedule || {};
     const tKey = String(turn);
     const apts = getEffectiveParentAptitudes(activeSession);
-    const minApt = Number(state.parentMinApt || 7);
+    const minApt = state.parentMinApt;
     const bannerSet = new Set(Array.isArray(catalog.banner_race_ids) ? catalog.banner_race_ids : []);
     const isLocked = Boolean((activeSession && activeSession.runner && activeSession.runner.running === true) || state.careerStarting);
     const career = activeCareerInfo(activeSession);
@@ -2688,34 +2609,8 @@ function renderParentTurnModal(session, opts) {
     }
     const metaTag = $("parent-modal-meta-tag");
     if (metaTag) {
-        let metaText = "";
-        if (isPast) {
-            metaText = pastHist && Number(pastHist.result_rank) === 1 ? "Past · Won" : "Past turn";
-        } else {
-            const occ = new Set(careerActive ? [...raceHistory.values()].map((r) => Number(r.turn)) : []);
-            const optSet = new Set();
-            for (const tk of Object.keys(sched)) {
-                const tn = Number(tk);
-                if (tn >= curTurn && !mandatoryTurns[tk]) {
-                    occ.add(tn);
-                    optSet.add(tn);
-                }
-            }
-            for (const mtk of Object.keys(mandatoryTurns)) {
-                const mn = Number(mtk);
-                if (mn >= curTurn) occ.add(mn);
-            }
-            const tN = Number(turn);
-            const formsStreak = (occ.has(tN - 2) && occ.has(tN - 1)) ||
-                (occ.has(tN - 1) && optSet.has(tN + 1)) ||
-                (occ.has(tN + 1) && optSet.has(tN + 2));
-            if (formsStreak) {
-                metaText = "3+ streak";
-            }
-        }
-        metaTag.hidden = !metaText;
-        metaTag.textContent = metaText;
-        metaTag.classList.toggle("is-warn", metaText === "3+ streak");
+        metaTag.hidden = !isPast;
+        metaTag.textContent = isPast ? (Number(pastHist?.result_rank) === 1 ? "Past · Won" : "Past turn") : "";
     }
     const searchNote = $("parent-modal-search-note");
     if (searchNote) {
@@ -2793,7 +2688,7 @@ function renderParentTurnModal(session, opts) {
 
     const compatLabel = $("parent-modal-compat-label");
     if (compatLabel) {
-        compatLabel.textContent = `Compatible (${APT_GRADES[minApt] || "A"}+)`;
+        compatLabel.textContent = "Compatible · " + parentMinimumLabel(minApt);
     }
     const compatBtn = $("parent-modal-compat-btn");
     if (compatBtn) {
@@ -2817,7 +2712,7 @@ function renderParentTurnModal(session, opts) {
         }
         if (state.parentModalCompatOnly) {
             const sc = raceAptGrades(r, apts);
-            if (sc.min < minApt) {
+            if (!sc.compatible) {
                 return false;
             }
         }
@@ -2833,8 +2728,8 @@ function renderParentTurnModal(session, opts) {
         }
         const sa = raceAptGrades(a, apts);
         const sb = raceAptGrades(b, apts);
-        const ca = sa.min >= minApt ? 1 : 0;
-        const cb = sb.min >= minApt ? 1 : 0;
+        const ca = sa.compatible ? 1 : 0;
+        const cb = sb.compatible ? 1 : 0;
         if (ca !== cb) {
             return cb - ca;
         }
@@ -2900,7 +2795,7 @@ function renderParentTurnModal(session, opts) {
         showBtn.addEventListener("click", () => {
             const gMatch = state.parentModalGrade === 0 ||
                 (state.parentModalGrade === 400 ? Number(schedRace.grade) >= 400 : Number(schedRace.grade) === state.parentModalGrade);
-            const cMatch = !state.parentModalCompatOnly || raceAptGrades(schedRace, apts).min >= minApt;
+            const cMatch = !state.parentModalCompatOnly || raceAptGrades(schedRace, apts).compatible;
             if (!gMatch) state.parentModalGrade = 0;
             if (!cMatch) state.parentModalCompatOnly = false;
             state.parentModalSig = "";
@@ -2922,7 +2817,7 @@ function renderParentTurnModal(session, opts) {
             resetFiltersBtn.type = "button";
             resetFiltersBtn.addEventListener("click", () => {
                 if (state.parentModalGrade !== 0) {
-                    const anyCompat = !state.parentModalCompatOnly || allTurnRaces.some((r) => raceAptGrades(r, apts).min >= minApt);
+                    const anyCompat = !state.parentModalCompatOnly || allTurnRaces.some((r) => raceAptGrades(r, apts).compatible);
                     state.parentModalGrade = 0;
                     if (!anyCompat) {
                         state.parentModalCompatOnly = false;
@@ -2956,7 +2851,7 @@ function renderParentTurnModal(session, opts) {
         const rid = Number(r.race_id);
         const selected = pid === schedPid;
         const sc = raceAptGrades(r, apts);
-        const incompat = sc.min < minApt;
+        const incompat = !sc.compatible;
         const qHit = Boolean(q && parentRaceMatchesQuery(r, q));
         const raceName = sanitizeText(r.name);
 
@@ -3015,9 +2910,9 @@ function renderParentTurnModal(session, opts) {
         const dGrade = APT_GRADES[sc.dApt] || "?";
         const aptBox = make("div", `parent-pick-apt${incompat ? " is-warn" : ""}`);
         const srApt = make("span", "sr-only", `Surface ${gGrade}, Distance ${dGrade}`);
-        const gSpan = make("span", sc.gApt >= minApt ? "apt-ok" : "apt-bad", gGrade);
+        const gSpan = make("span", sc.groundOk ? "apt-ok" : "apt-bad", gGrade);
         gSpan.setAttribute("aria-hidden", "true");
-        const dSpan = make("span", sc.dApt >= minApt ? "apt-ok" : "apt-bad", dGrade);
+        const dSpan = make("span", sc.distanceOk ? "apt-ok" : "apt-bad", dGrade);
         dSpan.setAttribute("aria-hidden", "true");
         aptBox.append(srApt, gSpan, dSpan);
         card.append(aptBox);
@@ -3068,7 +2963,7 @@ function computeParentTraineeFitInfo(session, cfg) {
     if (!apts || apts.source === "manual") {
         return { available: false, mask: 0, label: "" };
     }
-    const minApt = Number(state.parentMinApt || 7);
+    const minApt = state.parentMinApt;
     let mask = 0;
     const gNames = [];
     const dNames = [];
@@ -3077,13 +2972,13 @@ function computeParentTraineeFitInfo(session, cfg) {
     const dLabels = ["Sprint", "Mile", "Med", "Long"];
     const sLabels = ["Front", "Pace", "Late", "End"];
     for (let i = 0; i < 2; i += 1) {
-        if ((apts.ground[i] || 1) >= minApt) {
+        if ((apts.ground[i] || 1) >= minApt.ground) {
             mask |= (1 << i);
             gNames.push(gLabels[i]);
         }
     }
     for (let i = 0; i < 4; i += 1) {
-        if ((apts.distance[i] || 1) >= minApt) {
+        if ((apts.distance[i] || 1) >= minApt.distance) {
             mask |= (1 << (2 + i));
             dNames.push(dLabels[i]);
         }
@@ -3094,7 +2989,7 @@ function computeParentTraineeFitInfo(session, cfg) {
         sNames.push(sLabels[chosenStyle - 1]);
     } else if (apts.hasWire) {
         for (let i = 0; i < 4; i += 1) {
-            if ((apts.style[i] || 1) >= minApt) {
+            if ((apts.style[i] || 1) >= minApt.style) {
                 mask |= (1 << (6 + i));
                 sNames.push(sLabels[i]);
             }
@@ -4298,7 +4193,7 @@ function renderParentPanel(session) {
     const running = Boolean(session && session.runner && session.runner.running === true);
     const locked = Boolean(running || state.careerStarting);
     const apts = getEffectiveParentAptitudes(session);
-    const minApt = Number(state.parentMinApt || 7);
+    const minApt = state.parentMinApt;
     const mandatoryTurns = getParentMandatoryTurns(session, catalog);
     const career = activeCareerInfo(session);
     const raceHistory = career ? getParentRaceHistoryByProgram(session) : new Map();
@@ -4411,29 +4306,6 @@ function renderParentPanel(session) {
         return { goalInfo: null, schedInfo, activeRace: schedInfo, histRow };
     };
 
-    const allRaceTurns = new Set(careerActive ? [...raceHistory.values()].map((row) => Number(row.turn)) : []);
-    const optionalTurns = new Set();
-    for (const tk of schedKeys) {
-        const tNum = Number(tk);
-        if (mandatoryTurns[tk]) continue;
-        if (!careerActive || tNum >= curTurn) {
-            allRaceTurns.add(tNum);
-            optionalTurns.add(tNum);
-        }
-    }
-    for (const mtk of Object.keys(mandatoryTurns)) {
-        const mNum = Number(mtk);
-        if (mNum >= curTurn) allRaceTurns.add(mNum);
-    }
-    const streakTurns = new Set();
-    let firstStreakTurn = 0;
-    for (let t = 14; t <= 72; t += 1) {
-        if (optionalTurns.has(t) && allRaceTurns.has(t - 1) && allRaceTurns.has(t - 2)) {
-            if (!firstStreakTurn) firstStreakTurn = t;
-            streakTurns.add(t);
-        }
-    }
-
     const autoNoteEl = $("parent-auto-note");
     if (autoNoteEl) {
         autoNoteEl.hidden = !state.parentAutoNote;
@@ -4442,38 +4314,14 @@ function renderParentPanel(session) {
 
     const setupState = $("parent-setup-state");
     const style = Number(cfg.running_style || 0);
-    setupState.textContent = (STYLE_SHORT[style] || "Auto") + " · Min " + (APT_GRADES[minApt] || "A");
+    setupState.textContent = (STYLE_SHORT[style] || "Auto") + " · " + parentMinimumLabel(minApt);
     const currentTurnBtn = $("parent-current-turn");
     currentTurnBtn.hidden = !careerActive || curTurn < 1 || curTurn > 72;
     if (!currentTurnBtn.hidden) {
         currentTurnBtn.textContent = "Turn " + curTurn + " ↓";
         currentTurnBtn.setAttribute("aria-label", "Go to the current turn, " + parentFullTurnLabel(curTurn));
     }
-    const schedStats = $("parent-sched-stats");
-    if (schedStats) {
-        const hasStreak = streakTurns.size > 0;
-        if (hasStreak) {
-            const streakYears = PARENT_YEARS
-                .filter((yr) => {
-                    for (let t = yr.startTurn; t <= yr.endTurn; t += 1) {
-                        if (streakTurns.has(t)) return true;
-                    }
-                    return false;
-                })
-                .map((yr) => yr.title);
-            schedStats.textContent = streakYears.length
-                ? `3+ races in a row (${streakYears.join(", ")})`
-                : "3+ races in a row";
-            schedStats.dataset.firstStreakTurn = String(firstStreakTurn);
-            schedStats.classList.add("is-warn");
-            schedStats.hidden = false;
-        } else {
-            schedStats.textContent = "";
-            delete schedStats.dataset.firstStreakTurn;
-            schedStats.classList.remove("is-warn");
-            schedStats.hidden = true;
-        }
-    }
+
 
     const aptBar = $("parent-apt-bar");
     if (aptBar) {
@@ -4567,7 +4415,7 @@ function renderParentPanel(session) {
         }
         const summarySpan = $("parent-apt-summary");
         if (summarySpan) {
-            const qualifying = chipDefs.filter((d) => Number(d.val || 1) >= minApt);
+            const qualifying = chipDefs.filter((d) => Number(d.val || 1) >= minApt[d.kind]);
             let shownDefs = qualifying;
             if (!shownDefs.length) {
                 const bestG = chipDefs[0].val >= chipDefs[1].val ? chipDefs[0] : chipDefs[1];
@@ -4603,35 +4451,32 @@ function renderParentPanel(session) {
         }
     }
 
-    const minAptHost = $("parent-min-apt-group");
-    if (minAptHost) {
-        const minItems = [
-            { id: 7, label: "A+" },
-            { id: 6, label: "B+" },
-            { id: 5, label: "C+" },
-        ];
-        if (!minAptHost.childElementCount) {
-            for (const item of minItems) {
-                const btn = make("button", "ink-opt", item.label);
+    for (const kind of ["ground", "distance"]) {
+        const host = $("parent-min-" + kind);
+        if (!host.childElementCount) {
+            for (let grade = 7; grade >= 2; grade--) {
+                const btn = make("button", "ink-opt", APT_GRADES[grade] + "+");
                 btn.type = "button";
-                btn.dataset.minApt = String(item.id);
+                btn.dataset.minApt = String(grade);
                 btn.addEventListener("click", () => {
-                    state.parentMinApt = item.id;
-                    saveParentMinApt(item.id);
+                    if (state.parentMinApt[kind] === grade) return;
+                    state.parentMinApt[kind] = grade;
+                    try {
+                        localStorage.setItem(PARENT_MIN_APT_KEY + "_" + kind, String(grade));
+                    } catch (_e) {
+                    }
                     state.parentAutoNote = "";
                     state.parentCalRenderSig = "";
                     renderParentPanel(state.session);
                 });
-                minAptHost.append(btn);
+                host.append(btn);
             }
         }
-        Array.from(minAptHost.children).forEach((btn, idx) => {
-            const item = minItems[idx];
-            if (!item) return;
-            const active = minApt === item.id;
+        for (const btn of host.children) {
+            const active = Number(btn.dataset.minApt) === minApt[kind];
             btn.classList.toggle("is-selected", active);
             btn.setAttribute("aria-pressed", String(active));
-        });
+        }
     }
 
     const optSplit = countParentOptionalRacesSplit(session);
@@ -4715,7 +4560,7 @@ function renderParentPanel(session) {
                 } else {
                     plannedFutureOptCount += 1;
                 }
-                if (!isPastTurn && raceAptGrades(activeRace, apts).min < minApt) {
+                if (!isPastTurn && !raceAptGrades(activeRace, apts).compatible) {
                     plannedLowAptOpt += 1;
                 }
             }
@@ -4793,7 +4638,6 @@ function renderParentPanel(session) {
         sched,
         Object.keys(mandatoryTurns),
         raceHistory.size,
-        [...streakTurns],
         Boolean(catalog && Array.isArray(catalog.turns) && catalog.turns.length),
     ]) : "";
     if (calHost && state.parentFolio === "schedule" && calSig !== state.parentCalRenderSig) {
@@ -4865,12 +4709,11 @@ function renderParentPanel(session) {
                     const sc = raceAptGrades(r, apts);
                     const isGoal = Boolean(it.goalInfo);
                     const isPast = Boolean(careerActive && it.turn < curTurn);
-                    const isWarn = sc.min < minApt;
-                    const isStreak = streakTurns.has(it.turn);
+                    const isWarn = !sc.compatible;
                     const raceName = sanitizeText(r.name);
 
                     const wrap = make("div", "parent-plan-wrap");
-                    const card = make("button", `parent-plan-card${isGoal ? " is-goal" : ""}${isStreak ? " is-streak" : ""}${isPast ? " is-past" : ""}`);
+                    const card = make("button", `parent-plan-card${isGoal ? " is-goal" : ""}${isPast ? " is-past" : ""}`);
                     card.type = "button";
                     card.disabled = isGoal;
                     card.dataset.turn = String(it.turn);
@@ -4904,9 +4747,6 @@ function renderParentPanel(session) {
                         meta.append(make("span", "parent-goal-pill", gTxt));
                     } else if (it.histRow) {
                         meta.append(make("span", "parent-goal-pill", Number(it.histRow.result_rank) === 1 ? "WON" : `#${it.histRow.result_rank}`));
-                    }
-                    if (isStreak) {
-                        meta.append(make("span", "parent-streak-pill", "3+ in a row"));
                     }
                     info.append(meta);
                     card.append(info);
@@ -5056,12 +4896,11 @@ function renderParentPanel(session) {
                 if (q && !isSearchHit) {
                     continue;
                 }
-                const isStreak = streakTurns.has(t) && Boolean(activeRace);
 
                 const cell = make("div", `parent-turn-cell${activeRace ? " has-race" : ""}${isCur ? " is-current" : ""}`);
                 const btn = make(
                     "button",
-                    `parent-turn-btn${isPast ? " is-past" : ""}${isCur ? " is-current" : ""}${!isGoal && schedInfo ? " has-race" : ""}${isGoal ? " is-goal" : ""}${isStreak ? " is-streak" : ""}${isSearchHit ? " is-search-hit" : ""}`
+                    `parent-turn-btn${isPast ? " is-past" : ""}${isCur ? " is-current" : ""}${!isGoal && schedInfo ? " has-race" : ""}${isGoal ? " is-goal" : ""}${isSearchHit ? " is-search-hit" : ""}`
                 );
                 btn.type = "button";
                 btn.disabled = isGoal;
@@ -5105,9 +4944,6 @@ function renderParentPanel(session) {
                             ? (Number(histRow.result_rank) === 1 ? "WON · GOAL" : `#${histRow.result_rank} · GOAL`)
                             : "GOAL";
                         foot.append(make("span", "parent-turn-tag is-goal", tagText));
-                        if (isStreak) {
-                            foot.append(make("span", "parent-streak-pill", "3+ in a row"));
-                        }
                     } else {
                         if (histRow) {
                             const resTxt = Number(histRow.result_rank) === 1 ? "WON" : `#${histRow.result_rank}`;
@@ -5116,10 +4952,7 @@ function renderParentPanel(session) {
                             sep.setAttribute("aria-hidden", "true");
                             foot.append(sep);
                         }
-                        foot.append(make("span", `parent-turn-tag${sc.min < minApt ? " is-warn" : ""}`, `${APT_GRADES[sc.gApt] || "?"}/${APT_GRADES[sc.dApt] || "?"}`));
-                        if (isStreak) {
-                            foot.append(make("span", "parent-streak-pill", "3+ in a row"));
-                        }
+                        foot.append(make("span", `parent-turn-tag${!sc.compatible ? " is-warn" : ""}`, `${APT_GRADES[sc.gApt] || "?"}/${APT_GRADES[sc.dApt] || "?"}`));
                     }
 
                     if (!isGoal) {
@@ -5140,7 +4973,7 @@ function renderParentPanel(session) {
                         }
                     }
                 } else {
-                    const compatRaces = turnRaces.filter((r) => raceAptGrades(r, apts).min >= minApt);
+                    const compatRaces = turnRaces.filter((r) => raceAptGrades(r, apts).compatible);
                     compatRaces.sort((a, b) => Number(a.grade) - Number(b.grade) || Number(b.fans_1st || 0) - Number(a.fans_1st || 0));
                     const choices = isSearchHit ? searchMatches : compatRaces;
                     const first = choices[0];
@@ -5208,7 +5041,7 @@ function renderParentPanel(session) {
     }
     const matchUmaBtn = $("parent-filter-match-uma-btn");
     if (matchUmaBtn) {
-        const aptLbl = APT_GRADES[minApt] || "A";
+        const aptLbl = parentMinimumLabel(minApt);
         let alreadyMatched = false;
         const matchParts = [];
         if (apts.source !== "manual") {
@@ -5221,14 +5054,14 @@ function renderParentPanel(session) {
             const sLbls = ["Front", "Pace", "Late", "End"];
             let gMask = 0;
             for (let i = 0; i < 2; i += 1) {
-                if ((apts.ground[i] || 1) >= minApt) {
+                if ((apts.ground[i] || 1) >= minApt.ground) {
                     gMask |= (1 << i);
                     gNames.push(gLbls[i]);
                 }
             }
             let dMask = 0;
             for (let i = 0; i < 4; i += 1) {
-                if ((apts.distance[i] || 1) >= minApt) {
+                if ((apts.distance[i] || 1) >= minApt.distance) {
                     dMask |= (1 << i);
                     dNames.push(dLbls[i]);
                 }
@@ -5238,7 +5071,7 @@ function renderParentPanel(session) {
             if (apts.hasWire) {
                 let sMask = 0;
                 for (let i = 0; i < 4; i += 1) {
-                    if ((apts.style[i] || 1) >= minApt) {
+                    if ((apts.style[i] || 1) >= minApt.style) {
                         sMask |= (1 << i);
                         sNames.push(sLbls[i]);
                     }
@@ -5263,14 +5096,10 @@ function renderParentPanel(session) {
             aptSummaryEl.hidden = !summaryTxt || alreadyMatched;
         }
         matchUmaBtn.disabled = locked || apts.source === "manual" || alreadyMatched;
-        matchUmaBtn.textContent = apts.source === "manual"
-            ? "Match trainee"
-            : (alreadyMatched ? `Matched ${aptLbl}+` : `Match ${aptLbl}+`);
+        matchUmaBtn.textContent = alreadyMatched ? "Matched" : "Match trainee";
         const matchTitle = apts.source === "manual"
             ? "Start a career or set aptitudes to match trainee"
-            : (alreadyMatched
-                ? `Conditions already match ${aptLbl}+ aptitudes`
-                : `Match ${aptLbl}+ trainee aptitudes${apts.source === "override" ? " (override)" : ""}`);
+            : (alreadyMatched ? "Conditions match " : "Match ") + aptLbl;
         matchUmaBtn.setAttribute("aria-label", matchTitle);
     }
 
@@ -14189,36 +14018,33 @@ function bindStatic() {
     setupToggle.addEventListener("click", () => {
         setupToggle.setAttribute("aria-expanded", String(setupToggle.getAttribute("aria-expanded") !== "true"));
     });
-    for (const button of [$("parent-current-turn"), $("parent-sched-stats")]) {
-        const current = button.id === "parent-current-turn";
-        button.addEventListener("click", () => {
-            const turn = current ? getParentCurrentTurn(state.session) : Number(button.dataset.firstStreakTurn);
-            if (!turn) return;
-            const targetYear = turn <= 24 ? "junior" : (turn <= 48 ? "classic" : "senior");
-            if ((current || state.parentYearView !== "planned") && state.parentYearView !== targetYear) {
-                state.userPickedParentYear = true;
-                state.parentYearView = targetYear;
-                state.parentCalRenderSig = "";
-                renderParentPanel(state.session);
-            }
-            const grid = $("parent-calendar-grid");
-            let el = grid && grid.querySelector(`[data-turn="${turn}"]`);
-            if (!el && state.parentCalSearch) {
-                state.parentCalSearch = "";
-                const searchInp = $("parent-race-search");
-                if (searchInp) searchInp.value = "";
-                const searchReset = $("parent-race-search-reset");
-                if (searchReset) searchReset.hidden = true;
-                state.parentCalRenderSig = "";
-                renderParentPanel(state.session);
-                el = grid && grid.querySelector(`[data-turn="${turn}"]`);
-            }
-            if (el) {
-                el.scrollIntoView({ behavior: scrollBehaviorMode(), block: "center" });
-                if (!el.disabled) el.focus({ preventScroll: true });
-            }
-        });
-    }
+    $("parent-current-turn").addEventListener("click", () => {
+        const turn = getParentCurrentTurn(state.session);
+        if (!turn) return;
+        const targetYear = turn <= 24 ? "junior" : (turn <= 48 ? "classic" : "senior");
+        if (state.parentYearView !== targetYear) {
+            state.userPickedParentYear = true;
+            state.parentYearView = targetYear;
+            state.parentCalRenderSig = "";
+            renderParentPanel(state.session);
+        }
+        const grid = $("parent-calendar-grid");
+        let el = grid && grid.querySelector(`[data-turn="${turn}"]`);
+        if (!el && state.parentCalSearch) {
+            state.parentCalSearch = "";
+            const searchInp = $("parent-race-search");
+            if (searchInp) searchInp.value = "";
+            const searchReset = $("parent-race-search-reset");
+            if (searchReset) searchReset.hidden = true;
+            state.parentCalRenderSig = "";
+            renderParentPanel(state.session);
+            el = grid && grid.querySelector(`[data-turn="${turn}"]`);
+        }
+        if (el) {
+            el.scrollIntoView({ behavior: scrollBehaviorMode(), block: "center" });
+            if (!el.disabled) el.focus({ preventScroll: true });
+        }
+    });
     bindParentShop();
     bindInlineConfirm($("parent-filter-reset-btn"), "Reset", "Reset all?", 3000, () => {
         saveActiveSkillConfig({ filter_masks: [...PARENT_FULL_MASKS], filter_preset: "all" });
@@ -14234,22 +14060,22 @@ function bindStatic() {
             const cfg = getActiveSkillConfig(state.session);
             const apts = getEffectiveParentAptitudes(state.session);
             if (apts.source === "manual") return;
-            const minApt = Number(state.parentMinApt || 7);
+            const minApt = state.parentMinApt;
             const nextMasks = [...cfg.filter_masks];
             let gMask = 0;
             for (let i = 0; i < 2; i += 1) {
-                if ((apts.ground[i] || 1) >= minApt) gMask |= (1 << i);
+                if ((apts.ground[i] || 1) >= minApt.ground) gMask |= (1 << i);
             }
             let dMask = 0;
             for (let i = 0; i < 4; i += 1) {
-                if ((apts.distance[i] || 1) >= minApt) dMask |= (1 << i);
+                if ((apts.distance[i] || 1) >= minApt.distance) dMask |= (1 << i);
             }
             if (gMask > 0) nextMasks[4] = gMask;
             if (dMask > 0) nextMasks[1] = dMask;
             if (apts.hasWire) {
                 let sMask = 0;
                 for (let i = 0; i < 4; i += 1) {
-                    if ((apts.style[i] || 1) >= minApt) sMask |= (1 << i);
+                    if ((apts.style[i] || 1) >= minApt.style) sMask |= (1 << i);
                 }
                 if (sMask > 0) nextMasks[3] = sMask;
             }

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from sweepy.brain_client import BrainAPIError, BrainClient
-from sweepy.catalog import calc_succession_rank_point, item_count
+from sweepy.catalog import calc_succession_rank_point, item_count, selected_rental
 from sweepy.config import (
     DEFAULT_MODEL_MODE,
     DEFAULT_PARENT_CONFIG,
@@ -135,6 +135,14 @@ def _is_action_rejection(exc: BaseException) -> bool:
     )
 
 
+def _is_skill_rejection(exc: BaseException) -> bool:
+    return (
+        not getattr(exc, "ambiguous", False)
+        and getattr(exc, "recovery", None) != "abort"
+        and getattr(exc, "code", None) in (102, 200, 205, 2501, 2502)
+    )
+
+
 def _unwrap_envelope(resp: Any) -> dict[str, Any]:
     if not isinstance(resp, dict):
         raise RuntimeError("UmaClient returned a non-dict envelope")
@@ -187,6 +195,7 @@ def _normalize_career_state(raw: dict[str, Any]) -> dict[str, Any]:
                 "single_mode_factor_select_common",
                 "single_mode_factor_lottery_common",
                 "resume_factor_select",
+                "add_trained_chara_array",
             ):
                 if state.get(lift_key) is None and lift_key in common:
                     state[lift_key] = common[lift_key]
@@ -233,6 +242,10 @@ def _merge_career_state(state: dict[str, Any], update_raw: dict[str, Any], *, cl
         rh = update.get("race_history")
         if isinstance(rh, list):
             state["race_history"] = rh
+    if "add_trained_chara_array" in update_raw or has_wrapper:
+        atc = update.get("add_trained_chara_array")
+        if isinstance(atc, list):
+            state["add_trained_chara_array"] = atc
     if clear_race:
         state["race_start_info"] = None
         state["race_scenario"] = None
@@ -1198,7 +1211,7 @@ class MacroCareerRunner:
         at_finish_screen = turn >= FINAL_CAREER_TURN and playing_state == 5 and not pending_events
         if not finished and not at_finish_screen and turn <= FINAL_CAREER_TURN:
             return
-        bundle = terminal_skill_bundle(chara)
+        bundle = terminal_skill_bundle(chara, rejected_skills=self._rejected_skills)
         if not bundle:
             self._terminal_skills_bought = True
             return
@@ -2636,6 +2649,7 @@ class MacroCareerRunner:
                     {"is_force_delete": False, "current_turn": req_turn, "factor_lottery_id": lottery_id},
                 )
             _merge_career_state(state, _unwrap_envelope(res))
+            self._capture_loop_blueprint(state)
             self._update_telemetry(state)
             self._record_history(
                 turn,
@@ -2660,19 +2674,21 @@ class MacroCareerRunner:
                 raise BrainAPIError("gain_skills missing skill items")
             req_turn = int(payload.get("current_turn") or turn)
             self._sleep_endpoint_pacing(endpoint, item_count=len(skill_items))
-            try:
+            def _send_gain(items: list[dict[str, int]]) -> Any:
                 if callable(getattr(self.client, "gain_skills", None)):
                     self._before_game_call()
-                    res = self.client.gain_skills(skill_items, req_turn)
-                else:
-                    res = self._rpc(
-                        endpoint,
-                        {"gain_skill_info_array": skill_items, "current_turn": req_turn},
-                    )
+                    return self.client.gain_skills(items, req_turn)
+                return self._rpc(
+                    endpoint,
+                    {"gain_skill_info_array": items, "current_turn": req_turn},
+                )
+
+            try:
+                res = _send_gain(skill_items)
             except _state_recovery_error_cls() as exc:
-                if not _is_action_rejection(exc):
+                if not _is_skill_rejection(exc):
                     raise
-                if len(skill_items) > 1 and callable(getattr(self.client, "gain_skills", None)):
+                if len(skill_items) > 1:
                     bought_any = False
                     for sk_idx, item in enumerate(skill_items):
                         self._sleep_endpoint_pacing(
@@ -2683,13 +2699,13 @@ class MacroCareerRunner:
                             allow_distraction=False,
                         )
                         try:
-                            self._before_game_call()
-                            res_i = self.client.gain_skills([item], req_turn)
+                            res_i = _send_gain([item])
                             _merge_career_state(state, _unwrap_envelope(res_i))
                             bought_any = True
                         except _state_recovery_error_cls() as exc_i:
-                            if not _is_action_rejection(exc_i):
+                            if not _is_skill_rejection(exc_i):
                                 raise
+                            self._rejected_turn = turn
                             sid = int(item["skill_id"])
                             if sid not in self._rejected_skills:
                                 self._rejected_skills.append(sid)
@@ -3064,15 +3080,109 @@ class MacroCareerRunner:
         sup_pairs.sort(key=lambda item: item[0])
         support_card_ids = [scid for _, scid in sup_pairs] if len(sup_pairs) == 5 else list(prev.get("support_card_ids") or [])
 
-        p1 = int(chara.get("succession_trained_chara_id_1") or prev.get("parent_id_1") or 0)
-        p2 = int(chara.get("succession_trained_chara_id_2") or prev.get("parent_id_2") or 0)
+        p1 = int(chara.get("succession_trained_chara_id_1") or 0)
+        p2 = int(chara.get("succession_trained_chara_id_2") or 0)
+        if p1 <= 0 and "succession_trained_chara_id_1" not in chara:
+            p1 = int(prev.get("parent_id_1") or 0)
+        if p2 <= 0 and "succession_trained_chara_id_2" not in chara:
+            p2 = int(prev.get("parent_id_2") or 0)
+
+        acct = _unwrap_envelope(account_data) if isinstance(account_data, dict) else (self._latest_account_data or {})
+        my_vid = int((acct.get("user_info") or {}).get("viewer_id") or 0) if isinstance(acct, dict) else 0
+        light_acct = acct.get("single_mode_chara_light") if isinstance(acct, dict) and isinstance(acct.get("single_mode_chara_light"), dict) else {}
+
         rental = chara.get("rental_succession_trained_chara")
         if not isinstance(rental, dict):
             rental = state.get("rental_succession_trained_chara")
+        if not isinstance(rental, dict):
+            rental = light_acct.get("rental_succession_trained_chara")
         rental_vid = int((rental or {}).get("viewer_id") or prev.get("rental_viewer_id") or 0)
         rental_tid = int((rental or {}).get("trained_chara_id") or prev.get("rental_trained_chara_id") or 0)
+        rental_slot = int(prev.get("rental_slot") or 0)
+        rental_card_id = int((rental or {}).get("card_id") or prev.get("rental_card_id") or 0)
+        rental_saddles = list(prev.get("rental_saddles") or [])
+        rental_factors = list(prev.get("rental_factors") or [])
+        rental_is_circle = bool((rental or {}).get("is_circle_member", prev.get("rental_is_circle_member", False)))
+        rental_is_event = bool((rental or {}).get("is_event_rental", prev.get("rental_is_event_rental", False)))
 
-        acct = _unwrap_envelope(account_data) if isinstance(account_data, dict) else (self._latest_account_data or {})
+        def _extract_factor_sig(row_obj: dict[str, Any]) -> list[int]:
+            out_f: list[int] = []
+            for f_item in row_obj.get("factor_info_array") or []:
+                if isinstance(f_item, dict):
+                    fid = int(f_item.get("factor_id") or 0)
+                    if fid > 0:
+                        out_f.append(fid)
+            if not out_f:
+                for f_raw in row_obj.get("factor_id_array") or []:
+                    if not isinstance(f_raw, bool) and int(f_raw or 0) > 0:
+                        out_f.append(int(f_raw))
+            return sorted(out_f)
+
+        pool_rows: list[dict[str, Any]] = []
+        for src_obj in (state, acct if isinstance(acct, dict) else {}):
+            for list_k in ("add_trained_chara_array", "trained_chara_array", "trained_chara"):
+                raw_list = src_obj.get(list_k)
+                if isinstance(raw_list, list):
+                    for r_item in raw_list:
+                        if isinstance(r_item, dict):
+                            pool_rows.append(r_item)
+        for slot_i, pid in ((1, p1), (2, p2)):
+            if pid <= 0:
+                continue
+            for row_item in pool_rows:
+                if int(row_item.get("trained_chara_id") or 0) != pid:
+                    continue
+                o_vid = int(row_item.get("owner_viewer_id") or 0)
+                o_tid = int(row_item.get("owner_trained_chara_id") or 0)
+                r_vid = int(row_item.get("viewer_id") or 0)
+                is_saved = int(row_item.get("is_saved", 1))
+                is_foreign_owner = o_vid > 0 and (my_vid <= 0 or o_vid != my_vid)
+                is_foreign_viewer = r_vid > 0 and my_vid > 0 and r_vid != my_vid
+                if is_foreign_owner or is_foreign_viewer or is_saved == 0:
+                    rental_slot = slot_i
+                    if is_foreign_owner:
+                        rental_vid = o_vid
+                        if o_tid > 0:
+                            rental_tid = o_tid
+                    elif is_foreign_viewer:
+                        rental_vid = r_vid
+                        if rental_tid <= 0:
+                            rental_tid = o_tid or pid
+                    elif o_tid > 0 and rental_tid <= 0:
+                        rental_tid = o_tid
+                    cid_r = int(row_item.get("card_id") or 0)
+                    if cid_r > 0:
+                        rental_card_id = cid_r
+                    if isinstance(row_item.get("win_saddle_id_array"), list):
+                        rental_saddles = sorted({int(x) for x in row_item["win_saddle_id_array"] if not isinstance(x, bool) and int(x) > 0})
+                    fsig = _extract_factor_sig(row_item)
+                    if fsig:
+                        rental_factors = fsig
+                    break
+
+        fin_common = state.get("single_mode_finish_common")
+        fin_tc = fin_common.get("trained_chara") if isinstance(fin_common, dict) else None
+        if isinstance(fin_tc, dict):
+            for sc_row in fin_tc.get("succession_chara_array") or []:
+                if not isinstance(sc_row, dict):
+                    continue
+                pos_id = int(sc_row.get("position_id") or 0)
+                if pos_id not in (10, 20):
+                    continue
+                o_vid = int(sc_row.get("owner_viewer_id") or 0)
+                if o_vid > 0 and (my_vid <= 0 or o_vid != my_vid):
+                    rental_slot = 1 if pos_id == 10 else 2
+                    rental_vid = o_vid
+                    cid_r = int(sc_row.get("card_id") or 0)
+                    if cid_r > 0:
+                        rental_card_id = cid_r
+                    if isinstance(sc_row.get("win_saddle_id_array"), list):
+                        rental_saddles = sorted({int(x) for x in sc_row["win_saddle_id_array"] if not isinstance(x, bool) and int(x) > 0})
+                    fsig = _extract_factor_sig(sc_row)
+                    if fsig:
+                        rental_factors = fsig
+                    break
+
         deck_id = int(prev.get("deck_id") or 1)
         if support_card_ids and isinstance(acct, dict):
             want_set = set(support_card_ids)
@@ -3101,6 +3211,12 @@ class MacroCareerRunner:
             "parent_id_2": p2,
             "rental_viewer_id": rental_vid,
             "rental_trained_chara_id": rental_tid,
+            "rental_slot": rental_slot,
+            "rental_card_id": rental_card_id,
+            "rental_saddles": rental_saddles,
+            "rental_factors": rental_factors,
+            "rental_is_circle_member": rental_is_circle,
+            "rental_is_event_rental": rental_is_event,
             "deck_id": deck_id,
             "running_style": running_style,
         }
@@ -3564,20 +3680,21 @@ class MacroCareerRunner:
                 section = pre_data.get(section_key)
                 if not isinstance(section, dict):
                     continue
-                for list_key in ("trained_chara_array", "trained_chara"):
+                for list_key in ("succession_trained_chara_array", "trained_chara_array", "trained_chara"):
                     rows = section.get(list_key)
                     if not isinstance(rows, list):
                         continue
                     for row in rows:
                         if not isinstance(row, dict):
                             continue
-                        tid = int(row.get("trained_chara_id") or 0)
-                        vid = int(row.get("viewer_id") or 0)
+                        vet = row["trained_chara"] if isinstance(row.get("trained_chara"), dict) else row
+                        tid = int(vet.get("trained_chara_id") or 0)
+                        vid = int(vet.get("viewer_id") or row.get("viewer_id") or 0)
                         if tid <= 0:
                             continue
                         if vid > 0:
-                            rental_by_key[(vid, tid)] = row
-                        rental_by_tid.setdefault(tid, row)
+                            rental_by_key[(vid, tid)] = vet
+                        rental_by_tid.setdefault(tid, vet)
 
         def _resolve(pid: int) -> dict[str, Any] | None:
             if pid <= 0:
@@ -3590,11 +3707,84 @@ class MacroCareerRunner:
 
         p1_row = _resolve(int(p1))
         p2_row = _resolve(int(p2))
-        if p1_row is None and rental_tid > 0 and int(p1) == 0:
-            p1_row = _resolve(int(rental_tid))
-        elif p2_row is None and rental_tid > 0 and int(p2) == 0:
-            p2_row = _resolve(int(rental_tid))
+        if p1_row is None and rental_tid > 0:
+            p1_row = rental_by_key.get((rental_vid, int(rental_tid))) if rental_vid > 0 else None
+            if p1_row is None:
+                p1_row = _resolve(int(rental_tid))
+        elif p2_row is None and rental_tid > 0:
+            p2_row = rental_by_key.get((rental_vid, int(rental_tid))) if rental_vid > 0 else None
+            if p2_row is None:
+                p2_row = _resolve(int(rental_tid))
         return calc_succession_rank_point(int(card_id), p1_row, p2_row)
+
+    @staticmethod
+    def _extract_rental_candidates(pre_data: dict[str, Any] | None) -> list[tuple[int, int, dict[str, Any], bool, dict[str, Any] | None]]:
+        out: list[tuple[int, int, dict[str, Any], bool, dict[str, Any] | None]] = []
+        if not isinstance(pre_data, dict):
+            return out
+        for section_key, is_event in (
+            ("succession_trained_chara_data", False),
+            ("event_succession_trained_chara_data", True),
+        ):
+            section = pre_data.get(section_key)
+            if not isinstance(section, dict):
+                continue
+            summaries: dict[int, dict[str, Any]] = {}
+            for s_row in section.get("summary_user_info_array") or []:
+                if isinstance(s_row, dict):
+                    svid = int(s_row.get("viewer_id") or 0)
+                    if svid > 0:
+                        summaries[svid] = s_row
+            for list_key in ("succession_trained_chara_array", "trained_chara_array", "trained_chara"):
+                rows = section.get(list_key)
+                if not isinstance(rows, list):
+                    continue
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    vet = row["trained_chara"] if isinstance(row.get("trained_chara"), dict) else row
+                    tid = int(vet.get("trained_chara_id") or 0)
+                    vid = int(vet.get("viewer_id") or row.get("viewer_id") or 0)
+                    if tid > 0 and vid > 0:
+                        out.append((vid, tid, vet, is_event, summaries.get(vid)))
+        return out
+
+    @staticmethod
+    def _is_circle_member_viewer(viewer_id: int, acct: dict[str, Any], summary: dict[str, Any] | None) -> bool:
+        if viewer_id <= 0:
+            return False
+        circle_data = acct.get("circle_data") if isinstance(acct, dict) else None
+        my_circle_id = 0
+        if isinstance(circle_data, dict):
+            cinfo = circle_data.get("circle_info")
+            if isinstance(cinfo, dict):
+                my_circle_id = int(cinfo.get("circle_id") or 0)
+            for cu in circle_data.get("circle_user_array") or []:
+                if isinstance(cu, dict) and int(cu.get("viewer_id") or 0) == viewer_id:
+                    return True
+        if my_circle_id > 0 and isinstance(summary, dict):
+            sc = summary.get("circle_info")
+            if isinstance(sc, dict) and int(sc.get("circle_id") or 0) == my_circle_id:
+                return True
+        return False
+
+    @staticmethod
+    def _max_daily_rentals(acct: dict[str, Any], pre_data: dict[str, Any]) -> int:
+        best = 0
+        for src in (pre_data, acct):
+            if not isinstance(src, dict):
+                continue
+            cdef = src.get("common_define")
+            if isinstance(cdef, dict):
+                for key in ("new_single_mode_trained_chara_rental_max_num", "single_mode_trained_chara_rental_max_num"):
+                    val = int(cdef.get(key) or 0)
+                    if val > best:
+                        best = val
+            for key in ("single_mode_trained_chara_rental_max_num", "single_mode_rental_succession_max_num"):
+                val = int(src.get(key) or 0)
+                if val > best:
+                    best = val
+        return best if best > 0 else 5
 
     def _start_next_loop_career(self, *, previous_chara_id: int = 0) -> tuple[dict[str, Any] | None, str | None]:
         next_run = self._loop_run_index + 1
@@ -3607,7 +3797,12 @@ class MacroCareerRunner:
             return None, "Loop stopped: missing friend support card"
         p1 = int(blueprint.get("parent_id_1") or 0)
         p2 = int(blueprint.get("parent_id_2") or 0)
-        if p1 <= 0 or p2 <= 0:
+        has_rental_hint = (
+            int(blueprint.get("rental_viewer_id") or 0) > 0
+            or int(blueprint.get("rental_trained_chara_id") or 0) > 0
+            or int(blueprint.get("rental_slot") or 0) in (1, 2)
+        )
+        if (p1 <= 0 and p2 <= 0) or ((p1 <= 0 or p2 <= 0) and not has_rental_hint):
             return None, "Loop stopped: missing succession parents"
 
         with self._lock:
@@ -3770,34 +3965,143 @@ class MacroCareerRunner:
 
             rental_vid = int(blueprint.get("rental_viewer_id") or 0)
             rental_tid = int(blueprint.get("rental_trained_chara_id") or 0)
+            rental_slot = int(blueprint.get("rental_slot") or 0)
+            rental_card_id = int(blueprint.get("rental_card_id") or 0)
+            rental_saddles = [int(x) for x in (blueprint.get("rental_saddles") or [])]
+            rental_factors = [int(x) for x in (blueprint.get("rental_factors") or [])]
+            rental_is_circle = bool(blueprint.get("rental_is_circle_member", False))
+            rental_is_event = bool(blueprint.get("rental_is_event_rental", False))
             start_p1 = p1
             start_p2 = p2
+            used_rentals = 0
+            max_rentals = self._max_daily_rentals(acct, pre_data)
+            my_vid = int((acct.get("user_info") or {}).get("viewer_id") or 0) if isinstance(acct, dict) else 0
             raw_vets = acct.get("trained_chara_array") or acct.get("trained_chara")
+            need_rental = p1 <= 0 or p2 <= 0
+            own_ids: set[int] = set()
             if isinstance(raw_vets, list) and raw_vets:
-                own_ids = {
-                    int(row["trained_chara_id"])
-                    for row in raw_vets
-                    if isinstance(row, dict) and int(row.get("trained_chara_id") or 0) > 0
-                }
+                for row in raw_vets:
+                    if not isinstance(row, dict):
+                        continue
+                    tid_r = int(row.get("trained_chara_id") or 0)
+                    if tid_r <= 0:
+                        continue
+                    if int(row.get("is_saved", 1)) == 0:
+                        continue
+                    o_vid = int(row.get("owner_viewer_id") or 0)
+                    if o_vid > 0 and (my_vid <= 0 or o_vid != my_vid):
+                        continue
+                    r_vid = int(row.get("viewer_id") or 0)
+                    if r_vid > 0 and my_vid > 0 and r_vid != my_vid:
+                        continue
+                    own_ids.add(tid_r)
                 if p1 in own_ids and p2 in own_ids:
                     rental_vid = 0
                     rental_tid = 0
+                    rental_is_circle = False
+                    rental_is_event = False
+                    need_rental = False
                 else:
-                    used_rentals = int(
-                        pre_data.get("single_mode_rental_succession_num")
-                        or acct.get("single_mode_rental_succession_num")
-                        or 0
-                    )
-                    if used_rentals >= 5:
-                        return None, "Loop paused: daily friend parent borrows exhausted (5/5)"
-                    if rental_vid <= 0 or rental_tid <= 0:
-                        return None, "Loop paused: borrowed friend parent cannot be auto-rented"
-                    if p1 not in own_ids and p2 in own_ids:
-                        start_p1 = 0
-                        start_p2 = p2
-                    elif p2 not in own_ids and p1 in own_ids:
+                    need_rental = True
+            if need_rental:
+                if pre_data.get("single_mode_rental_succession_num") is not None:
+                    used_rentals = int(pre_data.get("single_mode_rental_succession_num") or 0)
+                else:
+                    used_rentals = int(acct.get("single_mode_rental_succession_num") or 0)
+                if used_rentals >= max_rentals:
+                    return None, f"Loop paused: daily friend parent borrows exhausted ({used_rentals}/{max_rentals})"
+                borrowed_pid = 0
+                if own_ids:
+                    if p1 in own_ids and p2 not in own_ids:
                         start_p1 = p1
                         start_p2 = 0
+                        borrowed_pid = p2
+                    elif p2 in own_ids and p1 not in own_ids:
+                        start_p1 = 0
+                        start_p2 = p2
+                        borrowed_pid = p1
+                    else:
+                        return None, "Loop paused: own succession parent is no longer in your roster"
+                elif p1 <= 0 and p2 > 0:
+                    start_p1 = 0
+                    start_p2 = p2
+                elif p2 <= 0 and p1 > 0:
+                    start_p1 = p1
+                    start_p2 = 0
+                elif rental_slot == 1:
+                    start_p1 = 0
+                    start_p2 = p2
+                    borrowed_pid = p1
+                elif rental_slot == 2:
+                    start_p1 = p1
+                    start_p2 = 0
+                    borrowed_pid = p2
+
+                has_rental_catalog = (
+                    isinstance(pre_data.get("succession_trained_chara_data"), dict)
+                    or isinstance(pre_data.get("event_succession_trained_chara_data"), dict)
+                )
+                candidates = self._extract_rental_candidates(pre_data)
+                matched_cand: tuple[int, int, dict[str, Any], bool, dict[str, Any] | None] | None = None
+                if candidates or has_rental_catalog:
+                    if rental_vid > 0 and rental_tid > 0:
+                        matched_cand = next((c for c in candidates if c[0] == rental_vid and c[1] == rental_tid), None)
+                    elif rental_vid > 0:
+                        by_vid = [c for c in candidates if c[0] == rental_vid]
+                        if rental_card_id > 0:
+                            by_vid = [c for c in by_vid if int(c[2].get("card_id") or 0) == rental_card_id]
+                        if rental_factors and by_vid:
+                            def _cand_factors(vet_obj: dict[str, Any]) -> list[int]:
+                                f_out = [
+                                    int(fi.get("factor_id") or 0)
+                                    for fi in (vet_obj.get("factor_info_array") or [])
+                                    if isinstance(fi, dict) and int(fi.get("factor_id") or 0) > 0
+                                ]
+                                if not f_out:
+                                    f_out = [
+                                        int(fr)
+                                        for fr in (vet_obj.get("factor_id_array") or [])
+                                        if not isinstance(fr, bool) and int(fr or 0) > 0
+                                    ]
+                                return sorted(f_out)
+
+                            by_fac = [c for c in by_vid if _cand_factors(c[2]) == rental_factors]
+                            if by_fac:
+                                by_vid = by_fac
+                            elif any(_cand_factors(c[2]) for c in by_vid):
+                                by_vid = []
+                        if len(by_vid) == 1:
+                            matched_cand = by_vid[0]
+                        elif len(by_vid) > 1:
+                            def _cand_score(c_item: tuple[int, int, dict[str, Any], bool, dict[str, Any] | None]) -> int:
+                                sc = 0
+                                vet_c = c_item[2]
+                                if rental_saddles and isinstance(vet_c.get("win_saddle_id_array"), list):
+                                    s_set = {int(x) for x in vet_c["win_saddle_id_array"] if not isinstance(x, bool) and int(x) > 0}
+                                    if sorted(s_set) == rental_saddles:
+                                        sc += 10
+                                return sc
+                            matched_cand = max(by_vid, key=_cand_score)
+                    elif rental_tid > 0 or borrowed_pid > 0:
+                        target_tid = rental_tid if rental_tid > 0 else borrowed_pid
+                        by_tid = [c for c in candidates if c[1] == target_tid]
+                        if rental_card_id > 0:
+                            by_tid = [c for c in by_tid if int(c[2].get("card_id") or 0) == rental_card_id]
+                        if len(by_tid) == 1:
+                            matched_cand = by_tid[0]
+                    if matched_cand is None:
+                        return None, "Loop paused: borrowed friend parent is no longer available"
+                    rental_vid = matched_cand[0]
+                    rental_tid = matched_cand[1]
+                    rental_is_event = matched_cand[3]
+                    rental_is_circle = self._is_circle_member_viewer(rental_vid, acct, matched_cand[4]) or rental_is_circle
+                    if isinstance(self._loop_blueprint, dict):
+                        self._loop_blueprint["rental_viewer_id"] = rental_vid
+                        self._loop_blueprint["rental_trained_chara_id"] = rental_tid
+                        self._loop_blueprint["rental_is_circle_member"] = rental_is_circle
+                        self._loop_blueprint["rental_is_event_rental"] = rental_is_event
+                if rental_vid <= 0 or rental_tid <= 0:
+                    return None, "Loop paused: borrowed friend parent cannot be auto-rented"
 
             items = acct.get("item_list") or acct.get("user_item_array") or []
             current_money = item_count(items, 59)
@@ -3806,8 +4110,8 @@ class MacroCareerRunner:
             succ_rp = self._compute_succession_rank_point(
                 int(blueprint["card_id"]),
                 acct,
-                p1,
-                p2,
+                start_p1,
+                start_p2,
                 pre_data=pre_data,
                 rental_vid=rental_vid,
                 rental_tid=rental_tid,
@@ -3832,23 +4136,32 @@ class MacroCareerRunner:
             now_srv_start = float(srv_now_fn()) if callable(srv_now_fn) else time.time()
             tp_info = self._live_tp_info(tp_info, now_srv_start)
             current_tp = int(tp_info.get("current_tp") or 0)
-            start_res = start_fn(
-                card_id=int(blueprint["card_id"]),
-                support_card_ids=list(blueprint["support_card_ids"]),
-                friend_viewer_id=friend_vid,
-                friend_card_id=friend_scid,
-                parent_id_1=start_p1,
-                parent_id_2=start_p2,
-                scenario_id=int(blueprint.get("scenario_id") or self._scenario_id or 5),
-                deck_id=int(blueprint.get("deck_id") or 1),
-                use_tp=use_tp,
-                tp_info=tp_info,
-                current_money=current_money,
-                succession_rank_point=succ_rp,
-                rental_viewer_id=rental_vid,
-                rental_trained_chara_id=rental_tid,
-                running_style=running_style,
-            )
+            start_kwargs: dict[str, Any] = {
+                "card_id": int(blueprint["card_id"]),
+                "support_card_ids": list(blueprint["support_card_ids"]),
+                "friend_viewer_id": friend_vid,
+                "friend_card_id": friend_scid,
+                "parent_id_1": start_p1,
+                "parent_id_2": start_p2,
+                "scenario_id": int(blueprint.get("scenario_id") or self._scenario_id or 5),
+                "deck_id": int(blueprint.get("deck_id") or 1),
+                "use_tp": use_tp,
+                "tp_info": tp_info,
+                "current_money": current_money,
+                "succession_rank_point": succ_rp,
+                "rental_viewer_id": rental_vid,
+                "rental_trained_chara_id": rental_tid,
+                "running_style": running_style,
+            }
+            if rental_is_circle or rental_is_event:
+                start_kwargs["rental_is_circle_member"] = rental_is_circle
+                start_kwargs["rental_is_event_rental"] = rental_is_event
+            try:
+                start_res = start_fn(**start_kwargs)
+            except _state_recovery_error_cls() as start_exc:
+                if rental_vid > 0 and _is_skill_rejection(start_exc):
+                    return None, f"Loop paused: borrowed friend parent could not be rented (rc={getattr(start_exc, 'code', '?')})"
+                raise
             with self._lock:
                 self._api_calls += 1
 
@@ -3861,13 +4174,23 @@ class MacroCareerRunner:
                 new_chara = fresh_state.get("chara_info") if isinstance(fresh_state.get("chara_info"), dict) else {}
                 if acct:
                     updated_acct = dict(acct)
+                    if rental_vid > 0 and "single_mode_rental_succession_num" not in fresh_state:
+                        updated_acct["single_mode_rental_succession_num"] = used_rentals + 1
                     if isinstance(new_chara, dict) and int(new_chara.get("single_mode_chara_id") or 0) > 0:
                         updated_acct["single_mode_chara_light"] = {
                             "single_mode_chara_id": int(new_chara.get("single_mode_chara_id") or 0),
                             "card_id": int(new_chara.get("card_id") or blueprint["card_id"]),
                             "scenario_id": int(new_chara.get("scenario_id") or self._scenario_id),
                             "turn": int(new_chara.get("turn") or 1),
+                            "succession_trained_chara_id_1": new_chara.get("succession_trained_chara_id_1", start_p1),
+                            "succession_trained_chara_id_2": new_chara.get("succession_trained_chara_id_2", start_p2),
                         }
+                        if rental_tid > 0:
+                            rental = selected_rental(pre_data, rental_vid, rental_tid)
+                            updated_acct["single_mode_chara_light"]["rental_succession_trained_chara"] = rental or {
+                                "viewer_id": rental_vid, "trained_chara_id": rental_tid,
+                            }
+                        updated_acct["add_trained_chara_array"] = fresh_state.get("add_trained_chara_array") or []
                     if isinstance(fresh_state.get("tp_info"), dict):
                         updated_acct["tp_info"] = dict(fresh_state["tp_info"])
                     elif isinstance(tp_info, dict):

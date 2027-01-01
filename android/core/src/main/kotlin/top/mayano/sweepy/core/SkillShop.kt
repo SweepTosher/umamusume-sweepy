@@ -290,6 +290,7 @@ class SkillShop(payload: Map<String, Any?>) {
         for (entries in groups.values) {
             val owned = ctx.ownedByGroup[entries[0].groupId]
             val ownedRate = owned?.groupRate ?: 0
+            if (ownedRate < 0) continue
             val anyHint = entries.any { hintLevel(it) > 0 }
             val anyInnate = entries.any { it.skillId in ctx.innate }
             if (!anyHint && !anyInnate) continue
@@ -376,7 +377,7 @@ class SkillShop(payload: Map<String, Any?>) {
             val owned = ctx.ownedByGroup[gid]
             val ownedRate = owned?.groupRate ?: 0
             val targetRate = target.groupRate
-            if (targetRate <= ownedRate) continue
+            if (ownedRate < 0 || targetRate <= ownedRate) continue
             val anyHint = entries.any { hintLevel(it) > 0 }
             val anyInnate = entries.any { it.skillId in ctx.innate }
             if (!anyHint && !anyInnate) continue

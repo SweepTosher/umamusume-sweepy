@@ -1971,6 +1971,8 @@ class UmaClient:
         succession_rank_point: int = 0,
         rental_viewer_id: int = 0,
         rental_trained_chara_id: int = 0,
+        rental_is_circle_member: bool = False,
+        rental_is_event_rental: bool = False,
         difficulty_id: int = 0,
         difficulty: int = 0,
         is_boost: int = 0,
@@ -2000,8 +2002,8 @@ class UmaClient:
                 "rental_succession_trained_chara": {
                     "viewer_id": int(rental_viewer_id),
                     "trained_chara_id": int(rental_trained_chara_id),
-                    "is_circle_member": False,
-                    "is_event_rental": False,
+                    "is_circle_member": bool(rental_is_circle_member),
+                    "is_event_rental": bool(rental_is_event_rental),
                 },
                 "scenario_id": int(scenario_id),
                 "selected_difficulty_info": {

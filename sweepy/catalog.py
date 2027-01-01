@@ -127,6 +127,26 @@ def _extract_win_saddles(row: Any) -> list[int]:
     return out
 
 
+def selected_rental(src: dict[str, Any], viewer: int, tid: int) -> dict[str, Any] | None:
+    if viewer <= 0 or tid <= 0:
+        return None
+    for field in ("succession_trained_chara_data", "event_succession_trained_chara_data"):
+        rows = src.get(field)
+        if isinstance(rows, dict):
+            rows = rows.get("succession_trained_chara_array") or rows.get("trained_chara_array") or rows.get("trained_chara")
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            vet = row["trained_chara"] if isinstance(row.get("trained_chara"), dict) else row
+            if (_as_int(vet.get("viewer_id") or row.get("viewer_id")) == viewer
+                    and _as_int(vet.get("trained_chara_id")) == tid
+                    and isinstance(vet.get("win_saddle_id_array"), list)):
+                return {"viewer_id": viewer, "trained_chara_id": tid, "win_saddle_id_array": _extract_win_saddles(vet)}
+    return None
+
+
 def _extract_grandparents(parent_row: Any) -> list[dict[str, Any]]:
     if not isinstance(parent_row, dict):
         return []
@@ -388,6 +408,53 @@ class Catalog:
     ) -> int:
         return calc_succession_rank_point(card_id, parent_1, parent_2, public_dir=self.public_dir)
 
+    def _g1_wins(self, row: dict[str, Any]) -> list[int]:
+        races = self.parent_raw.get("g1_saddle_races", {})
+        return sorted({races[str(s)] for s in _extract_win_saddles(row) if str(s) in races})
+
+    def _parent_g1_wins(
+        self, chara: dict[str, Any], account: dict[str, Any], career: dict[str, Any],
+    ) -> list[list[int] | None]:
+        ids = [_as_int(chara.get(f"succession_trained_chara_id_{n}")) for n in (1, 2)]
+        rental = (chara.get("rental_succession_trained_chara") or career.get("rental_succession_trained_chara")
+                  or account.get("rental_succession_trained_chara"))
+        rental = rental if isinstance(rental, dict) else {}
+        tid = _as_int(rental.get("trained_chara_id"))
+        viewer = _as_int(rental.get("viewer_id"))
+        slot = None
+        if tid > 0:
+            if 0 in ids:
+                slot = ids.index(0)
+            elif tid in ids:
+                slot = ids.index(tid)
+        wins: list[list[int] | None] = [None, None]
+        if slot is not None and isinstance(rental.get("win_saddle_id_array"), list):
+            wins[slot] = self._g1_wins(rental)
+        for src in (career, account):
+            for field in ("add_trained_chara_array", "trained_chara_array", "trained_chara"):
+                rows = src.get(field)
+                if not isinstance(rows, list):
+                    continue
+                for vet in rows:
+                    if not isinstance(vet, dict) or not isinstance(vet.get("win_saddle_id_array"), list):
+                        continue
+                    key = _as_int(vet.get("trained_chara_id"))
+                    for i, target in enumerate(ids):
+                        if wins[i] is not None:
+                            continue
+                        if i == slot:
+                            original = (_as_int(vet.get("owner_viewer_id")), _as_int(vet.get("owner_trained_chara_id")))
+                            if not viewer or ((viewer, tid) != original and (key != tid or _as_int(vet.get("viewer_id")) != viewer)):
+                                continue
+                        elif target <= 0 or key != target or (i == 1 and target == ids[0] and slot is None):
+                            continue
+                        wins[i] = self._g1_wins(vet)
+            if slot is not None and wins[slot] is None:
+                row = selected_rental(src, viewer, tid)
+                if row:
+                    wins[slot] = self._g1_wins(row)
+        return wins
+
     def format_account_status(
         self,
         raw_data: dict[str, Any],
@@ -403,13 +470,13 @@ class Catalog:
         gm_preview: dict[str, Any] | None = None
         raw_rh = None
         wire_race_history: list[dict[str, int]] = []
-        if isinstance(career_data, dict):
-            inner = unwrap_data(career_data)
+        inner = unwrap_data(career_data)
+        if inner:
             if not isinstance(inner.get("chara_info"), dict):
                 for wrap_k in ("single_mode_load_common", "single_mode_start_common"):
                     wrapped = inner.get(wrap_k)
                     if isinstance(wrapped, dict) and isinstance(wrapped.get("chara_info"), dict):
-                        inner = wrapped
+                        inner = {**inner, **wrapped}
                         break
             if isinstance(inner.get("chara_info"), dict):
                 details = inner["chara_info"]
@@ -483,6 +550,9 @@ class Catalog:
                 "scenario_id": scen_id,
                 "scenario_label": scenario_label(scen_id) if scen_id > 0 else "",
             }
+            career_out["parent_g1_wins"] = self._parent_g1_wins(career_src, data, inner)
+            if isinstance(inner.get("win_saddle_id_array"), list):
+                career_out["won_g1s"] = self._g1_wins(inner)
             stats = {
                 name: _as_int(career_src[key], 0)
                 for name, key in (

@@ -63,10 +63,67 @@ object UmaDumpExport {
         return linkedMapOf("chara_info" to info)
     }
 
+    private val PRIVATE_KEY_MARKERS = listOf(
+        "authkey", "sessionticket", "deviceid", "udid", "steamid", "accesstoken", "refreshtoken",
+    )
+    private val PRIVATE_EXACT_KEYS = setOf(
+        "auth_key", "session_ticket", "device_id", "udid", "steam_id", "access_token", "refresh_token", "adid",
+    )
+
+    private fun scrubSecrets(value: Any?): Any? = when (value) {
+        is Map<*, *> -> {
+            val out = LinkedHashMap<String, Any?>()
+            for ((k, v) in value) {
+                val ks = k?.toString() ?: continue
+                val kl = ks.lowercase()
+                val compact = kl.replace("_", "").replace("-", "")
+                if (kl in PRIVATE_EXACT_KEYS || PRIVATE_KEY_MARKERS.any { it in compact }) continue
+                out[ks] = scrubSecrets(v)
+            }
+            out
+        }
+        is List<*> -> value.map { scrubSecrets(it) }
+        else -> value
+    }
+
+    fun buildVeteransExport(rawAccount: Map<String, Any?>?): List<LinkedHashMap<String, Any?>> {
+        val data = JsonCodec.asMap(rawAccount?.get("data")) ?: rawAccount ?: emptyMap()
+        val rawVets = JsonCodec.asList(data["trained_chara_array"] ?: data["trained_chara"]).orEmpty()
+        val accountVid = JsonCodec.asLong(JsonCodec.asMap(data["user_info"])?.get("viewer_id"), 0L)
+        val favByTid = HashMap<Long, Pair<Int, String>>()
+        for (item in JsonCodec.asList(data["trained_chara_favorite_array"]).orEmpty()) {
+            val fav = JsonCodec.asMap(item) ?: continue
+            val ftid = JsonCodec.asLong(fav["trained_chara_id"], 0L)
+            if (ftid <= 0L) continue
+            val iconType = JsonCodec.asInt(fav["icon_type"] ?: fav["type"], 0)
+            val memo = fav["memo"]?.toString() ?: ""
+            favByTid[ftid] = iconType to memo
+        }
+        val out = ArrayList<LinkedHashMap<String, Any?>>()
+        for (item in rawVets) {
+            val vet = JsonCodec.asMap(item) ?: continue
+            val tid = JsonCodec.asLong(vet["trained_chara_id"], 0L)
+            if (tid <= 0L) continue
+            if (JsonCodec.asLongOrNull(vet["is_saved"]) == 0L) continue
+            val ownerVid = JsonCodec.asLong(vet["owner_viewer_id"], 0L)
+            val vetVid = JsonCodec.asLong(vet["viewer_id"], 0L).takeIf { it > 0L } ?: accountVid
+            if (ownerVid > 0L && vetVid > 0L && ownerVid != vetVid) continue
+            @Suppress("UNCHECKED_CAST")
+            val cleaned = scrubSecrets(vet) as? LinkedHashMap<String, Any?> ?: continue
+            favByTid[tid]?.let { (iconType, memo) ->
+                if (!cleaned.containsKey("icon_type")) cleaned["icon_type"] = iconType
+                if (!cleaned.containsKey("memo")) cleaned["memo"] = memo
+            }
+            out.add(cleaned)
+        }
+        return out
+    }
+
     fun exportFilename(
         chara: Map<String, Any?>?,
         name: String? = null,
         moment: LocalDateTime = LocalDateTime.now(),
+        suffix: String = "",
     ): String {
         val label = name ?: chara?.get("name")?.toString()
         val cardId = JsonCodec.asLongOrNull(chara?.get("card_id"))
@@ -75,8 +132,27 @@ object UmaDumpExport {
             .trim('.', '_')
             .take(80)
             .ifEmpty { fallback }
-        return "${cleaned}_${moment.format(TS_FMT)}.json"
+        val suf = if (suffix.isNotEmpty()) "_${SPACE_RE.replace(UNSAFE_RE.replace(suffix, "").trim(), "_").trim('.', '_')}" else ""
+        return "${cleaned}${suf}_${moment.format(TS_FMT)}.json"
     }
+}
+
+internal fun selectedRental(src: Map<String, Any?>, viewer: Long, tid: Long): Map<String, Any?>? {
+    if (viewer <= 0 || tid <= 0) return null
+    for (field in listOf("succession_trained_chara_data", "event_succession_trained_chara_data")) {
+        val section = JsonCodec.asMap(src[field])
+        val pool = section?.get("succession_trained_chara_array") ?: section?.get("trained_chara_array")
+            ?: section?.get("trained_chara") ?: src[field]
+        for (item in JsonCodec.asList(pool).orEmpty()) {
+            val row = JsonCodec.asMap(item) ?: continue
+            val vet = JsonCodec.asMap(row["trained_chara"]) ?: row
+            val owner = JsonCodec.asLong(vet["viewer_id"]).takeIf { it > 0 } ?: JsonCodec.asLong(row["viewer_id"])
+            if (owner == viewer && JsonCodec.asLong(vet["trained_chara_id"]) == tid && vet["win_saddle_id_array"] is List<*>) {
+                return mapOf("viewer_id" to viewer, "trained_chara_id" to tid, "win_saddle_id_array" to vet["win_saddle_id_array"])
+            }
+        }
+    }
+    return null
 }
 
 class Catalog(assets: AssetSource) {
@@ -349,6 +425,53 @@ class Catalog(assets: AssetSource) {
         )
     }
 
+    private fun g1Wins(row: Map<String, Any?>): List<Int> {
+        val races = JsonCodec.asMap(parentRaw["g1_saddle_races"]) ?: return emptyList()
+        return JsonCodec.asList(row["win_saddle_id_array"]).orEmpty()
+            .mapNotNull { JsonCodec.asLongOrNull(races[JsonCodec.asInt(it).toString()])?.toInt() }
+            .distinct().sorted()
+    }
+
+    private fun parentG1Wins(
+        chara: Map<String, Any?>, account: Map<String, Any?>, career: Map<String, Any?>,
+    ): List<List<Int>?> {
+        val ids = (1..2).map { JsonCodec.asLong(chara["succession_trained_chara_id_$it"]) }
+        val rental = JsonCodec.asMap(chara["rental_succession_trained_chara"])
+            ?: JsonCodec.asMap(career["rental_succession_trained_chara"])
+            ?: JsonCodec.asMap(account["rental_succession_trained_chara"]).orEmpty()
+        val tid = JsonCodec.asLong(rental["trained_chara_id"])
+        val viewer = JsonCodec.asLong(rental["viewer_id"])
+        val slot = when {
+            tid <= 0 -> -1
+            0L in ids -> ids.indexOf(0L)
+            else -> ids.indexOf(tid)
+        }
+        val wins = mutableListOf<List<Int>?>(null, null)
+        if (slot >= 0 && rental["win_saddle_id_array"] is List<*>) wins[slot] = g1Wins(rental)
+        for (src in listOf(career, account)) {
+            for (field in listOf("add_trained_chara_array", "trained_chara_array", "trained_chara")) {
+                for (item in JsonCodec.asList(src[field]).orEmpty()) {
+                    val vet = JsonCodec.asMap(item) ?: continue
+                    if (vet["win_saddle_id_array"] !is List<*>) continue
+                    val key = JsonCodec.asLong(vet["trained_chara_id"])
+                    for ((i, target) in ids.withIndex()) {
+                        if (wins[i] != null) continue
+                        if (i == slot) {
+                            val original = JsonCodec.asLong(vet["owner_viewer_id"]) == viewer &&
+                                JsonCodec.asLong(vet["owner_trained_chara_id"]) == tid
+                            if (viewer <= 0 || (!original && (key != tid || JsonCodec.asLong(vet["viewer_id"]) != viewer))) continue
+                        } else if (target <= 0 || key != target || (i == 1 && target == ids[0] && slot < 0)) continue
+                        wins[i] = g1Wins(vet)
+                    }
+                }
+            }
+            if (slot >= 0 && wins[slot] == null) {
+                selectedRental(src, viewer, tid)?.let { wins[slot] = g1Wins(it) }
+            }
+        }
+        return wins
+    }
+
     fun formatAccountStatus(rawData: Map<String, Any?>, careerData: Map<String, Any?>? = null): LinkedHashMap<String, Any?> {
         val data = StateStripper.unwrapData(rawData)
         val userInfo = JsonCodec.asMap(data["user_info"]) ?: emptyMap()
@@ -361,13 +484,13 @@ class Catalog(assets: AssetSource) {
         var gmPreview: LinkedHashMap<String, Any?>? = null
         var hasRaceHistory = false
         val wireRaceHistory = mutableListOf<LinkedHashMap<String, Int>>()
+        var inner: Map<String, Any?> = StateStripper.unwrapData(careerData)
         if (careerData != null) {
-            var inner: Map<String, Any?> = StateStripper.unwrapData(careerData)
             if (JsonCodec.asMap(inner["chara_info"]) == null) {
                 for (wrapKey in listOf("single_mode_load_common", "single_mode_start_common")) {
                     val wrapped = JsonCodec.asMap(inner[wrapKey])
                     if (wrapped != null && JsonCodec.asMap(wrapped["chara_info"]) != null) {
-                        inner = wrapped
+                        inner = inner + wrapped
                         break
                     }
                 }
@@ -457,6 +580,8 @@ class Catalog(assets: AssetSource) {
                 "scenario_id" to scenId,
                 "scenario_label" to if (scenId > 0) scenarioLabel(scenId) else "",
             ).apply {
+                put("parent_g1_wins", parentG1Wins(careerSrc, data, inner))
+                if (inner["win_saddle_id_array"] is List<*>) put("won_g1s", g1Wins(inner))
                 val stats = linkedMapOf<String, Int>()
                 for ((name, key) in listOf(
                     "hp" to "vital", "max_hp" to "max_vital", "mood" to "motivation",

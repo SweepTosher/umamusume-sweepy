@@ -46,7 +46,7 @@ class SweepyEngine(
     val uqlUrl: String = resolveUqlUrl(),
     val updateService: UpdateService = NoOpUpdateService,
     val bridgeToken: String = "",
-    val appVersion: String = "7.2",
+    val appVersion: String = "8",
     var onRunnerStateChanged: ((Boolean) -> Unit)? = null,
 ) : Closeable {
     val bootId: String = PrivateFiles.randomHex(16)
@@ -54,7 +54,7 @@ class SweepyEngine(
         get() = if (updateService !== NoOpUpdateService) {
             updateService.buildInfo.normalizedVersion
         } else {
-            ReleaseVersion.stripPrefix(appVersion).ifEmpty { "7.2" }
+            ReleaseVersion.stripPrefix(appVersion).ifEmpty { "8" }
         }
     val catalog = Catalog(assets)
     @Volatile internal var dailyRaces = newDailies()
@@ -524,7 +524,10 @@ class SweepyEngine(
             JsonCodec.asLong(prevCar["single_mode_chara_id"]) > 0 &&
             prevCar["single_mode_chara_id"] == nextCar["single_mode_chara_id"]
         ) {
-            val keys = mutableListOf("aptitudes", "mandatory_turns", "race_history", "support_card_ids")
+            val keys = mutableListOf("aptitudes", "mandatory_turns", "race_history", "support_card_ids", "won_g1s")
+            val priorWins = JsonCodec.asList(prevCar["parent_g1_wins"])
+            nextCar["parent_g1_wins"] = JsonCodec.asList(nextCar["parent_g1_wins"]).orEmpty()
+                .mapIndexed { i, wins -> wins ?: priorWins?.getOrNull(i) }
             if (prevCar["turn"] == nextCar["turn"]) {
                 keys.add("gm")
                 JsonCodec.asMap(prevCar["stats"])?.let { stats ->
@@ -1776,6 +1779,21 @@ class SweepyEngine(
         return LinkedHashMap(exp).apply { put("ok", true) }
     }
 
+    fun veteransExport(refresh: Boolean = false): LinkedHashMap<String, Any?> {
+        if (refresh) veteranRoster(refresh = true)
+        val (uma, account) = synchronized(stateLock) {
+            client to rawAccountData?.let { LinkedHashMap(it) }
+        }
+        check(uma != null && account != null) { "Not logged in" }
+        val payload = UmaDumpExport.buildVeteransExport(account)
+        return linkedMapOf(
+            "ok" to true,
+            "json" to payload,
+            "filename" to UmaDumpExport.exportFilename(null, name = "trained_chara_data", suffix = "umadump"),
+            "count" to payload.size,
+        )
+    }
+
     override fun close() {
         markAuthRestoreSettled()
         runCatching { updateService.close() }
@@ -2204,6 +2222,19 @@ class LocalHttpServer(
                         val exp = engine.finalTurnExport()
                         if (query["download"] == "1") {
                             val safeName = (exp["filename"] ?: "umadump.json").toString().replace("\"", "").replace(";", "")
+                            val bytes = JsonCodec.encodePretty(exp["json"]).toByteArray(Charsets.UTF_8)
+                            buildHttpResponse(
+                                200, "OK", "application/json; charset=utf-8", bytes,
+                                extraHeaders = mapOf("Content-Disposition" to "attachment; filename=\"$safeName\""),
+                            )
+                        } else {
+                            jsonResponse(200, exp)
+                        }
+                    }
+                    "/api/export/veterans" -> {
+                        val exp = engine.veteransExport(refresh = query["fresh"] == "1")
+                        if (query["download"] == "1") {
+                            val safeName = (exp["filename"] ?: "trained_chara_data_umadump.json").toString().replace("\"", "").replace(";", "")
                             val bytes = JsonCodec.encodePretty(exp["json"]).toByteArray(Charsets.UTF_8)
                             buildHttpResponse(
                                 200, "OK", "application/json; charset=utf-8", bytes,

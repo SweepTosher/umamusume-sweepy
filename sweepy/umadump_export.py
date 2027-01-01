@@ -251,20 +251,49 @@ def build_veterans_export(
     raw_account: Mapping[str, Any] | None,
     *,
     exported_at: str | None = None,
-) -> dict[str, Any]:
+) -> list[dict[str, Any]]:
+    del exported_at
     data = _unwrap_data(raw_account)
     raw_vets = data.get("trained_chara_array")
     if not isinstance(raw_vets, list):
         alt = data.get("trained_chara")
         raw_vets = alt if isinstance(alt, list) else []
+    user_info = data.get("user_info")
+    account_vid = _int(user_info.get("viewer_id")) if isinstance(user_info, Mapping) else None
+    fav_by_tid: dict[int, tuple[int, str]] = {}
     raw_favs = data.get("trained_chara_favorite_array")
-    favs = raw_favs if isinstance(raw_favs, list) else []
-    return {
-        "schema": "sweepy-umadump-veterans-v1",
-        "exported_at": exported_at or _iso_now(),
-        "trained_chara_array": scrub_export_secrets(raw_vets),
-        "trained_chara_favorite_array": scrub_export_secrets(favs),
-    }
+    if isinstance(raw_favs, list):
+        for fav in raw_favs:
+            if not isinstance(fav, Mapping):
+                continue
+            ftid = _int(fav.get("trained_chara_id"))
+            if ftid is None or ftid <= 0:
+                continue
+            icon_type = _int(fav.get("icon_type")) or _int(fav.get("type")) or 0
+            memo = str(fav.get("memo") or "")
+            fav_by_tid[ftid] = (icon_type, memo)
+    out: list[dict[str, Any]] = []
+    for vet in raw_vets:
+        if not isinstance(vet, Mapping):
+            continue
+        tid = _int(vet.get("trained_chara_id"))
+        if tid is None or tid <= 0:
+            continue
+        if _int(vet.get("is_saved")) == 0:
+            continue
+        owner_vid = _int(vet.get("owner_viewer_id")) or 0
+        vet_vid = _int(vet.get("viewer_id")) or account_vid or 0
+        if owner_vid > 0 and vet_vid > 0 and owner_vid != vet_vid:
+            continue
+        cleaned = scrub_export_secrets(vet)
+        if not isinstance(cleaned, dict):
+            continue
+        if tid in fav_by_tid:
+            icon_type, memo = fav_by_tid[tid]
+            cleaned.setdefault("icon_type", icon_type)
+            cleaned.setdefault("memo", memo)
+        out.append(cleaned)
+    return out
 
 
 def build_career_archive_export(

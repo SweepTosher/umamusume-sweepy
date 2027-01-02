@@ -1,6 +1,6 @@
 # Headless Uma bot and account utilities for PC and Android.
 
-> Reverted back to scoremaxxer training for a few days. I'm going against rappy.
+> Fixed bug where some users had issues logging in
 
 ## Install
 

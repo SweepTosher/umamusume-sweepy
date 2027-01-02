@@ -63,10 +63,10 @@ def item_count(items: Any, item_id: int) -> int:
     return 0
 
 
-_LINEAGE_CACHE: dict[Path, tuple[dict[int, int], dict[int, frozenset[int]], frozenset[int]]] = {}
+_LINEAGE_CACHE: dict[Path, tuple[dict[int, int], dict[int, frozenset[int]], dict[int, int]]] = {}
 
 
-def _load_lineage_tables(public_dir: Path | str | None = None) -> tuple[dict[int, int], dict[int, frozenset[int]], frozenset[int]]:
+def _load_lineage_tables(public_dir: Path | str | None = None) -> tuple[dict[int, int], dict[int, frozenset[int]], dict[int, int]]:
     if public_dir is None:
         resolved = Path(__file__).resolve().parent.parent / "public"
     else:
@@ -89,19 +89,26 @@ def _load_lineage_tables(public_dir: Path | str | None = None) -> tuple[dict[int
             cid = _as_int(k, 0)
             if cid > 0 and isinstance(v, list):
                 groups[cid] = frozenset(_as_int(x, 0) for x in v if _as_int(x, 0) > 0)
-    g1_ids: set[int] = set()
+    g1_groups: dict[int, int] = {}
+    raw_g1_groups = raw.get("g1_groups")
+    if isinstance(raw_g1_groups, dict):
+        for k, v in raw_g1_groups.items():
+            si = _as_int(k, 0)
+            gi = _as_int(v, 0)
+            if si > 0 and gi > 0:
+                g1_groups[si] = gi
     raw_g1 = raw.get("g1")
     if isinstance(raw_g1, dict):
         for k in raw_g1.keys():
-            gi = _as_int(k, 0)
-            if gi > 0:
-                g1_ids.add(gi)
+            si = _as_int(k, 0)
+            if si > 0 and si not in g1_groups:
+                g1_groups[si] = si
     elif isinstance(raw_g1, list):
         for k in raw_g1:
-            gi = _as_int(k, 0)
-            if gi > 0:
-                g1_ids.add(gi)
-    tables = (points, groups, frozenset(g1_ids))
+            si = _as_int(k, 0)
+            if si > 0 and si not in g1_groups:
+                g1_groups[si] = si
+    tables = (points, groups, g1_groups)
     _LINEAGE_CACHE[resolved] = tables
     return tables
 
@@ -176,7 +183,7 @@ def calc_succession_rank_point(
     parent_2: dict[str, Any] | None,
     public_dir: Path | str | None = None,
 ) -> int:
-    points, groups, g1_set = _load_lineage_tables(public_dir)
+    points, groups, g1_groups = _load_lineage_tables(public_dir)
     trainee_cid = _chara_id_from_card(card_id)
 
     def _rel2(a: int, b: int) -> int:
@@ -199,10 +206,11 @@ def calc_succession_rank_point(
         return sum(points.get(r, 0) for r in ga if r in gb and r in gc)
 
     def _saddle_pts(wins_a: list[int], wins_b: list[int]) -> int:
-        if not wins_a or not wins_b or not g1_set:
+        if not wins_a or not wins_b or not g1_groups:
             return 0
-        b_set = set(wins_b)
-        return sum(3 for w in wins_a if w in b_set and w in g1_set)
+        a_groups = {g1_groups[w] for w in wins_a if w in g1_groups}
+        b_groups = {g1_groups[w] for w in wins_b if w in g1_groups}
+        return 3 * len(a_groups & b_groups)
 
     total = 0
     p1_cid = 0

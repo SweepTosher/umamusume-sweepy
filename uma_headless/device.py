@@ -64,7 +64,7 @@ def _read_small_sys_text(path: Path, limit: int = 4096) -> str:
     return _clean_text(raw.decode("utf-8", errors="ignore"), limit=limit)
 
 
-def derive_portable_device_id() -> str:
+def derive_portable_device_id(scope: str | None = None) -> str:
     parts: list[str] = []
     if platform.system() == "Linux":
         for sys_path in (
@@ -84,6 +84,8 @@ def derive_portable_device_id() -> str:
             parts.append(f"host:{sysname}:{node}:{mach}")
         else:
             return secrets.token_hex(20)
+    if scope:
+        parts.append(f"scope:{scope}")
     return hashlib.sha1("\x1f".join(parts).encode("utf-8")).hexdigest()
 
 
@@ -116,7 +118,12 @@ def _local_ip() -> str:
         sock.close()
 
 
-def runtime_device_fields(udid: str, device_id: str | None = None) -> dict[str, Any]:
+def runtime_device_fields(
+    udid: str,
+    device_id: str | None = None,
+    *,
+    scope: str | None = None,
+) -> dict[str, Any]:
     try:
         normalized_udid = str(uuid.UUID(str(udid).strip()))
     except (ValueError, TypeError, AttributeError) as exc:
@@ -124,7 +131,7 @@ def runtime_device_fields(udid: str, device_id: str | None = None) -> dict[str, 
     _ = normalized_udid
 
     if device_id is None or str(device_id).strip() == "":
-        resolved_device_id = derive_portable_device_id()
+        resolved_device_id = derive_portable_device_id(scope=scope)
     else:
         resolved_device_id = str(device_id).strip().lower()
         if not _DEVICE_ID_RE.fullmatch(resolved_device_id):

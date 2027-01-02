@@ -167,7 +167,7 @@ class Catalog(assets: AssetSource) {
     val skillEvoTable: Map<String, Any?>?
     private val lineagePoints: Map<Int, Int>
     private val lineageGroups: Map<Int, Set<Int>>
-    private val lineageG1: Set<Int>
+    private val lineageG1Groups: Map<Int, Int>
 
     init {
         val namesRaw = assets.readText("data/chara_names.json")?.let {
@@ -210,11 +210,11 @@ class Catalog(assets: AssetSource) {
         }
         parentValidTurnPrograms = turnMap
 
-        skillShop = assets.readText("skill_catalog.json")?.let { txt ->
-            runCatching { SkillShop(JsonCodec.decodeMap(txt)) }.getOrNull()
-        }
         skillEvoTable = assets.readText("skill_evo.json")?.let { txt ->
             runCatching { JsonCodec.decodeMap(txt) }.getOrNull()
+        }
+        skillShop = assets.readText("skill_catalog.json")?.let { txt ->
+            runCatching { SkillShop(JsonCodec.decodeMap(txt), skillEvoTable) }.getOrNull()
         }
         val lineageRaw = assets.readText("data/lineage.json")?.let { txt ->
             runCatching { JsonCodec.decodeMap(txt) }.getOrNull()
@@ -234,19 +234,24 @@ class Catalog(assets: AssetSource) {
             }
         }
         lineageGroups = grps
-        val g1Set = HashSet<Int>()
+        val g1Groups = HashMap<Int, Int>()
+        JsonCodec.asMap(lineageRaw["g1_groups"])?.forEach { (k, v) ->
+            val si = k.toIntOrNull() ?: 0
+            val gi = JsonCodec.asInt(v, 0)
+            if (si > 0 && gi > 0) g1Groups[si] = gi
+        }
         val g1Raw = lineageRaw["g1"]
         when (g1Raw) {
             is Map<*, *> -> g1Raw.keys.forEach { k ->
-                val gi = k?.toString()?.toIntOrNull() ?: 0
-                if (gi > 0) g1Set.add(gi)
+                val si = k?.toString()?.toIntOrNull() ?: 0
+                if (si > 0 && !g1Groups.containsKey(si)) g1Groups[si] = si
             }
             is List<*> -> g1Raw.forEach { item ->
-                val gi = JsonCodec.asInt(item, 0)
-                if (gi > 0) g1Set.add(gi)
+                val si = JsonCodec.asInt(item, 0)
+                if (si > 0 && !g1Groups.containsKey(si)) g1Groups[si] = si
             }
         }
-        lineageG1 = g1Set
+        lineageG1Groups = g1Groups
     }
 
     fun calcSuccessionRankPoint(
@@ -309,11 +314,18 @@ class Catalog(assets: AssetSource) {
         }
 
         fun saddlePts(winsA: List<Int>, winsB: List<Int>): Int {
-            if (winsA.isEmpty() || winsB.isEmpty() || lineageG1.isEmpty()) return 0
-            val bSet = winsB.toHashSet()
-            var sum = 0
+            if (winsA.isEmpty() || winsB.isEmpty() || lineageG1Groups.isEmpty()) return 0
+            val aGroups = HashSet<Int>()
             for (w in winsA) {
-                if (w in bSet && w in lineageG1) sum += 3
+                lineageG1Groups[w]?.let { aGroups.add(it) }
+            }
+            val bGroups = HashSet<Int>()
+            for (w in winsB) {
+                lineageG1Groups[w]?.let { bGroups.add(it) }
+            }
+            var sum = 0
+            for (g in aGroups) {
+                if (g in bGroups) sum += 3
             }
             return sum
         }

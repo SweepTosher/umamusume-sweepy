@@ -2598,7 +2598,7 @@ def bootstrap_headless_auth(
 
     if fresh_identity:
         udid = str(uuid.uuid4())
-        device = runtime_device_fields(udid, None)
+        device = runtime_device_fields(udid, None, scope=steam_id_hash)
         res_ver = DEFAULT_RES_VER
         res_ver_needs_probe = True
         stable_viewer: str | None = None

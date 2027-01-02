@@ -230,9 +230,29 @@ def _score(entry: Mapping[str, Any], apts: list[int]) -> int:
 
 
 class SkillShop:
-    def __init__(self, payload: Mapping[str, Any]) -> None:
+    def __init__(self, payload: Mapping[str, Any], evo_table: Mapping[str, Any] | None = None) -> None:
         self.skills: dict[int, dict[str, Any]] = {}
         self.groups: dict[int, list[dict[str, Any]]] = {}
+        self.evo_table: Mapping[str, Any] | None = evo_table
+        self._evo_meta: dict[int, dict[str, Any]] = {}
+        if isinstance(evo_table, Mapping):
+            raw_meta = evo_table.get("evo_meta")
+            if isinstance(raw_meta, Mapping):
+                for raw_sid, row in raw_meta.items():
+                    if not isinstance(row, (list, tuple)) or len(row) < 1:
+                        continue
+                    try:
+                        evo_sid = int(raw_sid)
+                    except (TypeError, ValueError):
+                        continue
+                    cond1 = row[1] if len(row) > 1 else ""
+                    cond2 = row[2] if len(row) > 2 else ""
+                    self._evo_meta[evo_sid] = {
+                        "skill_id": evo_sid,
+                        "grade_value": int(row[0]),
+                        "branches": _branches(cond1, cond2),
+                        "filter_clauses": _compile_filter_clauses(cond1, cond2),
+                    }
         self.innate: dict[int, set[int]] = {
             int(card_id): {int(skill_id) for skill_id in skill_ids}
             for card_id, skill_ids in (payload.get("innate") or {}).items()
@@ -380,6 +400,74 @@ class SkillShop:
             return False
         return _entry_matches_filter_masks(entry, masks)
 
+    def _unlocked_evo_by_base(self, chara: Mapping[str, Any]) -> dict[int, list[dict[str, Any]]]:
+        table = self.evo_table
+        if not isinstance(table, Mapping) or not self._evo_meta:
+            return {}
+        upgrade_arr = chara.get("skill_upgrade_info_array") or []
+        if not isinstance(upgrade_arr, Sequence) or isinstance(upgrade_arr, (str, bytes)) or not upgrade_arr:
+            return {}
+        desc_map = table.get("desc") or {}
+        cond_to_desc = table.get("cond_to_desc") or {}
+        groups_map = table.get("groups") or {}
+        base_map = table.get("base_skill") or {}
+        card_id = int(chara.get("card_id") or 0)
+        talent_level = int(chara.get("talent_level") or 0)
+        owned_skills = {
+            int(s["skill_id"])
+            for s in (chara.get("skill_array") or ())
+            if isinstance(s, Mapping) and s.get("skill_id") is not None
+        }
+        prog: dict[int, tuple[int, int]] = {}
+        by_desc: dict[int, list[tuple[int, int]]] = {}
+        seen_dids: list[int] = []
+        for entry in upgrade_arr:
+            if not isinstance(entry, Mapping) or entry.get("condition_id") is None:
+                continue
+            cid_u = int(entry["condition_id"])
+            pair = (int(entry.get("current_count") or 0), int(entry.get("total_count") or 1))
+            prog[cid_u] = pair
+            did_raw = cond_to_desc.get(str(cid_u))
+            if did_raw is not None:
+                did = int(did_raw)
+                if did not in by_desc:
+                    seen_dids.append(did)
+                by_desc.setdefault(did, []).append(pair)
+        out: dict[int, list[dict[str, Any]]] = {}
+        for did in seen_dids:
+            raw_desc = desc_map.get(str(did))
+            if not isinstance(raw_desc, (list, tuple)) or len(raw_desc) < 3:
+                continue
+            desc_rank = int(raw_desc[1])
+            evo_sid = int(raw_desc[2])
+            if talent_level > 0 and talent_level < desc_rank:
+                continue
+            if evo_sid in owned_skills:
+                continue
+            evo_entry = self._evo_meta.get(evo_sid)
+            if evo_entry is None:
+                continue
+            base_sid_raw = base_map.get(f"{card_id}:{desc_rank}")
+            if base_sid_raw is None:
+                continue
+            groups = groups_map.get(str(did))
+            if isinstance(groups, Mapping) and groups:
+                unlocked = all(
+                    any(
+                        int(cid_u) in prog
+                        and prog[int(cid_u)][1] > 0
+                        and prog[int(cid_u)][0] >= prog[int(cid_u)][1]
+                        for cid_u in cids
+                    )
+                    for cids in groups.values()
+                    if isinstance(cids, Sequence)
+                )
+            else:
+                unlocked = all(total > 0 and cur >= total for cur, total in by_desc.get(did, ()))
+            if unlocked:
+                out.setdefault(int(base_sid_raw), []).append(evo_entry)
+        return out
+
     def optimal(
         self,
         chara: Mapping[str, Any],
@@ -392,6 +480,7 @@ class SkillShop:
             return []
         masks = normalize_filter_masks(filter_masks)
         rejected = {int(s) for s in (rejected_skills or ()) if not isinstance(s, bool)}
+        evo_by_base = self._unlocked_evo_by_base(chara)
 
         def hint_level(entry: Mapping[str, Any]) -> int:
             own = hint_skill.get(int(entry["skill_id"]), 0)
@@ -433,9 +522,15 @@ class SkillShop:
                     legal = hint_level(entry) > 0 or sid in innate
                 if not legal:
                     continue
-                if not _entry_matches_filter_masks(entry, masks):
+                evos = evo_by_base.get(sid)
+                entry_ok = _entry_matches_filter_masks(entry, masks)
+                evo_ok = [ev for ev in evos if _entry_matches_filter_masks(ev, masks)] if evos else []
+                if not entry_ok and not evo_ok:
                     continue
-                net = _score(entry, apts) - old_score
+                cand_score = _score(entry, apts) if entry_ok else 0
+                for ev in evo_ok:
+                    cand_score = max(cand_score, _score(ev, apts))
+                net = cand_score - old_score
                 if net > 0 and cumulative <= budget:
                     group_options.append((cumulative, net, tuple(chain)))
             if group_options:
@@ -657,7 +752,7 @@ def terminal_skill_shop() -> SkillShop | None:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(payload, Mapping):
-            shop = SkillShop(payload)
+            shop = SkillShop(payload, _load_evo_table())
     except (OSError, ValueError, TypeError):
         shop = None
     _shop_cache[key] = shop

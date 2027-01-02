@@ -912,9 +912,11 @@ const veteranDesk = (() => {
             const entry = db.factors[group] || ["Spark " + group, 0];
             return {group, label: cleanText(entry[0]), type: entry[1], stars: code % 100};
         });
+        const g1Group = k => (db.g1_groups && db.g1_groups[k] != null) ? Number(db.g1_groups[k]) : k;
         const wins = [...new Set((raw.win_saddle_id_array || []).map(Number))].filter(k => db.g1[k]);
         const winSet = new Set(wins);
-        return {id, name, sparks, wins, winSet, position: Number(raw.position_id || 0), card: Number(raw.card_id),
+        const winGroupSet = new Set(wins.map(g1Group));
+        return {id, name, sparks, wins, winSet, winGroupSet, position: Number(raw.position_id || 0), card: Number(raw.card_id),
             saddles: (raw.win_saddle_id_array || []).map(Number), complete: !!db.groups[id] && Array.isArray(raw.win_saddle_id_array)};
     }
 
@@ -1007,9 +1009,21 @@ const veteranDesk = (() => {
         return (db.groups[id] || []).reduce((sum, k) =>
             sum + (others.every(other => dbGroupSets.get(Number(other))?.has(k)) ? db.points[k] : 0), 0);
     }
+    function g1GroupId(k) {
+        return (db.g1_groups && db.g1_groups[k] != null) ? Number(db.g1_groups[k]) : k;
+    }
     function shared(a, b) {
-        const bSet = b.winSet;
-        return bSet ? a.wins.filter(k => bSet.has(k)) : a.wins.filter(k => b.wins.includes(k));
+        const bGroupSet = b.winGroupSet || new Set(b.wins.map(g1GroupId));
+        const seen = new Set();
+        const out = [];
+        for (const k of a.wins) {
+            const g = g1GroupId(k);
+            if (bGroupSet.has(g) && !seen.has(g)) {
+                seen.add(g);
+                out.push(k);
+            }
+        }
+        return out;
     }
     function branchScore(v, target) {
         if (!target || !v.complete || !db.groups[target]) return null;
@@ -1699,8 +1713,8 @@ const veteranDesk = (() => {
             }
             showChanges(mainOnly);
             races.replaceChildren();
-            const extraIds = v.wins.filter(k => !other.winSet.has(k) && db.g1[k]);
-            const missingIds = other.wins.filter(k => !v.winSet.has(k) && db.g1[k]);
+            const extraIds = v.wins.filter(k => !(other.winGroupSet ? other.winGroupSet.has(g1GroupId(k)) : other.winSet.has(k)) && db.g1[k]);
+            const missingIds = other.wins.filter(k => !(v.winGroupSet ? v.winGroupSet.has(g1GroupId(k)) : v.winSet.has(k)) && db.g1[k]);
             const nameCounts = new Map();
             for (const k of [...extraIds, ...missingIds]) {
                 const label = cleanText(db.g1[k]);

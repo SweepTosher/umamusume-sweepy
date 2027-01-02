@@ -1,6 +1,6 @@
 package top.mayano.sweepy.core
 
-class SkillShop(payload: Map<String, Any?>) {
+class SkillShop(payload: Map<String, Any?>, private val evoTable: Map<String, Any?>? = null) {
     private data class Branch(val distance: Int, val style: Int)
 
     private data class SkillEntry(
@@ -28,6 +28,7 @@ class SkillShop(payload: Map<String, Any?>) {
 
     val skills: MutableMap<Int, Map<String, Any?>> = LinkedHashMap()
     private val typedSkills = HashMap<Int, SkillEntry>()
+    private val evoMeta = HashMap<Int, SkillEntry>()
     private val groups = LinkedHashMap<Int, MutableList<SkillEntry>>()
     val innate: MutableMap<Int, MutableSet<Int>> = HashMap()
     val awakening: MutableMap<Int, MutableList<Pair<Int, Int>>> = HashMap()
@@ -88,6 +89,16 @@ class SkillShop(payload: Map<String, Any?>) {
         }
         for (entries in groups.values) {
             entries.sortBy { it.groupRate }
+        }
+        val rawEvoMeta = JsonCodec.asMap(evoTable?.get("evo_meta")) ?: emptyMap()
+        for ((k, v) in rawEvoMeta) {
+            val evoSid = k.toIntOrNull() ?: continue
+            val row = JsonCodec.asList(v) ?: continue
+            if (row.isEmpty()) continue
+            val gv = JsonCodec.asInt(row[0])
+            val c1 = if (row.size > 1) row[1] else ""
+            val c2 = if (row.size > 2) row[2] else ""
+            evoMeta[evoSid] = SkillEntry(evoSid, 6, 0, 0, gv, 0, parseBranches(c1, c2), compileFilterClauses(c1, c2))
         }
     }
 
@@ -264,6 +275,63 @@ class SkillShop(payload: Map<String, Any?>) {
         return entryMatchesFilterMasks(entry, masks)
     }
 
+    private fun unlockedEvoByBase(chara: Map<String, Any?>): Map<Int, List<SkillEntry>> {
+        val table = evoTable ?: return emptyMap()
+        if (evoMeta.isEmpty()) return emptyMap()
+        val upgradeArr = JsonCodec.asList(chara["skill_upgrade_info_array"]) ?: return emptyMap()
+        if (upgradeArr.isEmpty()) return emptyMap()
+        val descMap = JsonCodec.asMap(table["desc"]) ?: emptyMap()
+        val condToDesc = JsonCodec.asMap(table["cond_to_desc"]) ?: emptyMap()
+        val groupsMap = JsonCodec.asMap(table["groups"]) ?: emptyMap()
+        val baseMap = JsonCodec.asMap(table["base_skill"]) ?: emptyMap()
+        val cardId = JsonCodec.asInt(chara["card_id"], 0)
+        val talentLevel = JsonCodec.asInt(chara["talent_level"], 0)
+        val ownedSkills = HashSet<Int>()
+        for (item in JsonCodec.asList(chara["skill_array"]) ?: emptyList()) {
+            val row = JsonCodec.asMap(item) ?: continue
+            val sid = JsonCodec.asLongOrNull(row["skill_id"])?.toInt() ?: continue
+            ownedSkills.add(sid)
+        }
+        val prog = HashMap<Int, Pair<Int, Int>>()
+        val byDesc = HashMap<Int, MutableList<Pair<Int, Int>>>()
+        val seenDids = ArrayList<Int>()
+        for (item in upgradeArr) {
+            val entry = JsonCodec.asMap(item) ?: continue
+            val cidU = JsonCodec.asLongOrNull(entry["condition_id"])?.toInt() ?: continue
+            val pair = JsonCodec.asInt(entry["current_count"], 0) to JsonCodec.asInt(entry["total_count"], 1)
+            prog[cidU] = pair
+            val did = JsonCodec.asLongOrNull(condToDesc[cidU.toString()])?.toInt() ?: continue
+            if (did !in byDesc) seenDids.add(did)
+            byDesc.getOrPut(did) { mutableListOf() }.add(pair)
+        }
+        val out = HashMap<Int, MutableList<SkillEntry>>()
+        for (did in seenDids) {
+            val rawDesc = JsonCodec.asList(descMap[did.toString()]) ?: continue
+            if (rawDesc.size < 3) continue
+            val descRank = JsonCodec.asInt(rawDesc[1], 0)
+            val evoSid = JsonCodec.asInt(rawDesc[2], 0)
+            if (talentLevel > 0 && talentLevel < descRank) continue
+            if (evoSid in ownedSkills) continue
+            val evoEntry = evoMeta[evoSid] ?: continue
+            val baseSid = JsonCodec.asLongOrNull(baseMap["$cardId:$descRank"])?.toInt() ?: continue
+            val groupsObj = JsonCodec.asMap(groupsMap[did.toString()])
+            val unlocked = if (!groupsObj.isNullOrEmpty()) {
+                groupsObj.values.all { rawCids ->
+                    val cids = JsonCodec.asList(rawCids) ?: return@all true
+                    cids.any { rawCid ->
+                        val cidU = JsonCodec.asLongOrNull(rawCid)?.toInt() ?: return@any false
+                        val p = prog[cidU] ?: return@any false
+                        p.second > 0 && p.first >= p.second
+                    }
+                }
+            } else {
+                (byDesc[did] ?: emptyList()).all { (cur, total) -> total > 0 && cur >= total }
+            }
+            if (unlocked) out.getOrPut(baseSid) { mutableListOf() }.add(evoEntry)
+        }
+        return out
+    }
+
     fun optimal(
         chara: Map<String, Any?>,
         filterMasks: List<Int>? = null,
@@ -274,6 +342,7 @@ class SkillShop(payload: Map<String, Any?>) {
         if (budget <= 0) return emptyList()
         val masks = normalizeFilterMasks(filterMasks)
         val rejected = rejectedSkills?.toHashSet() ?: emptySet()
+        val evoByBase = unlockedEvoByBase(chara)
 
         fun hintLevel(entry: SkillEntry): Int {
             val own = ctx.hintSkill[entry.skillId] ?: 0
@@ -311,8 +380,15 @@ class SkillShop(payload: Map<String, Any?>) {
                     hintLevel(entry) > 0 || entry.skillId in ctx.innate
                 }
                 if (!legal) continue
-                if (!entryMatchesFilterMasks(entry, masks)) continue
-                val net = score(entry, ctx.apts) - oldScore
+                val evos = evoByBase[entry.skillId]
+                val entryOk = entryMatchesFilterMasks(entry, masks)
+                val evoOk = evos?.filter { entryMatchesFilterMasks(it, masks) } ?: emptyList()
+                if (!entryOk && evoOk.isEmpty()) continue
+                var candScore = if (entryOk) score(entry, ctx.apts) else 0
+                for (ev in evoOk) {
+                    candScore = maxOf(candScore, score(ev, ctx.apts))
+                }
+                val net = candScore - oldScore
                 if (net > 0 && cumulative <= budget) {
                     groupOptions.add(GroupOpt(cumulative, net, chain.toList()))
                 }

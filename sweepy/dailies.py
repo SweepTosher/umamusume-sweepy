@@ -214,7 +214,62 @@ def _sync_shoes_from_account(client: Any, fresh_account: dict[str, Any], stock: 
             stock[iid] = max(0, _as_int(imap.get(iid)))
 
 
-DAILY_LEGENDS = json.loads((Path(__file__).parent / "data" / "daily_legends.json").read_text(encoding="utf-8"))
+_LEGENDS_LOCK = threading.RLock()
+_LEGENDS_CACHE_KEY: tuple[str, int, int, int] | None = None
+_LEGENDS_CACHE_VAL: list[dict[str, Any]] = []
+_BUNDLED_LEGENDS_PATH = Path(__file__).parent / "data" / "daily_legends.json"
+
+
+def clear_daily_legends_cache() -> None:
+    global _LEGENDS_CACHE_KEY, _LEGENDS_CACHE_VAL
+    with _LEGENDS_LOCK:
+        _LEGENDS_CACHE_KEY = None
+        _LEGENDS_CACHE_VAL = []
+
+
+def get_daily_legends() -> list[dict[str, Any]]:
+    global _LEGENDS_CACHE_KEY, _LEGENDS_CACHE_VAL
+    from sweepy.catalog_store import resolve_catalog_file
+
+    path = resolve_catalog_file("daily_legends.json")
+    if not path.is_file():
+        path = _BUNDLED_LEGENDS_PATH
+    try:
+        st = path.stat()
+        key = (str(path), int(st.st_mtime_ns), int(st.st_size), int(getattr(st, "st_ino", 0)))
+    except OSError:
+        key = (str(path), 0, 0, 0)
+    with _LEGENDS_LOCK:
+        if _LEGENDS_CACHE_KEY == key and _LEGENDS_CACHE_VAL:
+            return [dict(r) for r in _LEGENDS_CACHE_VAL]
+    loaded: list[dict[str, Any]] | None = None
+    from_fallback = False
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, list) and raw:
+            rows = [dict(r) for r in raw if isinstance(r, dict) and r.get("id") is not None]
+            if rows:
+                loaded = rows
+    except (OSError, ValueError, TypeError):
+        loaded = None
+    if loaded is None and path != _BUNDLED_LEGENDS_PATH:
+        from_fallback = True
+        try:
+            raw = json.loads(_BUNDLED_LEGENDS_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                loaded = [dict(r) for r in raw if isinstance(r, dict) and r.get("id") is not None]
+        except (OSError, ValueError, TypeError):
+            loaded = []
+    if loaded is None:
+        loaded = []
+    if not from_fallback and loaded and key[2] > 0:
+        with _LEGENDS_LOCK:
+            _LEGENDS_CACHE_KEY = key
+            _LEGENDS_CACHE_VAL = [dict(r) for r in loaded]
+    return [dict(r) for r in loaded]
+
+
+DAILY_LEGENDS = get_daily_legends()
 
 
 def _pick_veteran(
@@ -224,7 +279,7 @@ def _pick_veteran(
     vets = data.get("trained_chara_array")
     if not isinstance(vets, list):
         vets = data.get("trained_chara") or []
-    category = "short" if distance < 1600 else "mile" if distance < 2000 else "middle" if distance < 2500 else "long"
+    category = "short" if distance <= 1400 else "mile" if distance <= 1800 else "middle" if distance <= 2400 else "long"
     eligible = (
         v for v in vets
         if isinstance(v, dict) and _as_int(v.get("trained_chara_id")) > 0
@@ -799,7 +854,7 @@ class DailyChoreRunner:
         on_refresh: Callable[[Any], Any] | None = None,
     ) -> dict[str, Any]:
         lid = _as_int(cfg.get("daily_legend_race_id")) or DEFAULT_DAILIES_CONFIG["daily_legend_race_id"]
-        race = next((r for r in DAILY_LEGENDS if r["id"] == lid), None)
+        race = next((r for r in get_daily_legends() if _as_int(r.get("id")) == lid), None)
         if not race:
             return {"ok": False, "runs": 0, "summary": "Unknown legend course"}
         settled_pending = 0

@@ -25,11 +25,14 @@ class SweepyEngine(
         .build(),
     uqlUrl: String = resolveUqlUrl(),
     val updateService: UpdateService = NoOpUpdateService,
+    val catalogStore: CatalogStore? = null,
     var onRunnerStateChanged: ((Boolean) -> Unit)? = null,
 ) : Closeable {
     val bootId: String = PrivateFiles.randomHex(16)
     private val resolvedAppVersion = updateService.buildInfo.normalizedVersion
-    val catalog = Catalog(assets)
+    private val fallbackCatalog: Catalog? = if (catalogStore == null) Catalog(assets) else null
+    val catalog: Catalog get() = catalogStore?.catalog ?: fallbackCatalog!!
+    val catalogVersion: String get() = catalogStore?.catalogVersion ?: "bundled"
     @Volatile internal var dailyRaces = newDailies()
         private set
     @Volatile var runner = newRunner()
@@ -41,6 +44,38 @@ class SweepyEngine(
 
     val automationRunning: Boolean get() = runner.running || dailyRaces.running
 
+    fun isCatalogSwapBusy(): Boolean =
+        (runner.running && !runner.isBetweenLoopRunsSwapAllowed) ||
+            dailyRaces.running ||
+            careerStopping.get() ||
+            dailiesStopping.get() ||
+            veteransTransferActive.get() > 0 ||
+            authLock.isLocked
+
+    fun onCatalogActivated() {
+        val cat = catalog
+        repeat(4) {
+            val prev = synchronized(stateLock) { account } ?: return
+            val rebuilt = runCatching { prev.reformatForCatalog(cat) }.getOrNull() ?: return
+            val applied = synchronized(stateLock) {
+                if (account === prev) {
+                    account = rebuilt
+                    true
+                } else {
+                    false
+                }
+            }
+            if (applied) return
+        }
+    }
+
+    private fun handleRunnerStateChanged(active: Boolean) {
+        if (!active) {
+            catalogStore?.promotePendingIfIdle()
+        }
+        onRunnerStateChanged?.invoke(active)
+    }
+
     fun activeDailyStatus(): Map<String, Any?>? = dailyRaces.takeIf { it.running }?.snapshot()
 
     fun stopDailyRaces() {
@@ -49,16 +84,23 @@ class SweepyEngine(
             dailyRaces.stop()
         } finally {
             dailiesStopping.set(false)
+            catalogStore?.promotePendingIfIdle()
         }
     }
 
-    private fun newDailies() = DailyRaces(assets) { active -> onRunnerStateChanged?.invoke(active) }
+    private fun newDailies() = DailyRaces(legendsProvider = { this.catalog.dailyLegends }) { active ->
+        handleRunnerStateChanged(active)
+    }
 
     private fun newRunner() = CareerRunner(
         accountSalt = store.accountSalt(),
         runtimeDir = store.runtimeDir,
-        catalog = catalog,
-        onRunningChanged = { active -> onRunnerStateChanged?.invoke(active) },
+        catalogProvider = { this.catalog },
+        onBetweenLoopRuns = {
+            catalogStore?.promotePendingIfIdle()
+            catalogStore?.triggerBackgroundCheck()
+        },
+        onRunningChanged = { active -> handleRunnerStateChanged(active) },
     ).also { r ->
         val settings = store.loadSettings()
         r.setBurnClocks(settings.burnClocks)
@@ -137,6 +179,7 @@ class SweepyEngine(
         "ok" to true,
         "boot_id" to bootId,
         "version" to resolvedAppVersion,
+        "catalog_version" to catalogVersion,
         "platform" to "android",
         "restarting" to updateService.isRestarting(),
     )
@@ -151,14 +194,18 @@ class SweepyEngine(
     fun updateStatusPayload(triggerBackgroundCheck: Boolean = false): LinkedHashMap<String, Any?> = linkedMapOf(
         "ok" to true,
         "update" to updateSnapshot(triggerBackgroundCheck = triggerBackgroundCheck),
+        "catalog_version" to catalogVersion,
     )
 
-    fun checkForUpdate(force: Boolean): UpdateActionResponse = updateService.check(
-        bootId = bootId,
-        force = force,
-        userInitiated = true,
-        liveBlocker = evaluateUpdateBlocker(checkAuthLockHeld = true),
-    )
+    fun checkForUpdate(force: Boolean): UpdateActionResponse {
+        catalogStore?.triggerBackgroundCheck(force = force)
+        return updateService.check(
+            bootId = bootId,
+            force = force,
+            userInitiated = true,
+            liveBlocker = evaluateUpdateBlocker(checkAuthLockHeld = true),
+        )
+    }
 
     fun applyUpdate(expectedTarget: String? = null, waitForSession: Boolean = false): UpdateActionResponse {
         val acquired = if (waitForSession) {
@@ -275,7 +322,7 @@ class SweepyEngine(
             synchronized(stateLock) {
                 oldClient = client
                 client = umaClient
-                account = AccountSnapshot(rawData, dash)
+                account = AccountSnapshot(rawData, dash, careerRaw = careerRes?.let { LinkedHashMap(it) })
                 lastRefreshError = ""
                 signIn.connected()
                 if (devRec != null) deviceState = devRec
@@ -570,7 +617,8 @@ class SweepyEngine(
         }
     }
 
-    fun transferVeterans(body: Map<String, Any?>): Map<String, Any?> = authLock.withLock {
+    fun transferVeterans(body: Map<String, Any?>): Map<String, Any?> = try {
+        authLock.withLock {
         requireNotUpdateApplying()
         veteransTransferActive.incrementAndGet()
         try {
@@ -695,9 +743,17 @@ class SweepyEngine(
         } finally {
             veteransTransferActive.decrementAndGet()
         }
+        }
+    } finally {
+        catalogStore?.promotePendingIfIdle()
     }
 
     fun sessionPayload(refresh: Boolean = false): LinkedHashMap<String, Any?> {
+        catalogStore?.promotePendingIfIdle()
+        catalogStore?.triggerBackgroundCheck()
+        val activeCatState = catalogStore?.active
+        val activeCat = activeCatState?.catalog ?: catalog
+        val activeCatVer = activeCatState?.catalogVersion ?: catalogVersion
         syncRunnerSettlement()
         val refreshed = refreshAccount(force = refresh)
         val settings = store.loadSettings()
@@ -708,7 +764,7 @@ class SweepyEngine(
         val cmCfg = LinkedHashMap(settings.cmConfig)
         if (!cmEnabled) cmCfg["cm_mode"] = false
         val parentEnabled = anyParentFarmerUnlocked()
-        val validParentMap = catalog.validParentTurnPrograms().ifEmpty { null }
+        val validParentMap = activeCat.validParentTurnPrograms().ifEmpty { null }
         val parentCfg = normalizeParentConfig(
             settings.parentConfig,
             validTurnPrograms = validParentMap,
@@ -725,6 +781,7 @@ class SweepyEngine(
             "ok" to true,
             "boot_id" to bootId,
             "version" to resolvedAppVersion,
+            "catalog_version" to activeCatVer,
             "platform" to "android",
             "update" to updateSnapshot(triggerBackgroundCheck = true),
             "account_refreshed" to refreshed,
@@ -751,20 +808,20 @@ class SweepyEngine(
             ),
             "cm_enabled" to cmEnabled,
             "cm_config" to cmCfg,
-            "cm_catalog" to if (cmEnabled) catalog.cmMetadata() else null,
+            "cm_catalog" to if (cmEnabled) activeCat.cmMetadata() else null,
             "parent_enabled" to parentEnabled,
             "parent_config" to parentCfg,
             "score_config" to scoreCfg,
             "loop_config" to loopCfg,
-            "parent_catalog" to if (parentEnabled) catalog.parentMetadata() else null,
+            "parent_catalog" to if (parentEnabled) activeCat.parentMetadata() else null,
             "uql_enabled" to AppConstants.UQL_ENABLED,
-            "veterans" to if (cmEnabled && snapshot != null) catalog.formatVeterans(snapshot.raw) else emptyList<Any>(),
-            "daily_legends" to dailyRaces.legends,
+            "veterans" to if (cmEnabled && snapshot != null) activeCat.formatVeterans(snapshot.raw) else emptyList<Any>(),
+            "daily_legends" to activeCat.dailyLegends,
             "daily_tasks" to dailyRaces.tasks,
             "dailies_config" to normalizeDailyConfig(settings.dailyConfig),
             "dailies" to dailyRaces.snapshot(),
             "runner" to runnerSnap,
-            "account_summary" to snapshot?.let { catalog.formatAccountSummary(it.raw) },
+            "account_summary" to snapshot?.let { activeCat.formatAccountSummary(it.raw) },
             "account" to snapshot?.render(runnerSnap),
         )
     }
@@ -1247,6 +1304,7 @@ class SweepyEngine(
             runner.stop()
         } finally {
             careerStopping.set(false)
+            catalogStore?.promotePendingIfIdle()
         }
         return runnerStatus()
     }
@@ -1285,6 +1343,7 @@ class SweepyEngine(
     override fun close() {
         initialAuth.cancel(false)
         runCatching { updateService.close() }
+        runCatching { catalogStore?.close() }
         teardown(forgetCredentials = false)
     }
 

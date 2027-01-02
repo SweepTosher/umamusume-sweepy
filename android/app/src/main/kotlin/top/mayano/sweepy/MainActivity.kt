@@ -263,7 +263,13 @@ class MainActivity : ComponentActivity() {
             if (isFinishing || isDestroyed || view !== webView) return@withRuntime
             val connection = PageBridge(runtime, ::handleAction)
             bridge = connection
-            val page = AppPage(this, view, connection)
+            val page = AppPage(
+                this,
+                view,
+                connection,
+                overlayFilesProvider = runtime.catalogStore::overlayFilesForWeb,
+                releasesRoot = runtime.catalogStore.releasesDir,
+            )
             LegacyPreferences(view, PageClient(page), runtime.store).load()
         }
     }

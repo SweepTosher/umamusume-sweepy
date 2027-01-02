@@ -2,8 +2,10 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="file" path="uma_runtime" />
+        <exclude domain="file" path="catalog" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="uma_runtime" />
+        <exclude domain="file" path="catalog" />
     </device-transfer>
 </data-extraction-rules>

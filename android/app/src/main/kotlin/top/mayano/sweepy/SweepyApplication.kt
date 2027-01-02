@@ -10,6 +10,7 @@ import android.os.Looper
 import okhttp3.OkHttpClient
 import top.mayano.sweepy.core.AssetSource
 import top.mayano.sweepy.core.AppApi
+import top.mayano.sweepy.core.CatalogStore
 import top.mayano.sweepy.core.RuntimeStore
 import top.mayano.sweepy.core.SweepyEngine
 import java.io.Closeable
@@ -18,6 +19,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 private class AssetManagerSource(private val assets: AssetManager) : AssetSource {
     override fun readBytes(relativePath: String): ByteArray? = try {
@@ -51,11 +53,23 @@ class SweepyRuntime(
     private val mainHandler = Handler(Looper.getMainLooper())
     val signInExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     val updater: AndroidAppUpdater = AndroidAppUpdater(appContext, store.runtimeDir, http)
+    private val engineRef = AtomicReference<SweepyEngine?>(null)
+    private val bundledAssets: AssetSource = AssetManagerSource(appContext.assets)
+    val catalogStore: CatalogStore = CatalogStore(
+        catalogDir = appContext.filesDir.toPath().resolve("catalog"),
+        bundledAssets = bundledAssets,
+        http = http,
+        apiUrlProvider = { store.loadSettings().apiUrl },
+        isBusyProvider = { engineRef.get()?.isCatalogSwapBusy() ?: true },
+        onActivated = { engineRef.get()?.onCatalogActivated() },
+        autoCheck = true,
+    )
     val engine: SweepyEngine = SweepyEngine(
         store = store,
-        assets = AssetManagerSource(appContext.assets),
+        assets = bundledAssets,
         http = http,
         updateService = updater,
+        catalogStore = catalogStore,
     ) { active ->
         mainHandler.post {
             SweepyForegroundService.syncState(appContext)
@@ -63,7 +77,7 @@ class SweepyRuntime(
                 onAutomationStarted()
             }
         }
-    }
+    }.also { engineRef.set(it) }
     val api = AppApi(engine)
 
     init {

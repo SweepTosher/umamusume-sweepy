@@ -9,6 +9,7 @@ internal data class AccountSnapshot(
     val loadedAtMs: Long = System.nanoTime() / 1_000_000L,
     val utcDay: String = LocalDate.now(ZoneOffset.UTC).toString(),
     val rosterSession: String = java.util.UUID.randomUUID().toString(),
+    val careerRaw: LinkedHashMap<String, Any?>? = null,
 ) {
     fun update(
         catalog: Catalog,
@@ -43,11 +44,14 @@ internal data class AccountSnapshot(
         val nextDash = catalog.formatAccountStatus(latest, careerData)
         val prevCar = JsonCodec.asMap(dashboard["career"])
         val nextCar = JsonCodec.asMutableMap(nextDash["career"])
-        if (prevCar != null && nextCar != null &&
+        val sameCareer = prevCar != null && nextCar != null &&
             JsonCodec.asLong(prevCar["single_mode_chara_id"]) > 0 &&
             prevCar["single_mode_chara_id"] == nextCar["single_mode_chara_id"]
-        ) {
-            val keys = mutableListOf("aptitudes", "mandatory_turns", "race_history", "support_card_ids", "won_g1s")
+        if (sameCareer && prevCar != null && nextCar != null) {
+            val keys = mutableListOf("aptitudes", "race_history", "support_card_ids", "won_g1s")
+            if (JsonCodec.asInt(nextCar["chara_id"], 0) <= 0) {
+                keys.add("mandatory_turns")
+            }
             val priorWins = JsonCodec.asList(prevCar["parent_g1_wins"])
             nextCar["parent_g1_wins"] = JsonCodec.asList(nextCar["parent_g1_wins"]).orEmpty()
                 .mapIndexed { i, wins -> wins ?: priorWins?.getOrNull(i) }
@@ -61,8 +65,49 @@ internal data class AccountSnapshot(
                 if (key !in nextCar && key in prevCar) nextCar[key] = prevCar[key]
             }
         }
-        return if (refreshed) AccountSnapshot(latest, nextDash, rosterSession = rosterSession)
-        else copy(raw = latest, dashboard = nextDash)
+        val nextCareerRaw = careerData?.let { LinkedHashMap(it) }
+            ?: if (sameCareer && prevCar != null && nextCar != null && prevCar["turn"] == nextCar["turn"]) careerRaw else null
+        return if (refreshed) AccountSnapshot(latest, nextDash, rosterSession = rosterSession, careerRaw = nextCareerRaw)
+        else copy(raw = latest, dashboard = nextDash, careerRaw = nextCareerRaw)
+    }
+
+    fun reformatForCatalog(catalog: Catalog): AccountSnapshot {
+        val nextDash = catalog.formatAccountStatus(raw, careerRaw)
+        val prevCar = JsonCodec.asMap(dashboard["career"])
+        val nextCar = JsonCodec.asMutableMap(nextDash["career"])
+        if (prevCar != null && nextCar != null &&
+            JsonCodec.asLong(prevCar["single_mode_chara_id"]) > 0 &&
+            prevCar["single_mode_chara_id"] == nextCar["single_mode_chara_id"]
+        ) {
+            val prevTurn = JsonCodec.asInt(prevCar["turn"], 0)
+            val nextTurn = JsonCodec.asInt(nextCar["turn"], 0)
+            val keys = mutableListOf("aptitudes", "race_history", "support_card_ids")
+            if (careerRaw == null) {
+                keys.add("won_g1s")
+                val priorWins = JsonCodec.asList(prevCar["parent_g1_wins"])
+                nextCar["parent_g1_wins"] = JsonCodec.asList(nextCar["parent_g1_wins"]).orEmpty()
+                    .mapIndexed { i, wins -> wins ?: priorWins?.getOrNull(i) }
+                if (JsonCodec.asInt(nextCar["fans"], 0) == 0 && JsonCodec.asInt(prevCar["fans"], 0) > 0) {
+                    nextCar["fans"] = prevCar["fans"]
+                }
+            }
+            if (prevTurn > nextTurn) {
+                nextCar["turn"] = prevCar["turn"]
+                if (JsonCodec.asInt(prevCar["fans"], 0) > JsonCodec.asInt(nextCar["fans"], 0)) {
+                    nextCar["fans"] = prevCar["fans"]
+                }
+            }
+            if (prevTurn >= nextTurn) {
+                keys.add("gm")
+                JsonCodec.asMap(prevCar["stats"])?.let { stats ->
+                    nextCar["stats"] = stats + JsonCodec.asMap(nextCar["stats"]).orEmpty()
+                }
+            }
+            for (key in keys) {
+                if (key !in nextCar && key in prevCar) nextCar[key] = prevCar[key]
+            }
+        }
+        return copy(dashboard = nextDash)
     }
 
     fun withRoster(

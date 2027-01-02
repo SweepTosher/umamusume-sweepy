@@ -104,8 +104,9 @@ class SkillShop(payload: Map<String, Any?>, private val evoTable: Map<String, An
 
     private fun parseBranches(cond1: Any?, cond2: Any?): List<Branch> {
         val branches = mutableListOf<Branch>()
-        for (cond in listOf(cond1?.toString() ?: "", cond2?.toString() ?: "")) {
-            if (cond.isEmpty()) continue
+        for (rawCond in listOf(cond1?.toString() ?: "", cond2?.toString() ?: "")) {
+            val cond = rawCond.trim()
+            if (cond.isEmpty() || cond == "0") continue
             var unconditional = false
             for (chunk in cond.split('@')) {
                 var distance = 0
@@ -308,24 +309,33 @@ class SkillShop(payload: Map<String, Any?>, private val evoTable: Map<String, An
         for (did in seenDids) {
             val rawDesc = JsonCodec.asList(descMap[did.toString()]) ?: continue
             if (rawDesc.size < 3) continue
+            val descCardId = JsonCodec.asInt(rawDesc[0], 0)
             val descRank = JsonCodec.asInt(rawDesc[1], 0)
             val evoSid = JsonCodec.asInt(rawDesc[2], 0)
+            if (cardId > 0 && descCardId > 0 && descCardId != cardId) continue
+            if (evoSid <= 0) continue
             if (talentLevel > 0 && talentLevel < descRank) continue
             if (evoSid in ownedSkills) continue
             val evoEntry = evoMeta[evoSid] ?: continue
             val baseSid = JsonCodec.asLongOrNull(baseMap["$cardId:$descRank"])?.toInt() ?: continue
-            val groupsObj = JsonCodec.asMap(groupsMap[did.toString()])
-            val unlocked = if (!groupsObj.isNullOrEmpty()) {
-                groupsObj.values.all { rawCids ->
-                    val cids = JsonCodec.asList(rawCids) ?: return@all true
-                    cids.any { rawCid ->
-                        val cidU = JsonCodec.asLongOrNull(rawCid)?.toInt() ?: return@any false
-                        val p = prog[cidU] ?: return@any false
-                        p.second > 0 && p.first >= p.second
+            if (baseSid <= 0) continue
+            val unlocked = if (did.toString() in groupsMap) {
+                val groupsObj = JsonCodec.asMap(groupsMap[did.toString()])
+                if (!groupsObj.isNullOrEmpty()) {
+                    groupsObj.values.all { rawCids ->
+                        val cids = JsonCodec.asList(rawCids) ?: return@all false
+                        cids.isNotEmpty() && cids.any { rawCid ->
+                            val cidU = JsonCodec.asLongOrNull(rawCid)?.toInt() ?: return@any false
+                            val p = prog[cidU] ?: return@any false
+                            p.second > 0 && p.first >= p.second
+                        }
                     }
+                } else {
+                    false
                 }
             } else {
-                (byDesc[did] ?: emptyList()).all { (cur, total) -> total > 0 && cur >= total }
+                val rows = byDesc[did]
+                !rows.isNullOrEmpty() && rows.all { (cur, total) -> total > 0 && cur >= total }
             }
             if (unlocked) out.getOrPut(baseSid) { mutableListOf() }.add(evoEntry)
         }
@@ -643,7 +653,21 @@ class SkillShop(payload: Map<String, Any?>, private val evoTable: Map<String, An
                         mask = mask or (1 shl bit)
                     }
                 }
-                if (mask == 0) return false to IntArray(9)
+                if (mask == 0) {
+                    if (
+                        key == "track_id" &&
+                        preds.any { (op, rhs) ->
+                            op == "==" &&
+                                rhs > 0 &&
+                                rhs !in bitToVal.values &&
+                                preds.all { (op2, rhs2) -> opMatch(rhs, op2, rhs2) }
+                        }
+                    ) {
+                        req[0] = -1
+                        continue
+                    }
+                    return false to IntArray(9)
+                }
                 req[rIdx] = mask
             }
             val seasonPreds = byKey["season"]
@@ -666,7 +690,7 @@ class SkillShop(payload: Map<String, Any?>, private val evoTable: Map<String, An
             var anyCond = false
             for (rawCond in listOf(cond1?.toString() ?: "", cond2?.toString() ?: "")) {
                 val text = rawCond.trim()
-                if (text.isEmpty()) continue
+                if (text.isEmpty() || text == "0") continue
                 anyCond = true
                 for (chunk in text.split('@')) {
                     val (ok, req) = clauseReqMasks(chunk)
@@ -699,7 +723,12 @@ class SkillShop(payload: Map<String, Any?>, private val evoTable: Map<String, An
                 var ok = true
                 for (rIdx in 0 until 9) {
                     val need = req[rIdx]
-                    if (need != 0 && (need and masks[rIdx]) == 0) {
+                    if (need < 0) {
+                        if (masks[rIdx] != FILTER_FULL_MASKS[rIdx]) {
+                            ok = false
+                            break
+                        }
+                    } else if (need != 0 && (need and masks[rIdx]) == 0) {
                         ok = false
                         break
                     }
@@ -744,29 +773,41 @@ class SkillShop(payload: Map<String, Any?>, private val evoTable: Map<String, An
             }
 
             val evoCands = ArrayList<Int>()
+            val usedBaseSkills = HashSet<Int>()
             for (did in seenDids) {
                 val rawDesc = JsonCodec.asList(descMap[did.toString()]) ?: continue
                 if (rawDesc.size < 3) continue
+                val descCardId = JsonCodec.asInt(rawDesc[0], 0)
                 val descRank = JsonCodec.asInt(rawDesc[1], 0)
                 val evoSid = JsonCodec.asInt(rawDesc[2], 0)
+                if (cardId > 0 && descCardId > 0 && descCardId != cardId) continue
+                if (evoSid <= 0) continue
                 if (talentLevel > 0 && talentLevel < descRank) continue
                 if (evoSid in ownedSkills || evoSid in evoCands) continue
-                val baseSid = JsonCodec.asLongOrNull(baseMap["$cardId:$descRank"])?.toInt()
-                if (baseSid != null && baseSid !in ownedSkills) continue
-                val groupsObj = JsonCodec.asMap(groupsMap[did.toString()])
-                val unlocked = if (!groupsObj.isNullOrEmpty()) {
-                    groupsObj.values.all { rawCids ->
-                        val cids = JsonCodec.asList(rawCids) ?: return@all true
-                        cids.any { rawCid ->
-                            val cidU = JsonCodec.asLongOrNull(rawCid)?.toInt() ?: return@any false
-                            val p = prog[cidU] ?: return@any false
-                            p.second > 0 && p.first >= p.second
+                val baseSid = JsonCodec.asLongOrNull(baseMap["$cardId:$descRank"])?.toInt() ?: continue
+                if (baseSid <= 0 || baseSid !in ownedSkills || baseSid in usedBaseSkills) continue
+                val unlocked = if (did.toString() in groupsMap) {
+                    val groupsObj = JsonCodec.asMap(groupsMap[did.toString()])
+                    if (!groupsObj.isNullOrEmpty()) {
+                        groupsObj.values.all { rawCids ->
+                            val cids = JsonCodec.asList(rawCids) ?: return@all false
+                            cids.isNotEmpty() && cids.any { rawCid ->
+                                val cidU = JsonCodec.asLongOrNull(rawCid)?.toInt() ?: return@any false
+                                val p = prog[cidU] ?: return@any false
+                                p.second > 0 && p.first >= p.second
+                            }
                         }
+                    } else {
+                        false
                     }
                 } else {
-                    (byDesc[did] ?: emptyList()).all { (cur, total) -> total > 0 && cur >= total }
+                    val rows = byDesc[did]
+                    !rows.isNullOrEmpty() && rows.all { (cur, total) -> total > 0 && cur >= total }
                 }
-                if (unlocked) evoCands.add(evoSid)
+                if (unlocked) {
+                    usedBaseSkills.add(baseSid)
+                    evoCands.add(evoSid)
+                }
             }
             return evoCands
         }

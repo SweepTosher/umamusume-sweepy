@@ -16,7 +16,12 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 CM_ENABLED = False
 UQL_ENABLED = True
+DEFAULT_API_URL = "https://mayano.top/sweepy"
 DEFAULT_UQL_URL = "https://mayano.top/bourbongpt"
+
+
+def default_api_url() -> str:
+    return (os.environ.get("SWEEPY_API_URL") or DEFAULT_API_URL).strip().rstrip("/") or DEFAULT_API_URL
 
 DEFAULT_SCENARIO_ID = 5
 DEFAULT_MODEL_MODE = "scoremaxxer"
@@ -945,10 +950,10 @@ class RuntimeConfig:
         self._adopt_disk_api_key()
 
     def _default_settings(self) -> dict[str, Any]:
-        api_url = (os.environ.get("SWEEPY_API_URL") or "https://mayano.top/sweepy").strip().rstrip("/")
+        api_url = default_api_url()
         api_key = (os.environ.get("SWEEPY_API_KEY") or "").strip()
         return {
-            "api_url": api_url or "https://mayano.top/sweepy",
+            "api_url": api_url,
             "api_key": api_key,
             "turn_delay": dict(DEFAULT_TURN_DELAY),
             "burn_clocks": False,

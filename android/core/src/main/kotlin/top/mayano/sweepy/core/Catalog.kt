@@ -165,9 +165,13 @@ class Catalog(assets: AssetSource) {
     private val parentValidTurnPrograms: Map<Int, Set<Int>>
     val skillShop: SkillShop?
     val skillEvoTable: Map<String, Any?>?
+    val dailyLegends: List<Map<String, Any?>>
     private val lineagePoints: Map<Int, Int>
     private val lineageGroups: Map<Int, Set<Int>>
     private val lineageG1Groups: Map<Int, Int>
+
+    internal val hasLineageTables: Boolean
+        get() = lineagePoints.isNotEmpty() && lineageGroups.isNotEmpty()
 
     init {
         val namesRaw = assets.readText("data/chara_names.json")?.let {
@@ -216,6 +220,11 @@ class Catalog(assets: AssetSource) {
         skillShop = assets.readText("skill_catalog.json")?.let { txt ->
             runCatching { SkillShop(JsonCodec.decodeMap(txt), skillEvoTable) }.getOrNull()
         }
+        dailyLegends = assets.readText("daily_legends.json")?.let { txt ->
+            runCatching {
+                JsonCodec.asList(JsonCodec.decodeAny(txt)).orEmpty().mapNotNull(JsonCodec::asMap)
+            }.getOrNull()
+        } ?: emptyList()
         val lineageRaw = assets.readText("data/lineage.json")?.let { txt ->
             runCatching { JsonCodec.decodeMap(txt) }.getOrNull()
         } ?: emptyMap()

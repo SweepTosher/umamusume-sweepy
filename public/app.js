@@ -154,6 +154,11 @@ const state = {
     portraitMetrics: new Map(),
     cardNames: null,
     cardBaseNames: null,
+    cardNamesEpoch: -1,
+    cardNamesLoading: false,
+    catalogVersion: "",
+    catalogEpoch: 0,
+    lastVisibilitySessionAt: 0,
     runBaseElapsed: 0,
     runSyncAt: 0,
     runIsActive: false,
@@ -1388,6 +1393,7 @@ function renderTeammate(info, veteran, cfg) {
         const image = make("img", "");
         image.alt = "";
         image.addEventListener("load", () => fitPortraitBox(frame, image));
+        image.addEventListener("error", () => frame.remove(), { once: true });
         image.src = portrait.file;
         frame.append(image);
         info.append(frame);
@@ -3092,6 +3098,7 @@ function computeSkillChainSp(skill) {
 
 async function loadParentShop() {
     if (state.parentShopLoading || state.parentShop) return;
+    const reqEpoch = state.catalogEpoch;
     state.parentShopLoading = true;
     state.parentShopError = "";
     try {
@@ -3099,13 +3106,16 @@ async function loadParentShop() {
             fetch("/data/parent_skills.json", { cache: "no-store" }),
             sweepyRequest("/api/skills/meta", { cache: "no-store" }).catch(() => null),
         ]);
+        if (state.catalogEpoch !== reqEpoch) return;
         if (!shopRes.ok) throw new Error("Skill catalog unavailable");
         const data = await shopRes.json();
+        if (state.catalogEpoch !== reqEpoch) return;
         if (!Array.isArray(data) || !data.length) throw new Error("Empty skill catalog");
         let metaMap = {};
         if (metaRes && metaRes.ok) {
             try {
                 const metaJson = await metaRes.json();
+                if (state.catalogEpoch !== reqEpoch) return;
                 if (metaJson && metaJson.meta && typeof metaJson.meta === "object") {
                     metaMap = metaJson.meta;
                 }
@@ -3113,6 +3123,7 @@ async function loadParentShop() {
                 metaMap = {};
             }
         }
+        if (state.catalogEpoch !== reqEpoch) return;
         state.skillMeta = metaMap;
         const skills = new Map(data.map(([id, rawName, rarity, icon, lower, effects, rawCond, rawFit]) => {
             const rawClean = sanitizeText(rawName);
@@ -3165,12 +3176,19 @@ async function loadParentShop() {
             }
         }
     } catch (error) {
+        if (state.catalogEpoch !== reqEpoch) return;
         state.parentShop = new Map();
         state.parentShopError = sanitizeText((error && error.message) || "Skill catalog unavailable.");
         setStatus(state.parentShopError, "error", "shop_error");
     } finally {
         state.parentShopLoading = false;
-        if (state.parentFolio === "events") state.parentEvRenderSig = "";
+        state.parentEvRenderSig = "";
+        if (state.catalogEpoch !== reqEpoch) {
+            if (state.session && state.session.logged_in && !state.parentShop) {
+                loadParentShop();
+            }
+            return;
+        }
         const anchorInfo = state.parentModeScrollAnchor;
         const filtersPanel = $("parent-folio-filters");
         const purchasesBar = $("parent-purchases");
@@ -3202,6 +3220,7 @@ function parentSkillIcon(icon) {
     img.width = img.height = 28;
     img.loading = "lazy";
     img.decoding = "async";
+    img.onerror = () => { img.style.visibility = "hidden"; };
     return img;
 }
 
@@ -3486,7 +3505,7 @@ function renderParentShop(cfg, running) {
     view.closest(".parent-picks").classList.toggle("is-collapsed", view.getAttribute("aria-expanded") !== "true");
 
     const shopLoaded = Boolean(state.parentShop && state.parentShop.size > 0);
-    const selection = JSON.stringify([state.selectedMode, orderedIds, prios, cfg.extra_skills || 0, cfg.fallback_scoremax !== false, running, shopLoaded ? 1 : 0]);
+    const selection = JSON.stringify([state.selectedMode, orderedIds, prios, cfg.extra_skills || 0, cfg.fallback_scoremax !== false, running, shopLoaded ? 1 : 0, state.catalogEpoch]);
     if (picks.dataset.selection !== selection) {
         const top = picks.scrollTop;
         const rows = document.createDocumentFragment();
@@ -3509,6 +3528,8 @@ function renderParentShop(cfg, running) {
 
     const shopCountEl = $("parent-shop-count");
     if (!state.parentShop) {
+        delete list.dataset.filter;
+        delete list.dataset.selection;
         list.replaceChildren(make("span", "empty", "Loading skills..."));
         list.classList.add("is-empty");
         if (shopCountEl) shopCountEl.textContent = "";
@@ -3516,6 +3537,8 @@ function renderParentShop(cfg, running) {
         return;
     }
     if (!state.parentShop.size) {
+        delete list.dataset.filter;
+        delete list.dataset.selection;
         const errWrap = make("div", "empty");
         errWrap.append(make("span", "", state.parentShopError || "Skill catalog unavailable."));
         const retry = make("button", "text-btn", "Reload skill list");
@@ -3537,7 +3560,7 @@ function renderParentShop(cfg, running) {
         delete list.dataset.queryScroll;
     }
     state.parentShopPrevFilter = reSig;
-    const filter = JSON.stringify([query, state.parentRarity, state.parentEffect, fitsSig]);
+    const filter = JSON.stringify([query, state.parentRarity, state.parentEffect, fitsSig, state.catalogEpoch]);
     if (list.dataset.filter !== filter) {
         if (query && !list.dataset.queryScroll) list.dataset.queryScroll = String(list.scrollTop);
         const res = parentCatalogRows(query, fitInfo);
@@ -3633,7 +3656,7 @@ function renderSkillBlacklist(cfg, running, isScore) {
     const chipsEl = $("skill-bl-chips");
     if (chipsEl) {
         chipsEl.hidden = !blIds.length;
-        const sig = JSON.stringify([blIds, running, Boolean(state.parentShop && state.parentShop.size)]);
+        const sig = JSON.stringify([blIds, running, Boolean(state.parentShop && state.parentShop.size), state.catalogEpoch]);
         if (chipsEl.dataset.sig !== sig) {
             chipsEl.dataset.sig = sig;
             const frag = document.createDocumentFragment();
@@ -5229,10 +5252,10 @@ function renderParentPanel(session) {
                 rowEl.append(optsEl);
                 return rowEl;
             };
-            const catSig = orderedIndices.map((rIdx) => {
+            const catSig = `${state.catalogEpoch}|` + orderedIndices.map((rIdx) => {
                 const r = rowByIdx.get(rIdx);
                 if (!r) return "";
-                return `${rIdx}:${(r.options || []).map((o) => o.bit).join(",")}`;
+                return `${rIdx}:${r.label || ""}:${(r.options || []).map((o) => `${o.bit}=${o.label || ""}`).join(",")}`;
             }).join("|");
             if (rowsHost.dataset.catalogSig !== catSig) {
                 rowsHost.dataset.catalogSig = catSig;
@@ -5486,14 +5509,22 @@ async function ensureParentEventsCatalog(force) {
     if (!force && state.parentEventsError) {
         return;
     }
+    const reqEpoch = state.catalogEpoch;
+    let shouldRender = false;
     state.parentEventsLoading = true;
     state.parentEventsError = "";
     try {
         const res = await fetch("/data/parent_events.json", { cache: "no-store" });
+        if (state.catalogEpoch !== reqEpoch) {
+            return;
+        }
         if (!res.ok) {
             throw new Error("Couldn't load events catalog.");
         }
         const data = await res.json();
+        if (state.catalogEpoch !== reqEpoch) {
+            return;
+        }
         if (!data || typeof data !== "object" || !data.events) {
             throw new Error("Events catalog is empty.");
         }
@@ -5501,17 +5532,23 @@ async function ensureParentEventsCatalog(force) {
         state.parentEventsCatalog = data;
         state.parentEventsLockedMemo = null;
         state.parentEvRenderSig = "";
-        if (state.session) {
-            renderParentPanel(state.session);
-        }
+        shouldRender = true;
     } catch (error) {
+        if (state.catalogEpoch !== reqEpoch) {
+            return;
+        }
         state.parentEventsError = (error && error.message) ? sanitizeText(error.message) : "Couldn't load events catalog.";
         state.parentEvRenderSig = "";
-        if (state.session) {
-            renderParentPanel(state.session);
-        }
+        shouldRender = true;
     } finally {
         state.parentEventsLoading = false;
+        if (state.catalogEpoch !== reqEpoch) {
+            if (state.session && state.session.logged_in && !state.parentEventsCatalog) {
+                ensureParentEventsCatalog(false);
+            }
+        } else if (shouldRender && state.session) {
+            renderParentPanel(state.session);
+        }
     }
 }
 
@@ -6041,6 +6078,7 @@ function renderParentEventsBlock(session, cfg, running) {
         lim: limVal,
         running,
         shopLoaded: Boolean(state.parentShop && state.parentShop.size > 0),
+        catEpoch: state.catalogEpoch,
     });
     const sig = buildSig(state.parentEvLimit);
     if (sig === state.parentEvRenderSig) {
@@ -7508,14 +7546,30 @@ function syncScenarioArt(scenarioId) {
     }
 
     const completedCard = finishedInView ? Number(runner.card_id) : 0;
-    if (completedCard && !careerInView && !state.cardNames) {
-        state.cardNames = {};
-        state.cardBaseNames = {};
+    const needCardNames = completedCard && !careerInView && (!state.cardNames || state.cardNamesEpoch !== state.catalogEpoch);
+    if (needCardNames && !state.cardNamesLoading) {
+        const reqEpoch = state.catalogEpoch;
+        state.cardNamesLoading = true;
         api("/data/lineage.json").then((data) => {
-            state.cardNames = data.names || {};
-            state.cardBaseNames = data.base || {};
-            if (state.session && state.session.logged_in) syncScenarioArt(state.selectedScenario);
-        }).catch(() => {});
+            if (state.catalogEpoch !== reqEpoch) return;
+            state.cardNames = (data && data.names) || {};
+            state.cardBaseNames = (data && data.base) || {};
+            state.cardNamesEpoch = reqEpoch;
+        }).catch((_err) => {
+            if (state.catalogEpoch === reqEpoch && !state.cardNames) {
+                state.cardNames = {};
+                state.cardBaseNames = {};
+                state.cardNamesEpoch = reqEpoch;
+            }
+        }).finally(() => {
+            state.cardNamesLoading = false;
+            if (!state.session || !state.session.logged_in) return;
+            if (state.catalogEpoch !== reqEpoch) {
+                syncScenarioArt(state.selectedScenario);
+            } else if (state.cardNames && Object.keys(state.cardNames).length > 0) {
+                syncScenarioArt(state.selectedScenario);
+            }
+        });
     }
     const subject = careerInView
         ? career.name
@@ -9449,6 +9503,17 @@ async function fetchUpdateStatus() {
             state.updatePollFailCount = 0;
             if (payload && payload.update && typeof payload.update === "object") {
                 applyUpdateSnapshot(payload.update);
+            }
+            const nextCatVer = payload && typeof payload.catalog_version === "string" ? payload.catalog_version.trim() : "";
+            if (
+                nextCatVer &&
+                state.catalogVersion &&
+                nextCatVer !== state.catalogVersion &&
+                state.session &&
+                state.session.logged_in &&
+                !state.loggingOut
+            ) {
+                refreshSession(false).catch((_err) => {});
             }
             return state.update;
         } catch (_err) {
@@ -12930,6 +12995,28 @@ function applySession(session) {
     if (nextBootId && !state.bootId) {
         state.bootId = nextBootId;
     }
+    const nextCatalogVersion = session && typeof session.catalog_version === "string" ? session.catalog_version.trim() : "";
+    if (state.catalogVersion && nextCatalogVersion && nextCatalogVersion !== state.catalogVersion) {
+        state.catalogEpoch += 1;
+        state.cardNamesEpoch = -1;
+        state.parentShop = null;
+        state.skillMeta = null;
+        state.parentShopError = "";
+        state.parentEventsCatalog = null;
+        state.parentEventsLockedMemo = null;
+        state.parentEventsError = "";
+        state.parentEvRenderSig = "";
+        state.cardNames = null;
+        state.cardBaseNames = null;
+        state.parentCalRenderSig = "";
+        state.parentModalSig = "";
+        if (typeof veteranDesk !== "undefined" && typeof veteranDesk.invalidateCatalog === "function") {
+            veteranDesk.invalidateCatalog();
+        }
+    }
+    if (nextCatalogVersion) {
+        state.catalogVersion = nextCatalogVersion;
+    }
     if (session && typeof session.update_token === "string" && session.update_token.trim()) {
         state.updateToken = session.update_token.trim();
     }
@@ -13128,6 +13215,7 @@ async function refreshSession(fresh) {
         }
         applySession(session);
         markConnected();
+        state.lastVisibilitySessionAt = Date.now();
         if (wantFresh && session && session.account_refreshed !== false) {
             state.lastFreshRefreshAt = Date.now();
         }
@@ -14745,6 +14833,9 @@ document.addEventListener("visibilitychange", () => {
             (state.session.brain && state.session.brain.has_api_key && !state.session.brain.online && state.keyError !== "Invalid or revoked API key.")
         ) {
             refreshSession(false).catch(() => markDisconnected());
+        } else if (Date.now() - state.lastVisibilitySessionAt >= 60000) {
+            state.lastVisibilitySessionAt = Date.now();
+            refreshSession(false).catch((_err) => {});
         }
         const awaitingPerm = Boolean(
             state.updateAwaitingPermission ||
@@ -15312,13 +15403,14 @@ function syncCustomSelect(select, opts) {
     const options = opts || {};
     const opt = select.selectedOptions && select.selectedOptions[0];
     const valueText = sanitizeText(opt ? opt.textContent : (options.emptyText || "Unavailable"));
+    const charaId = opt && opt.dataset ? (opt.dataset.charaId || "") : "";
     const isLegend = Boolean(options.isLegend || select.id === "util-legend-select");
-    const stamp = `${select.value}|${valueText}|${isLegend && select.selectedIndex >= 0 ? "1" : "0"}`;
+    const stamp = `${select.value}|${valueText}|${isLegend && select.selectedIndex >= 0 ? `1:${charaId}` : "0"}`;
     if (trigger.dataset.value !== stamp) {
         trigger.dataset.value = stamp;
         trigger.textContent = valueText;
         if (isLegend && select.selectedIndex >= 0) {
-            addLegendIcon(trigger, valueText);
+            addLegendIcon(trigger, valueText, charaId);
         }
     }
     if (trigger.hasAttribute("title")) {
@@ -15383,10 +15475,22 @@ function renderUtilitiesDailies(session) {
     updateCareerControls();
     const races = (session && session.daily_legends) || [];
     if (legend) {
-        if (legend.options.length !== races.length || races.some((r, i) => legend.options[i].value !== String(r.id) || legend.options[i].text !== sanitizeText(r.name))) {
+        const legendChanged = legend.options.length !== races.length || races.some((r, i) => {
+            const cid = r.chara_id != null ? String(r.chara_id) : "";
+            return legend.options[i].value !== String(r.id)
+                || legend.options[i].text !== sanitizeText(r.name)
+                || (legend.options[i].dataset.charaId || "") !== cid;
+        });
+        if (legendChanged) {
             legend.length = 0;
             for (const race of races) {
-                legend.add(new Option(sanitizeText(race.name), String(race.id)));
+                const opt = new Option(sanitizeText(race.name), String(race.id));
+                opt.dataset.charaId = race.chara_id != null ? String(race.chara_id) : "";
+                legend.add(opt);
+            }
+            const openPicker = $("daily-picker");
+            if (openPicker && openPicker.open && state.pickerAnchor && state.pickerAnchor.id === "util-legend-select-trigger") {
+                closeUtilitiesPicker();
             }
         }
         legend.value = String(cfg.daily_legend_race_id || 10026);
@@ -15769,13 +15873,27 @@ async function sendDailiesCommand(command, payload) {
     }
 }
 
-function addLegendIcon(button, name) {
+function addLegendIcon(button, name, charaId) {
+    const slug = slugifyPortraitName(name);
+    const cid = Number(charaId || 0);
+    const fallbackSrc = cid > 0 ? `/assets/sweepy_art/veteran_${cid}.webp` : "";
+    const primarySrc = slug ? `/assets/sweepy_art/legend_${slug}.webp` : fallbackSrc;
+    if (!primarySrc) return;
     const icon = make("img", "legend-icon");
     icon.alt = "";
     icon.loading = "lazy";
     icon.decoding = "async";
-    icon.src = `/assets/sweepy_art/legend_${slugifyPortraitName(name)}.webp`;
-    icon.onerror = () => icon.remove();
+    let triedFallback = !slug;
+    icon.onerror = () => {
+        if (!triedFallback && fallbackSrc) {
+            triedFallback = true;
+            icon.src = fallbackSrc;
+            return;
+        }
+        icon.remove();
+        button.classList.remove("has-icon");
+    };
+    icon.src = primarySrc;
     button.prepend(icon);
 }
 
@@ -16284,7 +16402,7 @@ function bindUtilitiesPicker() {
                 row.dataset.normHay = normalizePickerText(name + " " + detail);
                 row.setAttribute("aria-selected", String(option.selected));
                 row.append(make("span", "", name));
-                if (select.id === "util-legend-select") addLegendIcon(row, name);
+                if (select.id === "util-legend-select") addLegendIcon(row, name, option.dataset ? option.dataset.charaId : "");
                 if (select.id === "vet-target" && option.value) veteranDesk.addIcon(row, option.value);
                 row.classList.toggle("has-icon", Boolean(row.querySelector(".legend-icon, .vet-icon")));
                 if (detail) row.append(make("small", "", detail));

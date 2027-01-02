@@ -31,9 +31,9 @@ private val TASK_LABELS = mapOf(
 
 internal fun pickRacer(veterans: List<Map<String, Any?>>, ground: String, distance: Int, opponentId: Int = 0): Map<String, Any?>? {
     val category = when {
-        distance < 1600 -> "short"
-        distance < 2000 -> "mile"
-        distance < 2500 -> "middle"
+        distance <= 1400 -> "short"
+        distance <= 1800 -> "mile"
+        distance <= 2400 -> "middle"
         else -> "long"
     }
     return veterans.filter {
@@ -44,10 +44,18 @@ internal fun pickRacer(veterans: List<Map<String, Any?>>, ground: String, distan
     }.maxWithOrNull(compareBy({ asInt(it["rank_score"]) }, { JsonCodec.asLongOrNull(it["trained_chara_id"]) }))
 }
 
-internal class DailyRaces(assets: AssetSource, private val onRunningChanged: (Boolean) -> Unit = {}) {
-    val legends by lazy {
-        asList(JsonCodec.decodeAny(assets.readText("daily_legends.json") ?: "[]")).orEmpty().mapNotNull(::asMap)
-    }
+internal class DailyRaces(
+    private val legendsProvider: () -> List<Map<String, Any?>>,
+    private val onRunningChanged: (Boolean) -> Unit = {},
+) {
+    constructor(assets: AssetSource, onRunningChanged: (Boolean) -> Unit = {}) : this(
+        legendsProvider = {
+            asList(JsonCodec.decodeAny(assets.readText("daily_legends.json") ?: "[]")).orEmpty().mapNotNull(::asMap)
+        },
+        onRunningChanged = onRunningChanged,
+    )
+
+    val legends: List<Map<String, Any?>> get() = legendsProvider()
     val tasks = listOf("daily_races", "daily_legend_race", "club", "team_stadium")
     private val lock = Object()
     private var workerThread: Thread? = null

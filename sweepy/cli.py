@@ -159,6 +159,7 @@ def _run_headless_once_cli(config: RuntimeConfig, args: argparse.Namespace | Non
     except BaseException:
         brain.close()
         raise
+    cstore = None
     try:
         raw_data = unwrap_data(boot_res)
         if "user_info" not in raw_data:
@@ -176,11 +177,15 @@ def _run_headless_once_cli(config: RuntimeConfig, args: argparse.Namespace | Non
         )
         if cm_options is not None:
             req_mode = "ace_factory"
+        from sweepy.catalog_store import CatalogStore, set_active_catalog_store
+
+        cstore = CatalogStore(config.runtime_dir)
+        set_active_catalog_store(cstore)
         parent_options = None
         if req_mode == "parent_farmer":
             if not any_parent_farmer_unlocked():
                 raise ModeSealedError("Parent Farmer is not available")
-            catalog = Catalog()
+            catalog = Catalog(catalog_store=cstore)
             valid_map = catalog.valid_parent_turn_programs() or None
             parent_cfg = dict(settings.get("parent_config") or {})
             if args is not None and getattr(args, "parent_config", None):
@@ -217,6 +222,8 @@ def _run_headless_once_cli(config: RuntimeConfig, args: argparse.Namespace | Non
         print(json.dumps(snap, ensure_ascii=False), flush=True)
         return 0 if snap.get("finished") else 1
     finally:
+        if cstore is not None:
+            cstore.close()
         brain.close()
         client.close()
         provider.close()

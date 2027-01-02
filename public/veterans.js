@@ -1,5 +1,6 @@
 const veteranDesk = (() => {
     let db, roster, selected, pinned, generation = 0, loading = false;
+    let catalogEpoch = 0, loadedCatalogEpoch = -1;
     let visible = [], lastSummaryStamp = "", ranked = false, fixed = null, allCopies = false;
     let cleanup = false, reviewing = false, sending = false, pendingPairs = false, rosterSession;
     let uql, query, comparing = null, compareMain = false, manualPin = null, expanded = null;
@@ -1084,12 +1085,15 @@ const veteranDesk = (() => {
     }
 
     function portrait(v) {
-        if (!db.avatars[v.id]) return make("span", "vet-initial", v.name[0]);
+        const initial = String((v && v.name) || "").trim()[0] || "?";
+        const avatar = db && db.avatars ? db.avatars[v.id] : "";
+        if (!avatar) return make("span", "vet-initial", initial);
         const img = make("img", "vet-icon");
-        img.src = "/assets/sweepy_art/" + db.avatars[v.id];
+        img.src = "/assets/sweepy_art/" + avatar;
         img.loading = "lazy";
         img.decoding = "async";
         img.alt = "";
+        img.onerror = () => { img.replaceWith(make("span", "vet-initial", initial)); };
         return img;
     }
     const artwork = v => state.portraitManifest?.[slugifyPortraitName(v.name)];
@@ -1123,9 +1127,13 @@ const veteranDesk = (() => {
     }
     function addIcon(row, id) {
         id = charaId(id);
-        if (!db?.avatars[id]) return;
+        if (!db || !db.avatars || !db.avatars[id]) return;
         const img = portrait({id});
         img.className = "legend-icon";
+        img.onerror = () => {
+            img.remove();
+            row.classList.remove("has-icon");
+        };
         row.prepend(img);
     }
     function updatePickers() {
@@ -1140,8 +1148,8 @@ const veteranDesk = (() => {
             const defaultSort = select.id === "vet-sort" && !cleanup && select.value === "rating";
             const displayText = isTarget && !select.value && narrowPhone.matches ? "Trainee"
                 : defaultSort && narrowPhone.matches ? "Sort" : rawValue;
-            const hasAvatar = isTarget && select.value && db && db.avatars && db.avatars[charaId(select.value)] ? "1" : "0";
-            const stamp = select.value + "|" + displayText + "|" + hasAvatar;
+            const avatarFile = isTarget && select.value && db && db.avatars ? (db.avatars[charaId(select.value)] || "") : "";
+            const stamp = select.value + "|" + displayText + "|" + avatarFile;
             trigger.setAttribute("aria-label", label + ", " + rawValue);
             if (trigger.dataset.value !== stamp) {
                 trigger.dataset.value = stamp;
@@ -2933,6 +2941,7 @@ const veteranDesk = (() => {
         renderCleanNotice();
         get("transfer").disabled = true;
         get("transfer").textContent = "Transferring...";
+        let transferOk = false;
         try {
             const data = await api("/api/utilities/veterans/transfer", "POST", {
                 roster_session: rosterSession, confirmed: true, veterans
@@ -2949,6 +2958,7 @@ const veteranDesk = (() => {
                 allowRefresh: false,
             };
             acceptRoster(data);
+            transferOk = true;
         } catch (error) {
             if (epoch !== generation) return;
             reviewing = false;
@@ -2972,6 +2982,12 @@ const veteranDesk = (() => {
                 $("veterans").inert = false;
                 if (cleanup) updateTransferButtons();
                 focusTransferNotice();
+                if (transferOk && loadedCatalogEpoch !== catalogEpoch) {
+                    const vetSection = $("veterans");
+                    if (vetSection && !vetSection.hidden && state.selectedTab === "utilities") {
+                        load(false, true);
+                    }
+                }
             }
         }
     }
@@ -4661,11 +4677,13 @@ const veteranDesk = (() => {
         syncExportButton();
         reset(true);
     }
-    async function load(fresh = false) {
+    async function load(fresh = false, forceCatalog = false) {
         if (fresh && isRunLocked()) return {ok: false, skipped: "locked"};
         if (sending || loading) return {ok: false, skipped: "busy"};
+        const reqCatalogEpoch = catalogEpoch;
+        const needCatalog = !db || forceCatalog || loadedCatalogEpoch !== reqCatalogEpoch;
         const stamp = summaryStamp();
-        if (roster && !fresh && lastSummaryStamp === stamp) {
+        if (roster && !fresh && !needCatalog && lastSummaryStamp === stamp) {
             if (cleanup) updateTransferButtons();
             syncScrollbar();
             return {ok: true};
@@ -4675,32 +4693,62 @@ const veteranDesk = (() => {
         const hadRoster = Boolean(roster);
         if (!hadRoster && get("notice")) get("notice").textContent = "Loading veterans...";
         try {
-            const [data, catalog] = await Promise.all([api("/api/utilities/veterans" + (fresh ? "?fresh=1" : "")), db || api("/data/lineage.json")]);
+            const [data, catalog] = await Promise.all([
+                api("/api/utilities/veterans" + (fresh ? "?fresh=1" : "")),
+                needCatalog ? api("/data/lineage.json") : Promise.resolve(db),
+            ]);
             if (epoch !== generation) return {ok: false, skipped: "stale"};
+            if (catalogEpoch !== reqCatalogEpoch) {
+                if (!sending) {
+                    loading = false;
+                    return load(false, true);
+                }
+                return {ok: false, skipped: "stale"};
+            }
             if (stamp !== summaryStamp()) {
                 loading = false;
-                return load(fresh);
+                return load(fresh, forceCatalog);
             }
-            if (!fresh && roster && data.roster_session === rosterSession && roster.length === data.veterans.length &&
+            if (!needCatalog && db && !fresh && roster && data.roster_session === rosterSession && roster.length === data.veterans.length &&
                 roster.every((v, i) => JSON.stringify(v.raw) === JSON.stringify(data.veterans[i]))) {
                 lastSummaryStamp = summaryStamp();
                 if (get("notice") && get("notice").textContent === "Loading veterans...") get("notice").textContent = "";
                 return {ok: true};
             }
-            if (!db) {
+            if (needCatalog) {
                 db = catalog;
+                loadedCatalogEpoch = reqCatalogEpoch;
+                uql = null;
                 buildGroupSets();
+                for (const k of Object.keys(aiStates)) {
+                    if (aiStates[k]) aiStates[k].lastValidQuery = null;
+                }
+                const picker = $("daily-picker");
+                if (picker && picker.open && state.pickerAnchor && (state.pickerAnchor.id === "vet-target-trigger" || state.pickerAnchor.id === "vet-spark-trigger")) {
+                    if (typeof closeUtilitiesPicker === "function") closeUtilitiesPicker();
+                }
+                const targetSel = get("target");
+                const prevTargetVal = targetSel ? targetSel.value : "";
+                if (targetSel) targetSel.length = 1;
                 for (const [id, name] of Object.entries(db.base).sort((a, b) => a[1].localeCompare(b[1]))) {
-                    get("target").add(new Option(cleanText(name), id));
+                    if (targetSel) targetSel.add(new Option(cleanText(name), id));
                     for (const card of Object.keys(db.aptitudes)) {
-                        if (card.length > 4 && charaId(card) === Number(id)) get("target").add(new Option(cleanText(db.names[card]), card));
+                        if (card.length > 4 && charaId(card) === Number(id) && targetSel) targetSel.add(new Option(cleanText(db.names[card]), card));
                     }
+                }
+                if (targetSel) {
+                    const hasPrev = Boolean(prevTargetVal) && Array.from(targetSel.options).some(o => o.value === prevTargetVal);
+                    targetSel.value = hasPrev ? prevTargetVal : "";
                 }
             }
             acceptRoster(data);
             return {ok: true};
         } catch (e) {
             if (epoch !== generation) return {ok: false, skipped: "stale"};
+            if (catalogEpoch !== reqCatalogEpoch && !sending) {
+                loading = false;
+                return load(false, true);
+            }
             const msg = e && e.message ? e.message : "Request failed.";
             loadError = msg;
             if (!roster) {
@@ -4725,6 +4773,14 @@ const veteranDesk = (() => {
     function isSending() {
         return Boolean(sending);
     }
-    return {bind, load, clear, addIcon, dismiss, syncRunLock, isSending};
+    function invalidateCatalog() {
+        const hadRoster = Boolean(roster);
+        catalogEpoch += 1;
+        lastSummaryStamp = "";
+        if (hadRoster && !sending && !loading) {
+            load(false, true);
+        }
+    }
+    return {bind, load, clear, addIcon, dismiss, syncRunLock, isSending, invalidateCatalog};
 })();
 if (typeof window !== "undefined") window.veteranDesk = veteranDesk;

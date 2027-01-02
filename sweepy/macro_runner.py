@@ -338,6 +338,7 @@ class MacroCareerRunner:
         fast_sleep: bool = False,
         account_salt: str = "",
         runtime_dir: Path | str | None = None,
+        on_between_runs: Any = None,
     ) -> None:
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -345,6 +346,8 @@ class MacroCareerRunner:
         self._fast_sleep = bool(fast_sleep)
         self._account_salt = str(account_salt or "").strip()
         self._runtime_dir = Path(runtime_dir).expanduser().resolve() if runtime_dir is not None else None
+        self._on_between_runs = on_between_runs
+        self._between_loop_runs: bool = False
 
         self.client: Any = None
         self.brain: BrainClient | None = None
@@ -453,6 +456,19 @@ class MacroCareerRunner:
     def running(self) -> bool:
         with self._lock:
             return self._running
+
+    @property
+    def between_loop_runs(self) -> bool:
+        with self._lock:
+            return self._between_loop_runs and not self._stop_event.is_set()
+
+    def _invoke_between_runs(self) -> None:
+        hook = self._on_between_runs
+        if callable(hook):
+            try:
+                hook()
+            except Exception:
+                return
 
     @property
     def finished(self) -> bool:
@@ -833,6 +849,7 @@ class MacroCareerRunner:
         self._loop_run_index = 1
         self._loop_runs_completed = 0
         self._loop_phase = "running"
+        self._between_loop_runs = False
         self._loop_rest_total_s = 0.0
         self._loop_rest_until_mono = 0.0
         self._loop_rest_until_epoch = 0.0
@@ -3539,11 +3556,13 @@ class MacroCareerRunner:
         end_epoch = time.time() + wait_s
         with self._lock:
             self._loop_phase = "waiting_tp"
+            self._between_loop_runs = True
             self._status = "resting"
             self._loop_rest_total_s = wait_s
             self._loop_rest_until_mono = end_mono
             self._loop_rest_until_epoch = end_epoch
             self._last_action = f"Waiting for TP ({current_tp}/{need_tp} · {self._format_countdown(wait_s)})"
+        self._invoke_between_runs()
         self._record_history(
             self._telemetry_turn,
             "TP",
@@ -3557,6 +3576,7 @@ class MacroCareerRunner:
                     return False
                 rem = end_mono - time.monotonic()
                 if rem <= 0.0:
+                    self._invoke_between_runs()
                     return True
                 with self._lock:
                     self._last_action = f"Waiting for TP ({current_tp}/{need_tp} · {self._format_countdown(rem)})"
@@ -3564,6 +3584,9 @@ class MacroCareerRunner:
                     self._check_stop()
         finally:
             with self._lock:
+                self._between_loop_runs = False
+                if self._loop_phase == "waiting_tp":
+                    self._loop_phase = "starting"
                 self._loop_rest_total_s = 0.0
                 self._loop_rest_until_mono = 0.0
                 self._loop_rest_until_epoch = 0.0
@@ -3889,6 +3912,7 @@ class MacroCareerRunner:
                 with self._lock:
                     self._loop_run_index = next_run
                     self._loop_phase = "running"
+                    self._between_loop_runs = False
                 self._update_telemetry(loaded)
                 self._capture_loop_blueprint(loaded, acct)
                 self._record_history(
@@ -4223,6 +4247,7 @@ class MacroCareerRunner:
             with self._lock:
                 self._loop_run_index = next_run
                 self._loop_phase = "running"
+                self._between_loop_runs = False
                 self._status = "running"
                 new_chara = fresh_state.get("chara_info") if isinstance(fresh_state.get("chara_info"), dict) else {}
                 if acct:
@@ -4516,26 +4541,32 @@ class MacroCareerRunner:
                     with self._lock:
                         self._loop_runs_completed += 1
                         done_count = self._loop_runs_completed
-
-                    if not self._wait_loop_rest(self._loop_run_index + 1):
+                        self._between_loop_runs = True
+                    try:
+                        self._invoke_between_runs()
+                        if not self._wait_loop_rest(self._loop_run_index + 1):
+                            with self._lock:
+                                self._finished = True
+                                self._status = "finished"
+                                self._error = None
+                                self._loop_phase = ""
+                                self._result = {
+                                    "reason": "loop_stopped_after_run",
+                                    "turn": self._telemetry_turn,
+                                    "runs_completed": done_count,
+                                }
+                                self._last_action = f"FINISHED: loop ended after {done_count} run(s)"
+                            self._record_history(
+                                self._telemetry_turn,
+                                "Finish",
+                                f"Loop ended after {done_count} run(s)",
+                                "Loop disabled",
+                            )
+                            break
+                        self._invoke_between_runs()
+                    finally:
                         with self._lock:
-                            self._finished = True
-                            self._status = "finished"
-                            self._error = None
-                            self._loop_phase = ""
-                            self._result = {
-                                "reason": "loop_stopped_after_run",
-                                "turn": self._telemetry_turn,
-                                "runs_completed": done_count,
-                            }
-                            self._last_action = f"FINISHED: loop ended after {done_count} run(s)"
-                        self._record_history(
-                            self._telemetry_turn,
-                            "Finish",
-                            f"Loop ended after {done_count} run(s)",
-                            "Loop disabled",
-                        )
-                        break
+                            self._between_loop_runs = False
 
                     next_state, stop_reason = self._start_next_loop_career(previous_chara_id=finished_chara_id)
                     if next_state is None:
@@ -4581,6 +4612,7 @@ class MacroCareerRunner:
             with self._lock:
                 self._ended_at = time.monotonic()
                 self._running = False
+                self._between_loop_runs = False
                 self._loop_phase = ""
                 if self._status in ("running", "resting"):
                     self._status = "finished" if self._finished else "idle"

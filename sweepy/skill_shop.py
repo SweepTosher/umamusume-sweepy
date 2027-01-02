@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any, Collection, Mapping, Sequence
 
@@ -94,6 +95,15 @@ def _clause_req_masks(clause: str) -> tuple[bool, tuple[int, ...]]:
             if all(_op_match(actual_val, op, rhs) for op, rhs in by_key[key]):
                 mask |= 1 << bit
         if mask == 0:
+            if key == "track_id" and any(
+                op == "=="
+                and rhs > 0
+                and rhs not in bit_to_val.values()
+                and all(_op_match(rhs, op2, rhs2) for op2, rhs2 in by_key[key])
+                for op, rhs in by_key[key]
+            ):
+                req[0] = -1
+                continue
             return False, (0,) * 9
         req[r_idx] = mask
 
@@ -115,7 +125,7 @@ def _compile_filter_clauses(condition_1: Any, condition_2: Any) -> tuple[tuple[i
     any_cond = False
     for raw_cond in (condition_1 or "", condition_2 or ""):
         text = str(raw_cond or "").strip()
-        if not text:
+        if not text or text == "0":
             continue
         any_cond = True
         for chunk in text.split("@"):
@@ -162,7 +172,11 @@ def _entry_matches_filter_masks(entry: Mapping[str, Any], masks: tuple[int, ...]
         ok = True
         for r_idx in range(9):
             need = req[r_idx]
-            if need != 0 and (need & masks[r_idx]) == 0:
+            if need < 0:
+                if masks[r_idx] != FILTER_FULL_MASKS[r_idx]:
+                    ok = False
+                    break
+            elif need != 0 and (need & masks[r_idx]) == 0:
                 ok = False
                 break
         if ok:
@@ -173,10 +187,11 @@ def _entry_matches_filter_masks(entry: Mapping[str, Any], masks: tuple[int, ...]
 def _branches(condition_1: Any, condition_2: Any) -> tuple[tuple[int, int], ...]:
     branches: list[tuple[int, int]] = []
     for condition in (condition_1 or "", condition_2 or ""):
-        if not condition:
+        text = str(condition or "").strip()
+        if not text or text == "0":
             continue
         unconditional = False
-        for chunk in str(condition).split("@"):
+        for chunk in text.split("@"):
             distance = 0
             style = 0
             has_predicate = False
@@ -438,8 +453,13 @@ class SkillShop:
             raw_desc = desc_map.get(str(did))
             if not isinstance(raw_desc, (list, tuple)) or len(raw_desc) < 3:
                 continue
+            desc_card_id = int(raw_desc[0])
             desc_rank = int(raw_desc[1])
             evo_sid = int(raw_desc[2])
+            if card_id > 0 and desc_card_id > 0 and desc_card_id != card_id:
+                continue
+            if evo_sid <= 0:
+                continue
             if talent_level > 0 and talent_level < desc_rank:
                 continue
             if evo_sid in owned_skills:
@@ -448,22 +468,30 @@ class SkillShop:
             if evo_entry is None:
                 continue
             base_sid_raw = base_map.get(f"{card_id}:{desc_rank}")
-            if base_sid_raw is None:
+            if base_sid_raw is None or int(base_sid_raw) <= 0:
                 continue
-            groups = groups_map.get(str(did))
-            if isinstance(groups, Mapping) and groups:
-                unlocked = all(
-                    any(
-                        int(cid_u) in prog
-                        and prog[int(cid_u)][1] > 0
-                        and prog[int(cid_u)][0] >= prog[int(cid_u)][1]
-                        for cid_u in cids
+            if str(did) in groups_map:
+                groups = groups_map.get(str(did))
+                if isinstance(groups, Mapping) and groups:
+                    valid_groups = [
+                        cids
+                        for cids in groups.values()
+                        if isinstance(cids, Sequence) and not isinstance(cids, (str, bytes)) and cids
+                    ]
+                    unlocked = bool(valid_groups) and len(valid_groups) == len(groups) and all(
+                        any(
+                            int(cid_u) in prog
+                            and prog[int(cid_u)][1] > 0
+                            and prog[int(cid_u)][0] >= prog[int(cid_u)][1]
+                            for cid_u in cids
+                        )
+                        for cids in valid_groups
                     )
-                    for cids in groups.values()
-                    if isinstance(cids, Sequence)
-                )
+                else:
+                    unlocked = False
             else:
-                unlocked = all(total > 0 and cur >= total for cur, total in by_desc.get(did, ()))
+                desc_pairs = by_desc.get(did, ())
+                unlocked = bool(desc_pairs) and all(total > 0 and cur >= total for cur, total in desc_pairs)
             if unlocked:
                 out.setdefault(int(base_sid_raw), []).append(evo_entry)
         return out
@@ -725,53 +753,109 @@ class SkillShop:
         return self.names.get(int(skill_id), str(skill_id))
 
 
-_shop_cache: dict[str, SkillShop | None] = {}
-_evo_cache: dict[str, dict[str, Any] | None] = {}
+_cache_lock = threading.RLock()
+_shop_cache: dict[tuple[str, tuple[int, int, int], str, tuple[int, int, int]], SkillShop] = {}
+_evo_cache: dict[tuple[str, tuple[int, int, int]], dict[str, Any]] = {}
+
+
+def _file_sig(path: Path) -> tuple[int, int, int]:
+    try:
+        st = path.stat()
+        return (int(st.st_mtime_ns), int(st.st_size), int(getattr(st, "st_ino", 0)))
+    except OSError:
+        return (0, 0, 0)
+
+
+def clear_skill_shop_caches() -> None:
+    with _cache_lock:
+        _shop_cache.clear()
+        _evo_cache.clear()
 
 
 def catalog_path() -> Path:
     override = (os.environ.get(CATALOG_ENV) or "").strip()
     if override:
         return Path(os.path.expanduser(override))
-    return CATALOG_PATH
+    from sweepy.catalog_store import resolve_catalog_file
+
+    resolved = resolve_catalog_file("skill_catalog.json")
+    return resolved if resolved.is_file() else CATALOG_PATH
 
 
 def evo_path() -> Path:
     override = (os.environ.get(EVO_ENV) or "").strip()
     if override:
         return Path(os.path.expanduser(override))
-    return EVO_PATH
+    from sweepy.catalog_store import resolve_catalog_file
+
+    resolved = resolve_catalog_file("skill_evo.json")
+    return resolved if resolved.is_file() else EVO_PATH
+
+
+def _resolve_shop_paths() -> tuple[Path, Path]:
+    c_override = (os.environ.get(CATALOG_ENV) or "").strip()
+    e_override = (os.environ.get(EVO_ENV) or "").strip()
+    from sweepy.catalog_store import get_active_catalog_store
+
+    store = get_active_catalog_store()
+    overlay = store.active if store is not None else None
+    if c_override:
+        c_path = Path(os.path.expanduser(c_override))
+    else:
+        cand = overlay.files.get("skill_catalog.json") if overlay is not None else None
+        c_path = cand if (cand is not None and not cand.is_symlink() and cand.is_file()) else CATALOG_PATH
+    if e_override:
+        e_path = Path(os.path.expanduser(e_override))
+    else:
+        cand = overlay.files.get("skill_evo.json") if overlay is not None else None
+        e_path = cand if (cand is not None and not cand.is_symlink() and cand.is_file()) else EVO_PATH
+    return c_path, e_path
 
 
 def terminal_skill_shop() -> SkillShop | None:
-    path = catalog_path()
-    key = str(path)
-    if key in _shop_cache:
-        return _shop_cache[key]
+    c_path, e_path = _resolve_shop_paths()
+    c_sig = _file_sig(c_path)
+    e_sig = _file_sig(e_path)
+    key = (str(c_path), c_sig, str(e_path), e_sig)
+    with _cache_lock:
+        cached = _shop_cache.get(key)
+        if cached is not None:
+            return cached
+    if c_sig[1] <= 0:
+        return None
     shop: SkillShop | None = None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(c_path.read_text(encoding="utf-8"))
         if isinstance(payload, Mapping):
-            shop = SkillShop(payload, _load_evo_table())
-    except (OSError, ValueError, TypeError):
-        shop = None
-    _shop_cache[key] = shop
+            shop = SkillShop(payload, _load_evo_table(e_path))
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return None
+    if shop is not None:
+        with _cache_lock:
+            _shop_cache[key] = shop
     return shop
 
 
-def _load_evo_table() -> dict[str, Any] | None:
-    path = evo_path()
-    key = str(path)
-    if key in _evo_cache:
-        return _evo_cache[key]
+def _load_evo_table(path_override: Path | None = None) -> dict[str, Any] | None:
+    path = path_override if path_override is not None else evo_path()
+    sig = _file_sig(path)
+    key = (str(path), sig)
+    with _cache_lock:
+        cached = _evo_cache.get(key)
+        if cached is not None:
+            return cached
+    if sig[1] <= 0:
+        return None
     table: dict[str, Any] | None = None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(payload, Mapping):
             table = dict(payload)
     except (OSError, ValueError, TypeError):
-        table = None
-    _evo_cache[key] = table
+        return None
+    if table is not None:
+        with _cache_lock:
+            _evo_cache[key] = table
     return table
 
 
@@ -814,34 +898,52 @@ def resolve_terminal_evolutions(chara: Mapping[str, Any] | None) -> list[int]:
             by_desc.setdefault(did, []).append(pair)
 
     evo_cands: list[int] = []
+    seen_bases: set[int] = set()
     for did in seen_dids:
         raw_desc = desc_map.get(str(did))
         if not isinstance(raw_desc, (list, tuple)) or len(raw_desc) < 3:
             continue
+        desc_card_id = int(raw_desc[0])
         desc_rank = int(raw_desc[1])
         evo_sid = int(raw_desc[2])
+        if card_id > 0 and desc_card_id > 0 and desc_card_id != card_id:
+            continue
+        if evo_sid <= 0:
+            continue
         if talent_level > 0 and talent_level < desc_rank:
             continue
         if evo_sid in owned_skills or evo_sid in evo_cands:
             continue
         base_sid = base_map.get(f"{card_id}:{desc_rank}")
-        if base_sid is not None and int(base_sid) not in owned_skills:
+        if base_sid is None:
             continue
-        groups = groups_map.get(str(did))
-        if isinstance(groups, Mapping) and groups:
-            unlocked = all(
-                any(
-                    int(cid_u) in prog
-                    and prog[int(cid_u)][1] > 0
-                    and prog[int(cid_u)][0] >= prog[int(cid_u)][1]
-                    for cid_u in cids
+        base_sid_int = int(base_sid)
+        if base_sid_int <= 0 or base_sid_int not in owned_skills or base_sid_int in seen_bases:
+            continue
+        if str(did) in groups_map:
+            groups = groups_map.get(str(did))
+            if isinstance(groups, Mapping) and groups:
+                valid_groups = [
+                    cids
+                    for cids in groups.values()
+                    if isinstance(cids, Sequence) and not isinstance(cids, (str, bytes)) and cids
+                ]
+                unlocked = bool(valid_groups) and len(valid_groups) == len(groups) and all(
+                    any(
+                        int(cid_u) in prog
+                        and prog[int(cid_u)][1] > 0
+                        and prog[int(cid_u)][0] >= prog[int(cid_u)][1]
+                        for cid_u in cids
+                    )
+                    for cids in valid_groups
                 )
-                for cids in groups.values()
-                if isinstance(cids, Sequence)
-            )
+            else:
+                unlocked = False
         else:
-            unlocked = all(total > 0 and cur >= total for cur, total in by_desc.get(did, ()))
+            desc_pairs = by_desc.get(did, ())
+            unlocked = bool(desc_pairs) and all(total > 0 and cur >= total for cur, total in desc_pairs)
         if unlocked:
+            seen_bases.add(base_sid_int)
             evo_cands.append(evo_sid)
     return evo_cands
 

@@ -23,6 +23,7 @@ from urllib.request import Request as UrlRequest, urlopen as url_open
 import sweepy.config as sweepy_config
 from sweepy.brain_client import BrainAPIError, BrainClient
 from sweepy.catalog import Catalog
+from sweepy.catalog_store import CatalogStore, set_active_catalog_store
 from sweepy.config import (
     DEFAULT_MODEL_MODE,
     DEFAULT_SCENARIO_ID,
@@ -46,7 +47,7 @@ from sweepy.config import (
     scenario_label,
     supported_scenario_ids,
 )
-from sweepy.dailies import DAILY_LEGENDS, DailyChoreRunner, normalize_tasks, read_current_account
+from sweepy.dailies import DailyChoreRunner, get_daily_legends, normalize_tasks, read_current_account
 from sweepy.macro_runner import MacroCareerRunner
 from sweepy.qr_svg import render_qr_svg
 from sweepy.stripper import (
@@ -472,7 +473,23 @@ class SweepyAppState:
             else (Path(__file__).resolve().parent.parent / "public").resolve()
         )
         self.public_dir = resolved_public
-        self.catalog = Catalog(self.public_dir)
+        self._lock = threading.RLock()
+        self._auth_lock = threading.RLock()
+        self._raw_account_data: dict[str, Any] | None = None
+        self._dashboard: dict[str, Any] | None = None
+        self.catalog_store = CatalogStore(
+            self.config.runtime_dir,
+            public_dir=self.public_dir,
+            api_url_provider=lambda: str(self.config.load_settings().get("api_url") or ""),
+            is_busy_fn=self._is_catalog_swap_busy,
+            on_activated=self._on_catalog_activated,
+            auto_check=auto_update_check,
+        )
+        set_active_catalog_store(self.catalog_store)
+        self.catalog = Catalog(self.public_dir, catalog_store=self.catalog_store)
+        active_overlay = self.catalog_store.active
+        self._catalog_version: str = active_overlay.catalog_version
+        self._catalog_version_tuple: tuple[int, int] = (int(active_overlay.res_ver), int(active_overlay.catalog_rev))
         self._reset_runners()
 
         self._provider_factory = provider_factory
@@ -484,17 +501,13 @@ class SweepyAppState:
         self._restarting_flag = False
         self._veterans_transfer_active = 0
 
-        self._lock = threading.RLock()
-        self._auth_lock = threading.RLock()
         self._provider: Any = None
         self._client: Any = None
         self._roster_session = secrets.token_hex(16)
-        self._raw_account_data: dict[str, Any] | None = None
         self._raw_account_loaded_at: float = 0.0
         self._raw_account_utc_day: str = ""
         self._last_refresh_error: str = ""
         self._active_brain: Any = None
-        self._dashboard: dict[str, Any] | None = None
         self._last_qr_url: str = ""
         self._brain_online: bool = False
         self._brain_health: dict[str, Any] | None = None
@@ -513,11 +526,74 @@ class SweepyAppState:
             auto_check=auto_update_check,
         )
 
+    def _is_catalog_swap_busy(self) -> bool:
+        if bool(getattr(self, "_restarting_flag", False)):
+            return True
+        updater = getattr(self, "updater", None)
+        if updater is not None:
+            is_applying = getattr(updater, "is_applying", None)
+            if callable(is_applying) and is_applying():
+                return True
+            if updater.is_restarting():
+                return True
+        with self._lock:
+            if int(getattr(self, "_veterans_transfer_active", 0)) > 0:
+                return True
+        runner = getattr(self, "runner", None)
+        if runner is not None:
+            runner_thread = getattr(runner, "_thread", None)
+            runner_busy = bool(runner.running or (runner_thread is not None and runner_thread.is_alive()))
+            if runner_busy and not bool(getattr(runner, "between_loop_runs", False)):
+                return True
+        dailies = getattr(self, "dailies", None)
+        if dailies is not None:
+            dailies_thread = getattr(dailies, "_thread", None)
+            if bool(dailies.running or (dailies_thread is not None and dailies_thread.is_alive())):
+                return True
+        auth_lock = getattr(self, "_auth_lock", None)
+        if auth_lock is not None:
+            is_owned = getattr(auth_lock, "_is_owned", None)
+            if callable(is_owned) and is_owned():
+                return True
+            if not auth_lock.acquire(blocking=False):
+                return True
+            auth_lock.release()
+        return False
+
+    def _on_between_loop_runs(self) -> None:
+        self.catalog_store.promote_pending_if_idle()
+        self.catalog_store.trigger_background_check()
+
+    def _on_catalog_activated(self, overlay: Any) -> None:
+        from sweepy.catalog import clear_lineage_cache
+        from sweepy.dailies import clear_daily_legends_cache
+        from sweepy.skill_shop import clear_skill_shop_caches
+
+        clear_skill_shop_caches()
+        clear_lineage_cache()
+        clear_daily_legends_cache()
+        next_catalog = Catalog(self.public_dir, catalog_store=self.catalog_store)
+        ov_tuple = (int(getattr(overlay, "res_ver", 0)), int(getattr(overlay, "catalog_rev", 0)))
+        ov_ver = str(getattr(overlay, "catalog_version", "") or self.catalog_store.catalog_version)
+        with self._lock:
+            if ov_tuple < self._catalog_version_tuple:
+                return
+            self.catalog = next_catalog
+            self._catalog_version = ov_ver
+            self._catalog_version_tuple = ov_tuple
+            if isinstance(self._raw_account_data, dict):
+                self._apply_account_snapshot(self._raw_account_data)
+
+    def current_catalog_version(self) -> str:
+        with self._lock:
+            return self._catalog_version
+
     def health_payload(self) -> dict[str, Any]:
         return {
             "ok": True,
             "boot_id": self.boot_id,
             "version": APP_VERSION,
+            "catalog_version": self.current_catalog_version(),
             "platform": "pc",
             "restarting": bool(self._restarting_flag or self.updater.is_restarting()),
         }
@@ -631,6 +707,7 @@ class SweepyAppState:
         self.runner = MacroCareerRunner(
             account_salt=self.config.account_salt(),
             runtime_dir=self.config.runtime_dir,
+            on_between_runs=self._on_between_loop_runs,
         )
         self.runner.set_burn_clocks(self.config.load_settings()["burn_clocks"])
         self.dailies = DailyChoreRunner()
@@ -924,6 +1001,8 @@ class SweepyAppState:
 
     def session_payload(self, *, refresh: bool = False) -> dict[str, Any]:
         self._sync_runner_settlement()
+        self.catalog_store.promote_pending_if_idle()
+        self.catalog_store.trigger_background_check()
         refreshed = self._refresh_account(force=refresh)
         settings = self.config.load_settings()
         self._refresh_brain_status(settings, force=refresh)
@@ -936,6 +1015,8 @@ class SweepyAppState:
             raw_acc = dict(self._raw_account_data) if isinstance(self._raw_account_data, dict) else None
             device_state = dict(self._device_state) if isinstance(self._device_state, dict) else None
             refresh_error = self._last_refresh_error if (refresh and not refreshed) else ""
+            catalog = self.catalog
+            catalog_version = self._catalog_version
         retry_fn = getattr(client, "retry_after_seconds", None) if client is not None else None
         retry_after_sec = round(float(retry_fn()), 1) if callable(retry_fn) else 0.0
 
@@ -948,7 +1029,7 @@ class SweepyAppState:
         parent_enabled = any_parent_farmer_unlocked()
         parent_cfg = normalize_parent_config(
             settings.get("parent_config"),
-            valid_turn_programs=self.catalog.valid_parent_turn_programs() or None,
+            valid_turn_programs=catalog.valid_parent_turn_programs() or None,
         )
         score_cfg = normalize_score_config(settings.get("score_config"))
         loop_cfg = normalize_loop_config(settings.get("loop_config"))
@@ -961,6 +1042,7 @@ class SweepyAppState:
             "ok": True,
             "boot_id": self.boot_id,
             "version": APP_VERSION,
+            "catalog_version": catalog_version,
             "platform": "pc",
             "update": self.updater.snapshot(trigger_background=True),
             "update_token": self.update_token,
@@ -990,18 +1072,18 @@ class SweepyAppState:
             },
             "cm_enabled": cm_enabled,
             "cm_config": cm_cfg,
-            "cm_catalog": self.catalog.cm_metadata() if cm_enabled else None,
+            "cm_catalog": catalog.cm_metadata() if cm_enabled else None,
             "parent_enabled": parent_enabled,
             "parent_config": parent_cfg,
             "score_config": score_cfg,
             "loop_config": loop_cfg,
-            "parent_catalog": self.catalog.parent_metadata() if parent_enabled else None,
+            "parent_catalog": catalog.parent_metadata() if parent_enabled else None,
             "uql_enabled": bool(sweepy_config.UQL_ENABLED),
-            "veterans": self.catalog.format_veterans(raw_acc) if cm_enabled and logged_in and raw_acc is not None else [],
+            "veterans": catalog.format_veterans(raw_acc) if cm_enabled and logged_in and raw_acc is not None else [],
             "dailies_config": normalize_dailies_config(settings.get("dailies_config")),
-            "daily_legends": DAILY_LEGENDS,
+            "daily_legends": get_daily_legends(),
             "dailies": self.dailies.snapshot(),
-            "account_summary": self.catalog.format_account_summary(raw_acc) if logged_in and raw_acc is not None else None,
+            "account_summary": catalog.format_account_summary(raw_acc) if logged_in and raw_acc is not None else None,
             "device_state": device_state,
             "runner": runner_snapshot,
             "account": account,
@@ -1451,6 +1533,7 @@ class SweepyAppState:
         return raw, active_scen
 
     def start_career_run(self, body: dict[str, Any]) -> dict[str, Any]:
+        self.catalog_store.promote_pending_if_idle()
         with self._auth_lock:
             self._assert_not_updating()
             with self._lock:
@@ -1637,6 +1720,7 @@ class SweepyAppState:
 
     def runner_status(self) -> dict[str, Any]:
         self._sync_runner_settlement()
+        self.catalog_store.promote_pending_if_idle()
         snapshot = self._dashboard_runner()
         return {
             "ok": True,
@@ -1657,6 +1741,7 @@ class SweepyAppState:
 
     def stop_runner(self) -> dict[str, Any]:
         self.runner.stop()
+        self.catalog_store.promote_pending_if_idle()
         return self.runner_status()
 
     def _merge_refreshed_account(self, raw_data: dict[str, Any], *, source: Any = None) -> dict[str, Any]:
@@ -1810,15 +1895,18 @@ class SweepyAppState:
         requested = body.get("veterans")
         if body.get("confirmed") is not True or not isinstance(requested, list) or not requested:
             raise ValueError("Select and confirm veterans first")
-        with self._auth_lock:
-            self._assert_not_updating()
-            with self._lock:
-                self._veterans_transfer_active += 1
-            try:
-                return self._transfer_veterans_locked(body, requested)
-            finally:
+        try:
+            with self._auth_lock:
+                self._assert_not_updating()
                 with self._lock:
-                    self._veterans_transfer_active = max(0, self._veterans_transfer_active - 1)
+                    self._veterans_transfer_active += 1
+                try:
+                    return self._transfer_veterans_locked(body, requested)
+                finally:
+                    with self._lock:
+                        self._veterans_transfer_active = max(0, self._veterans_transfer_active - 1)
+        finally:
+            self.catalog_store.promote_pending_if_idle()
 
     def _transfer_veterans_locked(self, body: dict[str, Any], requested: list[Any]) -> dict[str, Any]:
         with self._lock:
@@ -1985,6 +2073,7 @@ class SweepyAppState:
         return {"ok": True, **export}
 
     def dailies_status(self) -> dict[str, Any]:
+        self.catalog_store.promote_pending_if_idle()
         snap = self.dailies.snapshot()
         settings = self.config.load_settings()
         snap["config"] = normalize_dailies_config(settings.get("dailies_config"))
@@ -1999,6 +2088,7 @@ class SweepyAppState:
         return {"ok": True, "dailies_config": saved}
 
     def start_dailies(self, body: dict[str, Any]) -> dict[str, Any]:
+        self.catalog_store.promote_pending_if_idle()
         with self._auth_lock:
             self._assert_not_updating()
             with self._lock:
@@ -2039,6 +2129,7 @@ class SweepyAppState:
 
     def stop_dailies(self) -> dict[str, Any]:
         self.dailies.stop()
+        self.catalog_store.promote_pending_if_idle()
         return {"ok": True, "dailies": self.dailies.snapshot()}
 
 
@@ -2057,6 +2148,7 @@ class SweepyAppState:
 
     def close(self) -> None:
         self.updater.close()
+        self.catalog_store.close()
         self._teardown(forget_credentials=False)
 
 
@@ -2465,7 +2557,12 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                 restarting = snap.get("state") == STATE_RESTARTING
                 self._send_json(
                     200,
-                    {"ok": True, "update": snap, "update_token": app_state.update_token},
+                    {
+                        "ok": True,
+                        "update": snap,
+                        "update_token": app_state.update_token,
+                        "catalog_version": app_state.current_catalog_version(),
+                    },
                     close_after=restarting,
                     flush_now=restarting,
                 )
@@ -2486,8 +2583,11 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                 if path == "/uql.js":
                     self._send_file(app_state.public_dir / "uql.js")
                     return
-            if path in ("/veterans.js", "/data/lineage.json"):
-                self._send_file(app_state.public_dir / path[1:])
+            if path == "/veterans.js":
+                self._send_file(app_state.public_dir / "veterans.js")
+                return
+            if path == "/data/lineage.json":
+                self._send_file(app_state.catalog_store.resolve_path("data/lineage.json", web_only=True))
                 return
             if path == "/app.js":
                 self._send_file(app_state.public_dir / "app.js")
@@ -2523,13 +2623,13 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                 self._send_file(app_state.public_dir / "data" / "portrait_manifest.json")
                 return
             if path == "/data/parent_races.json":
-                self._send_file(app_state.public_dir / "data" / "parent_races.json")
+                self._send_file(app_state.catalog_store.resolve_path("data/parent_races.json", web_only=True))
                 return
             if path == "/data/parent_skills.json":
-                self._send_file(app_state.public_dir / "data" / "parent_skills.json")
+                self._send_file(app_state.catalog_store.resolve_path("data/parent_skills.json", web_only=True))
                 return
             if path == "/data/parent_events.json":
-                self._send_file(app_state.public_dir / "data" / "parent_events.json")
+                self._send_file(app_state.catalog_store.resolve_path("data/parent_events.json", web_only=True))
                 return
             if path in ("/sweepy2.png", "/favicon.ico"):
                 self._send_file(app_state.public_dir / "sweepy2.png")
@@ -2648,11 +2748,21 @@ def _make_handler_class(app_state: SweepyAppState) -> type[BaseHTTPRequestHandle
                 try:
                     body = self._read_json_body()
                     if path == "/api/update/check":
+                        force_flag = bool(body.get("force", False))
+                        app_state.catalog_store.trigger_background_check(force=force_flag)
                         status, snap = app_state.updater.request_check(
-                            force=bool(body.get("force", False)),
+                            force=force_flag,
                             user_initiated=True,
                         )
-                        self._send_json(status, {"ok": True, "update": snap, "update_token": app_state.update_token})
+                        self._send_json(
+                            status,
+                            {
+                                "ok": True,
+                                "update": snap,
+                                "update_token": app_state.update_token,
+                                "catalog_version": app_state.current_catalog_version(),
+                            },
+                        )
                         return
                     if path == "/api/update/apply":
                         if body.get("confirm") is not True:

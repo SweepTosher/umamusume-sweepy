@@ -20,8 +20,32 @@ class CareerRunner(
     accountSalt: String = "",
     runtimeDir: Path? = null,
     private val catalog: Catalog? = null,
+    private val catalogProvider: () -> Catalog? = { catalog },
+    private val onBetweenLoopRuns: (() -> Unit)? = null,
     private val onRunningChanged: ((Boolean) -> Unit)? = null,
 ) {
+    @Volatile private var runCatalog: Catalog? = null
+    @Volatile private var betweenRunsSwapThread: Thread? = null
+
+    internal val isBetweenLoopRunsSwapAllowed: Boolean
+        get() = betweenRunsSwapThread === Thread.currentThread() && !stopRequested.get()
+
+    private fun activeCatalog(): Catalog? = runCatalog ?: catalogProvider()
+
+    private fun refreshCatalogBetweenLoopRuns() {
+        checkStop()
+        val hook = onBetweenLoopRuns
+        if (hook != null) {
+            betweenRunsSwapThread = Thread.currentThread()
+            try {
+                runCatching { hook() }
+            } finally {
+                betweenRunsSwapThread = null
+            }
+        }
+        checkStop()
+        runCatalog = catalogProvider()
+    }
     private val lock = ReentrantLock()
     private val restWakeLock = ReentrantLock()
     private val restWakeCond = restWakeLock.newCondition()
@@ -691,7 +715,7 @@ class CareerRunner(
         fallbackScoremax: Boolean = true,
         rejectedSkills: Collection<Int>? = null,
     ): List<Map<String, Int>> {
-        val shop = catalog?.skillShop ?: return emptyList()
+        val shop = activeCatalog()?.skillShop ?: return emptyList()
         return shop.bundle(
             chara,
             purchaseMode = purchaseMode,
@@ -2437,7 +2461,7 @@ class CareerRunner(
             reloadCareerState(state)
             val sidsStr = skillItems.joinToString(", ") { item ->
                 val sid = JsonCodec.asInt(item["skill_id"], 0)
-                catalog?.skillShop?.skillName(sid) ?: sid.toString()
+                activeCatalog()?.skillShop?.skillName(sid) ?: sid.toString()
             }
             val label = if (skillItems.size == 1) "Learned skill $sidsStr" else "Learned ${skillItems.size} skills ($sidsStr)"
             val spLeft = JsonCodec.asInt(JsonCodec.asMap(state["chara_info"])?.get("skill_point"), 0)
@@ -3195,7 +3219,7 @@ class CareerRunner(
                 (JsonCodec.asList(resumeFs["skill_id_array"]) ?: emptyList())
                     .mapNotNull { JsonCodec.asLongOrNull(it)?.toInt()?.takeIf { id -> id > 0 } }
             } else {
-                catalog?.resolveTerminalEvolutions(freshChara) ?: emptyList()
+                activeCatalog()?.resolveTerminalEvolutions(freshChara) ?: emptyList()
             }
             val fsSig = listOf<Any>(maxOf(1, turn), JsonCodec.asInt(freshChara["skill_point"], 0), evoCands)
             if (evoCands.isNotEmpty() && terminalEvoSig == fsSig) {
@@ -3505,7 +3529,7 @@ class CareerRunner(
         } else if (p2Row == null && rentalTid > 0L) {
             p2Row = (if (rentalVid > 0L) rentalByKey[rentalVid to rentalTid] else null) ?: resolve(rentalTid)
         }
-        return catalog?.calcSuccessionRankPoint(cardId, p1Row, p2Row) ?: 0
+        return activeCatalog()?.calcSuccessionRankPoint(cardId, p1Row, p2Row) ?: 0
     }
 
     private data class RentalCandidate(
@@ -3739,6 +3763,7 @@ class CareerRunner(
                     if (!waitForTpRegen(waitSec, currentTp, useTp)) {
                         return null to "Loop ended after $doneCount run(s)"
                     }
+                    refreshCatalogBetweenLoopRuns()
                     continue
                 } else if (currentTp < useTp) {
                     return null to "Loop paused: low TP ($currentTp/$useTp)"
@@ -4031,6 +4056,7 @@ class CareerRunner(
         this.client = umaClient
         this.brain = brainClient
         try {
+            runCatalog = catalogProvider()
             umaClient.timing?.beginRun("career")
             checkStop()
             setViewerHash(umaClient)
@@ -4298,6 +4324,7 @@ class CareerRunner(
                         break
                     }
 
+                    refreshCatalogBetweenLoopRuns()
                     val (nextState, stopReason) = startNextLoopCareer(previousCharaId = finishedCharaId)
                     if (nextState == null) {
                         val detail = stopReason ?: "Loop paused"
@@ -4345,6 +4372,8 @@ class CareerRunner(
                 }
             }
         } finally {
+            betweenRunsSwapThread = null
+            runCatalog = null
             runCatching { brainClient.close() }
             lock.withLock {
                 endedAtNano = System.nanoTime()

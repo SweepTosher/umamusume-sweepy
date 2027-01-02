@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,10 @@ CM_PRESETS: tuple[dict[str, Any], ...] = (
 def _load_json_dict(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
-    loaded = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}
     return loaded if isinstance(loaded, dict) else {}
 
 
@@ -63,18 +67,44 @@ def item_count(items: Any, item_id: int) -> int:
     return 0
 
 
-_LINEAGE_CACHE: dict[Path, tuple[dict[int, int], dict[int, frozenset[int]], dict[int, int]]] = {}
+_DEFAULT_PUBLIC_DIR = (Path(__file__).resolve().parent.parent / "public").resolve()
+_LINEAGE_LOCK = threading.RLock()
+_LINEAGE_CACHE: dict[tuple[str, int, int, int], tuple[dict[int, int], dict[int, frozenset[int]], dict[int, int]]] = {}
 
 
-def _load_lineage_tables(public_dir: Path | str | None = None) -> tuple[dict[int, int], dict[int, frozenset[int]], dict[int, int]]:
-    if public_dir is None:
-        resolved = Path(__file__).resolve().parent.parent / "public"
-    else:
+def clear_lineage_cache() -> None:
+    with _LINEAGE_LOCK:
+        _LINEAGE_CACHE.clear()
+
+
+def _resolve_public_data_path(rel_path: str, public_dir: Path | str | None = None, catalog_store: Any = None) -> Path:
+    if catalog_store is not None:
+        return catalog_store.resolve_path(rel_path, public_dir=Path(public_dir).resolve() if public_dir is not None else None)
+    if public_dir is not None:
         resolved = Path(public_dir).resolve()
-    cached = _LINEAGE_CACHE.get(resolved)
-    if cached is not None:
-        return cached
-    raw = _load_json_dict(resolved / "data" / "lineage.json")
+        if resolved != _DEFAULT_PUBLIC_DIR:
+            return resolved / rel_path
+    from sweepy.catalog_store import resolve_catalog_file
+
+    return resolve_catalog_file(rel_path, public_dir=_DEFAULT_PUBLIC_DIR)
+
+
+def _load_lineage_tables(
+    public_dir: Path | str | None = None,
+    *,
+    catalog_store: Any = None,
+) -> tuple[dict[int, int], dict[int, frozenset[int]], dict[int, int]]:
+    lineage_path = _resolve_public_data_path("data/lineage.json", public_dir=public_dir, catalog_store=catalog_store)
+    try:
+        st = lineage_path.stat()
+        cache_key = (str(lineage_path), int(st.st_mtime_ns), int(st.st_size), int(getattr(st, "st_ino", 0)))
+    except OSError:
+        cache_key = (str(lineage_path), 0, 0, 0)
+    with _LINEAGE_LOCK:
+        cached = _LINEAGE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    raw = _load_json_dict(lineage_path)
     points: dict[int, int] = {}
     raw_points = raw.get("points")
     if isinstance(raw_points, dict):
@@ -109,7 +139,9 @@ def _load_lineage_tables(public_dir: Path | str | None = None) -> tuple[dict[int
             if si > 0 and si not in g1_groups:
                 g1_groups[si] = si
     tables = (points, groups, g1_groups)
-    _LINEAGE_CACHE[resolved] = tables
+    if cache_key[2] > 0:
+        with _LINEAGE_LOCK:
+            _LINEAGE_CACHE[cache_key] = tables
     return tables
 
 
@@ -182,8 +214,10 @@ def calc_succession_rank_point(
     parent_1: dict[str, Any] | None,
     parent_2: dict[str, Any] | None,
     public_dir: Path | str | None = None,
+    *,
+    catalog_store: Any = None,
 ) -> int:
-    points, groups, g1_groups = _load_lineage_tables(public_dir)
+    points, groups, g1_groups = _load_lineage_tables(public_dir, catalog_store=catalog_store)
     trainee_cid = _chara_id_from_card(card_id)
 
     def _rel2(a: int, b: int) -> int:
@@ -241,17 +275,20 @@ def calc_succession_rank_point(
 
 
 class Catalog:
-    def __init__(self, public_dir: Path | str | None = None) -> None:
+    def __init__(self, public_dir: Path | str | None = None, *, catalog_store: Any = None) -> None:
         if public_dir is None:
             resolved = Path(__file__).resolve().parent.parent / "public"
         else:
             resolved = Path(public_dir).resolve()
         self.public_dir = resolved
-        data_dir = self.public_dir / "data"
+        self._catalog_store = catalog_store
+        chara_names_path = _resolve_public_data_path("data/chara_names.json", public_dir=public_dir, catalog_store=catalog_store)
+        cm_courses_path = _resolve_public_data_path("data/cm_courses.json", public_dir=public_dir, catalog_store=catalog_store)
+        parent_races_path = _resolve_public_data_path("data/parent_races.json", public_dir=public_dir, catalog_store=catalog_store)
         self.chara_names: dict[str, str] = {
-            str(k): str(v) for k, v in _load_json_dict(data_dir / "chara_names.json").items()
+            str(k): str(v) for k, v in _load_json_dict(chara_names_path).items()
         }
-        cm_raw = _load_json_dict(data_dir / "cm_courses.json")
+        cm_raw = _load_json_dict(cm_courses_path)
         raw_presets = cm_raw.get("presets")
         raw_courses = cm_raw.get("courses")
         self.cm_presets: list[dict[str, Any]] = (
@@ -280,7 +317,7 @@ class Catalog:
             if isinstance(raw_courses, list) and raw_courses
             else list(self.cm_presets)
         )
-        self.parent_raw: dict[str, Any] = _load_json_dict(data_dir / "parent_races.json")
+        self.parent_raw: dict[str, Any] = _load_json_dict(parent_races_path)
         raw_routes = self.parent_raw.get("chara_routes")
         self._parent_chara_routes: dict[str, dict[str, Any]] = (
             {str(k): dict(v) for k, v in raw_routes.items() if isinstance(v, dict)}
@@ -414,7 +451,13 @@ class Catalog:
         parent_1: dict[str, Any] | None,
         parent_2: dict[str, Any] | None,
     ) -> int:
-        return calc_succession_rank_point(card_id, parent_1, parent_2, public_dir=self.public_dir)
+        return calc_succession_rank_point(
+            card_id,
+            parent_1,
+            parent_2,
+            public_dir=self.public_dir,
+            catalog_store=self._catalog_store,
+        )
 
     def _g1_wins(self, row: dict[str, Any]) -> list[int]:
         races = self.parent_raw.get("g1_saddle_races", {})

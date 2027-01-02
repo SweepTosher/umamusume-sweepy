@@ -483,6 +483,9 @@ class BrainClient(
                 is String -> err.trim().takeIf { it.isNotEmpty() }?.let { return it }
                 is Map<*, *> -> (err["code"] as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
             }
+            (parsed["detail"] as? Map<*, *>)?.let { detail ->
+                (detail["code"] as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+            }
             return null
         }
 

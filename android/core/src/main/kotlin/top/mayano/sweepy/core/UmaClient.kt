@@ -1482,156 +1482,100 @@ class UmaClient(
 
                 if (freshIdentity) {
                     client.sid = UmaCrypto.makeSid("0", udid)
-                    val socialViewer = try {
-                        val socialRes = client.call(
-                            "account/get_by_social_account",
-                            mapOf(
-                                "openid" to client.steamId,
-                                "openid_type" to 5,
-                                "authentication_token" to client.steamTicket,
-                                "not_return_error" to true,
-                                "steam_id" to client.steamId,
-                                "steam_session_ticket" to client.steamTicket,
-                            ),
+                    val prePayload = linkedMapOf<String, Any?>(
+                        "attestation_type" to 0,
+                        "button_info" to "",
+                        "carrier" to "",
+                        "device_token" to null,
+                        "dmm_onetime_token" to null,
+                        "dmm_viewer_id" to null,
+                    ).apply {
+                        putAll(device)
+                        put("keychain", 0)
+                        put("steam_id", client.steamId)
+                        put("steam_session_ticket", client.steamTicket)
+                        put("viewer_id", 0)
+                    }
+                    val preRes = try {
+                        client.call(
+                            "tool/pre_signup",
+                            prePayload,
+                            authOverride = ByteArray(0),
+                            viewerHeaderOverride = "",
+                            skipCommon = true,
+                        )
+                    } catch (exc: StateRecoveryException) {
+                        throw HeadlessAuthException("pre_signup failed: ${exc.message}", code = exc.code, endpoint = "tool/pre_signup", cause = exc)
+                    }
+                    val preData = JsonCodec.asMap(preRes["data"])
+                    if (preData == null || preData["enable_steam_account"] != true) {
+                        throw HeadlessAuthException("pre_signup: enrollment not enabled", code = 1, endpoint = "tool/pre_signup")
+                    }
+                    var country = ""
+                    for (entry in JsonCodec.asList(preData["country_list"]) ?: emptyList()) {
+                        val cand = when (entry) {
+                            is Map<*, *> -> (entry["country"] ?: "").toString().trim()
+                            else -> (entry ?: "").toString().trim()
+                        }
+                        if (cand.isNotEmpty()) {
+                            country = cand
+                            break
+                        }
+                    }
+                    if (country.isEmpty()) {
+                        throw HeadlessAuthException("pre_signup: country_list empty", code = 1, endpoint = "tool/pre_signup")
+                    }
+                    client.sid = UmaCrypto.makeSid("0", udid)
+                    val signupPayload = linkedMapOf<String, Any?>(
+                        "credential" to "",
+                        "error_code" to 0,
+                        "error_message" to "",
+                        "attestation_type" to 0,
+                        "optin_user_birth" to 199001,
+                        "dma_state" to 0,
+                        "country" to country,
+                        "viewer_id" to 0,
+                    ).apply {
+                        putAll(device)
+                        put("steam_id", client.steamId)
+                        put("steam_session_ticket", client.steamTicket)
+                    }
+                    val signupRes = try {
+                        client.call(
+                            "tool/signup",
+                            signupPayload,
                             authOverride = ByteArray(0),
                             viewerHeaderOverride = "0",
                             skipCommon = true,
                         )
-                        extractViewerId(socialRes)
                     } catch (exc: StateRecoveryException) {
-                        if (exc.code == 708) null else {
-                            throw HeadlessAuthException(
-                                "Social account lookup failed: ${exc.message}",
-                                code = exc.code,
-                                endpoint = "account/get_by_social_account",
-                                cause = exc,
-                            )
-                        }
+                        throw HeadlessAuthException("signup failed: ${exc.message}", code = exc.code, endpoint = "tool/signup", cause = exc)
                     }
-                    if (socialViewer != null) {
-                        client.sid = UmaCrypto.makeSid(socialViewer, udid)
-                        val startPayload = client.buildCommon(viewerOverride = 0L).apply {
-                            remove("viewer_id")
-                            put("attestation_type", 0)
-                            put("device_token", null)
-                        }
-                        val startRes = try {
-                            client.call(
-                                "tool/start_session",
-                                startPayload,
-                                authOverride = ByteArray(0),
-                                viewerHeaderOverride = socialViewer,
-                                skipCommon = true,
-                            )
-                        } catch (exc: StateRecoveryException) {
-                            throw HeadlessAuthException(
-                                "Fresh start_session failed: ${exc.message}",
-                                code = exc.code,
-                                endpoint = "tool/start_session",
-                                cause = exc,
-                            )
-                        }
-                        requireNonTutorialStart(startRes)
-                        issuedAuth = extractServerAuth(client, startRes)?.takeIf { it.size == 48 }
-                            ?: throw HeadlessAuthException("start_session: no 164-byte auth_key", code = 1, endpoint = "tool/start_session")
-                        issuedViewer = extractViewerId(startRes) ?: socialViewer
-                    } else {
-                        client.sid = UmaCrypto.makeSid("0", udid)
-                        val prePayload = linkedMapOf<String, Any?>(
-                            "attestation_type" to 0,
-                            "button_info" to "",
-                            "carrier" to "",
-                            "device_token" to null,
-                            "dmm_onetime_token" to null,
-                            "dmm_viewer_id" to null,
-                        ).apply {
-                            putAll(device)
-                            put("keychain", 0)
-                            put("steam_id", client.steamId)
-                            put("steam_session_ticket", client.steamTicket)
-                            put("viewer_id", 0)
-                        }
-                        val preRes = try {
-                            client.call(
-                                "tool/pre_signup",
-                                prePayload,
-                                authOverride = ByteArray(0),
-                                viewerHeaderOverride = "",
-                                skipCommon = true,
-                            )
-                        } catch (exc: StateRecoveryException) {
-                            throw HeadlessAuthException("pre_signup failed: ${exc.message}", code = exc.code, endpoint = "tool/pre_signup", cause = exc)
-                        }
-                        val preData = JsonCodec.asMap(preRes["data"])
-                        if (preData == null || preData["enable_steam_account"] != true) {
-                            throw HeadlessAuthException("pre_signup: enrollment not enabled", code = 1, endpoint = "tool/pre_signup")
-                        }
-                        var country = ""
-                        for (entry in JsonCodec.asList(preData["country_list"]) ?: emptyList()) {
-                            val cand = when (entry) {
-                                is Map<*, *> -> (entry["country"] ?: "").toString().trim()
-                                else -> (entry ?: "").toString().trim()
-                            }
-                            if (cand.isNotEmpty()) {
-                                country = cand
-                                break
-                            }
-                        }
-                        if (country.isEmpty()) {
-                            throw HeadlessAuthException("pre_signup: country_list empty", code = 1, endpoint = "tool/pre_signup")
-                        }
-                        client.sid = UmaCrypto.makeSid("0", udid)
-                        val signupPayload = linkedMapOf<String, Any?>(
-                            "credential" to "",
-                            "error_code" to 0,
-                            "error_message" to "",
-                            "attestation_type" to 0,
-                            "optin_user_birth" to 199001,
-                            "dma_state" to 0,
-                            "country" to country,
-                            "viewer_id" to 0,
-                        ).apply {
-                            putAll(device)
-                            put("steam_id", client.steamId)
-                            put("steam_session_ticket", client.steamTicket)
-                        }
-                        val signupRes = try {
-                            client.call(
-                                "tool/signup",
-                                signupPayload,
-                                authOverride = ByteArray(0),
-                                viewerHeaderOverride = "0",
-                                skipCommon = true,
-                            )
-                        } catch (exc: StateRecoveryException) {
-                            throw HeadlessAuthException("signup failed: ${exc.message}", code = exc.code, endpoint = "tool/signup", cause = exc)
-                        }
-                        val signupViewer = extractViewerId(signupRes)
-                        val signupAuth = extractServerAuth(client, signupRes)?.takeIf { it.size == 48 }
-                        if (signupViewer == null || signupAuth == null) {
-                            throw HeadlessAuthException("signup: no viewer_id or 48-byte auth_key", code = 1, endpoint = "tool/signup")
-                        }
-                        client.viewerId = signupViewer.toLong()
-                        client.authKeyHex = UmaCrypto.bytesToHex(signupAuth)
-                        client.sid = UmaCrypto.makeSid(signupViewer, udid)
-                        val startRes = try {
-                            client.call(
-                                "tool/start_session",
-                                mapOf("attestation_type" to 0, "device_token" to null),
-                            )
-                        } catch (exc: StateRecoveryException) {
-                            throw HeadlessAuthException(
-                                "Post-signup start_session failed: ${exc.message}",
-                                code = exc.code,
-                                endpoint = "tool/start_session",
-                                cause = exc,
-                            )
-                        }
-                        requireNonTutorialStart(startRes)
-                        val rotated = extractServerAuth(client, startRes)?.takeIf { it.size == 48 }
-                        issuedAuth = rotated ?: signupAuth
-                        issuedViewer = extractViewerId(startRes) ?: signupViewer
+                    val signupViewer = extractViewerId(signupRes)
+                    val signupAuth = extractServerAuth(client, signupRes)?.takeIf { it.size == 48 }
+                    if (signupViewer == null || signupAuth == null) {
+                        throw HeadlessAuthException("signup: no viewer_id or 48-byte auth_key", code = 1, endpoint = "tool/signup")
                     }
+                    client.viewerId = signupViewer.toLong()
+                    client.authKeyHex = UmaCrypto.bytesToHex(signupAuth)
+                    client.sid = UmaCrypto.makeSid(signupViewer, udid)
+                    val startRes = try {
+                        client.call(
+                            "tool/start_session",
+                            mapOf("attestation_type" to 0, "device_token" to null),
+                        )
+                    } catch (exc: StateRecoveryException) {
+                        throw HeadlessAuthException(
+                            "Post-signup start_session failed: ${exc.message}",
+                            code = exc.code,
+                            endpoint = "tool/start_session",
+                            cause = exc,
+                        )
+                    }
+                    requireNonTutorialStart(startRes)
+                    val rotated = extractServerAuth(client, startRes)?.takeIf { it.size == 48 }
+                    issuedAuth = rotated ?: signupAuth
+                    issuedViewer = extractViewerId(startRes) ?: signupViewer
                 } else {
                     client.viewerId = stableViewer!!.toLong()
                     client.authKeyHex = UmaCrypto.bytesToHex(stableAuth)

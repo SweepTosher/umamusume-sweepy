@@ -2651,168 +2651,110 @@ def bootstrap_headless_auth(
 
         if fresh_identity:
             client.sid = make_sid("0", udid)
-            social_payload = {
-                "openid": client.steam_id,
-                "openid_type": 5,
-                "authentication_token": client.steam_ticket,
-                "not_return_error": True,
+            pre_payload = {
+                "attestation_type": 0,
+                "button_info": "",
+                "carrier": "",
+                "device_token": None,
+                "dmm_onetime_token": None,
+                "dmm_viewer_id": None,
+                **device,
+                "keychain": 0,
+                "steam_id": client.steam_id,
+                "steam_session_ticket": client.steam_ticket,
+                "viewer_id": 0,
+            }
+            try:
+                pre_res = client.call(
+                    "tool/pre_signup",
+                    pre_payload,
+                    _auth_override=b"",
+                    _viewer_header_override="",
+                    _skip_common=True,
+                )
+            except StateRecoveryError as exc:
+                raise HeadlessAuthError(
+                    f"pre_signup failed: {exc}",
+                    code=exc.code,
+                    endpoint="tool/pre_signup",
+                ) from exc
+            pre_data = pre_res.get("data")
+            if not isinstance(pre_data, Mapping) or pre_data.get("enable_steam_account") is not True:
+                raise HeadlessAuthError(
+                    "pre_signup: enrollment not enabled",
+                    code=1,
+                    endpoint="tool/pre_signup",
+                )
+            consent = (
+                dict(signup_consent)
+                if signup_consent is not None
+                else {
+                    "terms_read": True,
+                    "privacy_read": True,
+                    "terms_accepted": True,
+                    "optin_user_birth": 199001,
+                    "dma_state": 0,
+                }
+            )
+            if not str(consent.get("country") or "").strip():
+                for entry in pre_data.get("country_list") or []:
+                    value = (
+                        str(entry.get("country") or "").strip()
+                        if isinstance(entry, Mapping)
+                        else str(entry).strip()
+                    )
+                    if value:
+                        consent["country"] = value
+                        break
+            signup_fields = _validate_signup_consent(consent)
+            client.sid = make_sid("0", udid)
+            signup_payload = {
+                **signup_fields,
+                "viewer_id": 0,
+                **device,
                 "steam_id": client.steam_id,
                 "steam_session_ticket": client.steam_ticket,
             }
             try:
-                social_res = client.call(
-                    "account/get_by_social_account",
-                    social_payload,
+                signup_res = client.call(
+                    "tool/signup",
+                    signup_payload,
                     _auth_override=b"",
                     _viewer_header_override="0",
                     _skip_common=True,
                 )
-                social_viewer = _extract_viewer_id(social_res)
             except StateRecoveryError as exc:
-                if exc.code == 708:
-                    social_viewer = None
-                else:
-                    raise HeadlessAuthError(
-                        f"Social account lookup failed: {exc}",
-                        code=exc.code,
-                        endpoint="account/get_by_social_account",
-                    ) from exc
-            if social_viewer:
-                client.sid = make_sid(social_viewer, udid)
-                start_payload = client.common(viewer_override=0)
-                start_payload.pop("viewer_id", None)
-                start_payload.update({"attestation_type": 0, "device_token": None})
-                try:
-                    start_res = client.call(
-                        "tool/start_session",
-                        start_payload,
-                        _auth_override=b"",
-                        _viewer_header_override=social_viewer,
-                        _skip_common=True,
-                    )
-                except StateRecoveryError as exc:
-                    raise HeadlessAuthError(
-                        f"Fresh start_session failed: {exc}",
-                        code=exc.code,
-                        endpoint="tool/start_session",
-                    ) from exc
-                _require_non_tutorial_start(start_res)
-                issued_auth = _extract_server_auth(client, start_res)
-                if issued_auth is None or len(issued_auth) != 48:
-                    raise HeadlessAuthError(
-                        "start_session: no 164-byte auth_key",
-                        code=1,
-                        endpoint="tool/start_session",
-                    )
-                issued_viewer = _extract_viewer_id(start_res) or social_viewer
-            else:
-                client.sid = make_sid("0", udid)
-                steam_block = {
-                    "steam_id": client.steam_id,
-                    "steam_session_ticket": client.steam_ticket,
-                }
-                pre_payload = {
-                    "attestation_type": 0,
-                    "button_info": "",
-                    "carrier": "",
-                    "device_token": None,
-                    "dmm_onetime_token": None,
-                    "dmm_viewer_id": None,
-                    **device,
-                    "keychain": 0,
-                    **steam_block,
-                    "viewer_id": 0,
-                }
-                try:
-                    pre_res = client.call(
-                        "tool/pre_signup",
-                        pre_payload,
-                        _auth_override=b"",
-                        _viewer_header_override="",
-                        _skip_common=True,
-                    )
-                except StateRecoveryError as exc:
-                    raise HeadlessAuthError(
-                        f"pre_signup failed: {exc}",
-                        code=exc.code,
-                        endpoint="tool/pre_signup",
-                    ) from exc
-                pre_data = pre_res.get("data")
-                if not isinstance(pre_data, Mapping) or pre_data.get("enable_steam_account") is not True:
-                    raise HeadlessAuthError(
-                        "pre_signup: enrollment not enabled",
-                        code=1,
-                        endpoint="tool/pre_signup",
-                    )
-                consent = (
-                    dict(signup_consent)
-                    if signup_consent is not None
-                    else {
-                        "terms_read": True,
-                        "privacy_read": True,
-                        "terms_accepted": True,
-                        "optin_user_birth": 199001,
-                        "dma_state": 0,
-                    }
+                raise HeadlessAuthError(
+                    f"signup failed: {exc}",
+                    code=exc.code,
+                    endpoint="tool/signup",
+                ) from exc
+            signup_viewer = _extract_viewer_id(signup_res)
+            signup_auth = _extract_server_auth(client, signup_res)
+            if not signup_viewer or signup_auth is None or len(signup_auth) != 48:
+                raise HeadlessAuthError(
+                    "signup: no viewer_id or 48-byte auth_key",
+                    code=1,
+                    endpoint="tool/signup",
                 )
-                if not str(consent.get("country") or "").strip():
-                    for entry in pre_data.get("country_list") or []:
-                        value = (
-                            str(entry.get("country") or "").strip()
-                            if isinstance(entry, Mapping)
-                            else str(entry).strip()
-                        )
-                        if value:
-                            consent["country"] = value
-                            break
-                signup_fields = _validate_signup_consent(consent)
-                client.sid = make_sid("0", udid)
-                signup_payload = {
-                    **signup_fields,
-                    "viewer_id": 0,
-                    **device,
-                    **steam_block,
-                }
-                try:
-                    signup_res = client.call(
-                        "tool/signup",
-                        signup_payload,
-                        _auth_override=b"",
-                        _viewer_header_override="0",
-                        _skip_common=True,
-                    )
-                except StateRecoveryError as exc:
-                    raise HeadlessAuthError(
-                        f"signup failed: {exc}",
-                        code=exc.code,
-                        endpoint="tool/signup",
-                    ) from exc
-                signup_viewer = _extract_viewer_id(signup_res)
-                signup_auth = _extract_server_auth(client, signup_res)
-                if not signup_viewer or signup_auth is None or len(signup_auth) != 48:
-                    raise HeadlessAuthError(
-                        "signup: no viewer_id or 48-byte auth_key",
-                        code=1,
-                        endpoint="tool/signup",
-                    )
-                client.viewer_id = int(signup_viewer)
-                client.auth_key_hex = signup_auth.hex()
-                client.sid = make_sid(signup_viewer, udid)
-                try:
-                    start_res = client.call(
-                        "tool/start_session",
-                        {"attestation_type": 0, "device_token": None},
-                    )
-                except StateRecoveryError as exc:
-                    raise HeadlessAuthError(
-                        f"Post-signup start_session failed: {exc}",
-                        code=exc.code,
-                        endpoint="tool/start_session",
-                    ) from exc
-                _require_non_tutorial_start(start_res)
-                rotated = _extract_server_auth(client, start_res)
-                issued_auth = rotated if rotated is not None else signup_auth
-                issued_viewer = _extract_viewer_id(start_res) or signup_viewer
+            client.viewer_id = int(signup_viewer)
+            client.auth_key_hex = signup_auth.hex()
+            client.sid = make_sid(signup_viewer, udid)
+            try:
+                start_res = client.call(
+                    "tool/start_session",
+                    {"attestation_type": 0, "device_token": None},
+                )
+            except StateRecoveryError as exc:
+                raise HeadlessAuthError(
+                    f"Post-signup start_session failed: {exc}",
+                    code=exc.code,
+                    endpoint="tool/start_session",
+                ) from exc
+            _require_non_tutorial_start(start_res)
+            rotated = _extract_server_auth(client, start_res)
+            issued_auth = rotated if rotated is not None else signup_auth
+            issued_viewer = _extract_viewer_id(start_res) or signup_viewer
         else:
             assert stable_viewer is not None
             client.viewer_id = int(stable_viewer)
